@@ -1237,8 +1237,26 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     traces,
                 });
             }
-            AnalysisSpec::Ac { .. } | AnalysisSpec::Transient { .. } => {
-                // Implemented in v0.5.0 (AC) and v0.6.0 (Transient)
+            AnalysisSpec::Ac {
+                f_start,
+                f_stop,
+                points,
+                input_source,
+                output_net,
+            } => {
+                let res = crate::spice_ac::run_ac_analysis(
+                    &netlist,
+                    &x_op,
+                    *f_start,
+                    *f_stop,
+                    *points,
+                    input_source,
+                    output_net,
+                )?;
+                report.ac.push(res);
+            }
+            AnalysisSpec::Transient { .. } => {
+                // Implemented in v0.6.0
             }
         }
     }
