@@ -1,0 +1,61 @@
+// Project 4 (4-Layer Stackup Showcase): ESP32-C3 IoT Sensor Node (F.Cu / In1.Cu GND / In2.Cu Power / B.Cu)
+board "ESP32-C3 4-Layer IoT Node" {
+  size: 64mm x 40mm
+  layers: 4
+  mask: blue
+  rules {
+    trace: 0.25mm
+    power_trace: 0.50mm
+    diff_width: 0.25mm
+    diff_gap: 0.20mm
+    clearance: 0.20mm
+    via_drill: 0.30mm
+    via_size: 0.60mm
+    edge_clearance: 0.50mm
+  }
+}
+
+parts {
+  J1:   usb_c_power     = USB-C       @ (5.5mm, 20mm, 0deg)
+  R1:   res_0603        = 5.1k
+  R2:   res_0603        = 5.1k
+  U1:   ldo_sot223      = AMS1117-3.3 (vout=3.3V, vdrop=1.1V, iq=5mA, rtheta=90)
+  C1:   cap_0805        = 10uF (esr=0.05)
+  C2:   cap_0805        = 10uF (esr=0.05)
+  C3:   cap_0603        = 100nF
+  U2:   esp32_mod       = ESP32-C3    @ (32mm, 20mm, 0deg)
+  R3:   res_0603        = 10k
+  SW1:  tact_sw         = EN_RST
+  U3:   i2c_sensor_lga8 = BME280
+  C4:   cap_0603        = 100nF
+  R4:   res_0603        = 4.7k
+  R5:   res_0603        = 4.7k
+  R6:   res_0603        = 470
+  LED1: led_0603        = green (vf=2.1V)
+  J2:   header_1x4      = UART_EXT    @ (59mm, 20mm, 0deg)
+}
+
+nets {
+  VBUS  { J1.VBUS, C1.1, U1.IN }                                          @power(width=0.50mm)
+  CC1   { J1.CC1, R1.1 }
+  CC2   { J1.CC2, R2.1 }
+  DP    { J1.DP, U2.USB_DP }                                              @diff(pair=USB, width=0.25mm, gap=0.20mm)
+  DN    { J1.DN, U2.USB_DN }                                              @diff(pair=USB, width=0.25mm, gap=0.20mm)
+  V3V3  { U1.OUT, C2.1, C3.1, U2.VDD, R3.1, U3.VDD, C4.1, R4.1, R5.1, J2.1 } @power(width=0.50mm)
+  EN    { R3.2, SW1.1, U2.EN }
+  SCL   { U2.SCL, U3.SCL, R4.2 }
+  SDA   { U2.SDA, U3.SDA, R5.2 }
+  STAT  { U2.LED_IO, R6.1 }
+  LED_A { R6.2, LED1.A }
+  TX    { U2.TX, J2.2 }
+  RX    { U2.RX, J2.3 }
+  GND   { J1.GND, R1.2, R2.2, C1.2, U1.GND, C2.2, C3.2, U2.GND, SW1.2, U3.GND, C4.2, LED1.K, J2.4 } @pour
+}
+
+sim {
+  supply VBUS = step(v1=0V, v2=5.0V, at=0.15ms, rise=0.35ms)
+  op
+  tran 0s..2.5ms step 15us uic probe(VBUS, V3V3, LED_A)
+  assert op V(V3V3) in 3.20V..3.38V
+  assert op V(LED_A) in 1.90V..2.30V
+}
