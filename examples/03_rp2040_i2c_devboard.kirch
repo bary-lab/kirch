@@ -1,0 +1,70 @@
+// Project 3: RP2040 Minimum System + BME280 I2C Sensor + Status LED Dev Board
+board "RP2040 I2C Sensor DevBoard" {
+  size: 68mm x 44mm
+  layers: 2
+  mask: green
+  rules {
+    trace: 0.25mm
+    power_trace: 0.50mm
+    diff_width: 0.25mm
+    diff_gap: 0.20mm
+    clearance: 0.20mm
+    via_drill: 0.30mm
+    via_size: 0.60mm
+    edge_clearance: 0.50mm
+  }
+}
+
+parts {
+  J1:   usb_c_power     = USB-C       @ (5.5mm, 22mm, 0deg)
+  R1:   res_0603        = 5.1k
+  R2:   res_0603        = 5.1k
+  R3:   res_0603        = 27
+  R4:   res_0603        = 27
+  U1:   ldo_sot223      = AMS1117-3.3 (vout=3.3V, vdrop=1.1V, iq=5mA, rtheta=90)
+  C1:   cap_0805        = 10uF (esr=0.05)
+  C2:   cap_0805        = 10uF (esr=0.05)
+  C3:   cap_0603        = 100nF
+  U2:   rp2040_mod      = RP2040-CORE @ (34mm, 22mm, 0deg)
+  Y1:   xtal_3225       = 12MHz
+  C4:   cap_0603        = 18pF
+  C5:   cap_0603        = 18pF
+  R5:   res_0603        = 10k
+  SW1:  tact_sw         = RESET
+  U3:   i2c_sensor_lga8 = BME280
+  C6:   cap_0603        = 100nF
+  R6:   res_0603        = 4.7k
+  R7:   res_0603        = 4.7k
+  R8:   res_0603        = 470
+  LED1: led_0603        = green (vf=2.1V)
+  J2:   header_1x4      = UART_DBG    @ (63mm, 22mm, 0deg)
+}
+
+nets {
+  VBUS   { J1.VBUS, C1.1, U1.IN }                                    @power(width=0.50mm)
+  CC1    { J1.CC1, R1.1 }
+  CC2    { J1.CC2, R2.1 }
+  USB_P  { J1.DP, R3.1 }                                             @diff(pair=USB, width=0.25mm, gap=0.20mm)
+  USB_N  { J1.DN, R4.1 }                                             @diff(pair=USB, width=0.25mm, gap=0.20mm)
+  MCU_DP { R3.2, U2.USB_DP }                                         @diff(pair=USB2, width=0.25mm, gap=0.20mm)
+  MCU_DN { R4.2, U2.USB_DN }                                         @diff(pair=USB2, width=0.25mm, gap=0.20mm)
+  V3V3   { U1.OUT, C2.1, C3.1, U2.VDD, R5.1, U3.VDD, C6.1, R6.1, R7.1, J2.1 } @power(width=0.50mm)
+  XIN    { Y1.X1, C4.1, U2.XIN }
+  XOUT   { Y1.X2, C5.1, U2.XOUT }
+  RUN    { R5.2, SW1.1, U2.RUN }
+  SCL    { U2.SCL, U3.SCL, R6.2 }
+  SDA    { U2.SDA, U3.SDA, R7.2 }
+  STAT   { U2.LED_IO, R8.1 }
+  LED_A  { R8.2, LED1.A }
+  TX     { U2.TX, J2.2 }
+  RX     { U2.RX, J2.3 }
+  GND    { J1.GND, R1.2, R2.2, C1.2, U1.GND, C2.2, C3.2, U2.GND, Y1.GND1, C4.2, C5.2, SW1.2, U3.GND, C6.2, LED1.K, J2.4 } @pour
+}
+
+sim {
+  supply VBUS = step(v1=0V, v2=5.0V, at=0.15ms, rise=0.35ms)
+  op
+  tran 0s..2.5ms step 15us uic probe(VBUS, V3V3, LED_A)
+  assert op V(V3V3) in 3.20V..3.38V
+  assert op V(LED_A) in 1.90V..2.30V
+}

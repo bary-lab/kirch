@@ -157,7 +157,7 @@ impl Waveform {
             Self::Sin { offset, .. } => *offset,
             Self::TwoTone { offset, .. } => *offset,
             Self::Pulse { v1, .. } => *v1,
-            Self::Step { v1, .. } => *v1,
+            Self::Step { v2, .. } => *v2,
         }
     }
 

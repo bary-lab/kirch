@@ -1,0 +1,51 @@
+// Project 1: USB-C 5V-to-3.3V Low-Noise LDO Power Supply & Indicator Board
+board "USB-C 5V-to-3.3V Low-Noise LDO" {
+  size: 50mm x 32mm
+  layers: 2
+  mask: green
+  rules {
+    trace: 0.25mm
+    power_trace: 0.55mm
+    clearance: 0.20mm
+    via_drill: 0.30mm
+    via_size: 0.60mm
+    edge_clearance: 0.50mm
+  }
+}
+
+parts {
+  J1:   usb_c_power     = USB-C-5V    @ (5.5mm, 16mm, 0deg)
+  R_CC1: res_0603       = 5.1k
+  R_CC2: res_0603       = 5.1k
+  F1:   fuse_0805       = 500mA
+  D1:   schottky_sod123 = 1N5819
+  C1:   cap_0805        = 10uF (esr=0.05)
+  C2:   cap_0603        = 100nF
+  U1:   ldo_sot223      = AMS1117-3.3 (vout=3.3V, vdrop=1.1V, iq=5mA, rtheta=90)
+  C3:   cap_0805        = 22uF (esr=0.05)
+  C4:   cap_0603        = 100nF
+  R1:   res_0603        = 1k
+  LED1: led_0603        = green (vf=2.1V)
+  RL:   res_0805        = 220
+  J2:   header_1x4      = PWR_OUT     @ (45mm, 16mm, 0deg)
+}
+
+nets {
+  VBUS_RAW { J1.VBUS, F1.1 }                            @power(width=0.55mm)
+  CC1      { J1.CC1, R_CC1.1 }
+  CC2      { J1.CC2, R_CC2.1 }
+  VBUS_F   { F1.2, D1.A }                               @power(width=0.55mm)
+  VIN      { D1.K, C1.1, C2.1, U1.IN }                  @power(width=0.55mm)
+  V3V3     { U1.OUT, C3.1, C4.1, R1.1, RL.1, J2.1, J2.2 } @power(width=0.55mm)
+  LED_A    { R1.2, LED1.A }
+  GND      { J1.GND, R_CC1.2, R_CC2.2, C1.2, C2.2, U1.GND, C3.2, C4.2, LED1.K, RL.2, J2.3, J2.4 } @pour
+}
+
+sim {
+  supply VBUS_RAW = step(v1=0V, v2=5.0V, at=0.15ms, rise=0.35ms)
+  op
+  dc V_VBUS_RAW 0V..6V step 0.1V probe(VIN, V3V3, LED_A)
+  tran 0s..2.5ms step 12us uic probe(VBUS_RAW, VIN, V3V3, LED_A)
+  assert op V(V3V3) in 3.22V..3.38V
+  assert op V(LED_A) in 1.85V..2.25V
+}

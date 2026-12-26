@@ -571,12 +571,12 @@ pub(crate) fn pnjlim(v_new: f64, v_old: f64, vt: f64, v_crit: f64) -> f64 {
         if v_old > 0.0 {
             let arg = 1.0 + (v_new - v_old) / vt;
             if arg > 0.0 {
-                v_old + vt * arg.ln()
+                (v_old + vt * arg.ln()).max(v_crit * 0.85)
             } else {
                 v_crit
             }
         } else {
-            vt * (v_new / vt).max(1.0).ln()
+            v_crit.min(v_new)
         }
     } else if v_new < -100.0 {
         -100.0
@@ -635,19 +635,37 @@ fn stamp_rhs(b: &mut [f64], n_pos: usize, n_neg: usize, current_from_pos_to_neg:
 }
 
 /// Evaluate diode current `I(vd)` and dynamic conductance `dI/dvd` (including optional Zener reverse breakdown).
+/// Uses C1-continuous linear continuation above `EXP_LIMIT` so high-Vf LEDs (tiny `I_s`) never saturate or stall NR.
 pub(crate) fn diode_iv(vd: f64, is: f64, n_id: f64, vz: Option<f64>) -> (f64, f64) {
+    const EXP_LIMIT: f64 = 65.0;
     let nvt = n_id * VT;
-    let exp_arg = (vd / nvt).clamp(-80.0, 42.0);
-    let e = exp_arg.exp();
-    let mut id = is * (e - 1.0) + GMIN_DEFAULT * vd;
-    let mut gd = (is / nvt) * e + GMIN_DEFAULT;
+    let arg = vd / nvt;
+    let (id_fwd, gd_fwd) = if arg > EXP_LIMIT {
+        let e = EXP_LIMIT.exp();
+        let val = is * (e * (1.0 + (arg - EXP_LIMIT)) - 1.0);
+        let deriv = (is / nvt) * e;
+        (val, deriv)
+    } else if arg < -80.0 {
+        (-is, 0.0)
+    } else {
+        let e = arg.exp();
+        (is * (e - 1.0), (is / nvt) * e)
+    };
+    let mut id = id_fwd + GMIN_DEFAULT * vd;
+    let mut gd = gd_fwd + GMIN_DEFAULT;
 
     if let Some(v_zener) = vz {
-        let rev_arg = (-(vd + v_zener) / (1.5 * VT)).clamp(-80.0, 40.0);
-        let er = rev_arg.exp();
+        let rev_arg = -(vd + v_zener) / (1.5 * VT);
         let ibv = 1e-3;
-        id -= ibv * er;
-        gd += (ibv / (1.5 * VT)) * er;
+        if rev_arg > 45.0 {
+            let er = 45.0_f64.exp();
+            id -= ibv * er * (1.0 + (rev_arg - 45.0));
+            gd += (ibv / (1.5 * VT)) * er;
+        } else if rev_arg > -80.0 {
+            let er = rev_arg.exp();
+            id -= ibv * er;
+            gd += (ibv / (1.5 * VT)) * er;
+        }
     }
     (id, gd)
 }
@@ -770,6 +788,7 @@ fn solve_nr_dc(
         }
 
         let mut j_idx = 0usize;
+        let mut noncon = false;
         for elem in &netlist.elements {
             match elem {
                 SpiceElem::Resistor { n1, n2, r, .. } => {
@@ -820,10 +839,13 @@ fn solve_nr_dc(
                     let nvt = *n_id * VT;
                     let vcrit = nvt * (nvt / (std::f64::consts::SQRT_2 * (*is).max(1e-30))).max(1.0).ln();
                     let vd = if iter == 0 {
-                        vd_raw.clamp(-1.0, vcrit.min(0.6))
+                        vd_raw.clamp(-1.0, vcrit.min(1.6))
                     } else {
                         pnjlim(vd_raw, junc_prev[j_idx], nvt, vcrit)
                     };
+                    if (vd - vd_raw).abs() > 1e-5 {
+                        noncon = true;
+                    }
                     if j_idx == junc_prev.len() {
                         junc_prev.push(vd);
                     } else {
@@ -847,6 +869,9 @@ fn solve_nr_dc(
                     } else {
                         pnjlim(vbe_raw, junc_prev[j_idx], VT, vcrit)
                     };
+                    if (vbe - vbe_raw).abs() > 1e-5 {
+                        noncon = true;
+                    }
                     if j_idx == junc_prev.len() {
                         junc_prev.push(vbe);
                     } else {
@@ -859,6 +884,9 @@ fn solve_nr_dc(
                     } else {
                         pnjlim(vbc_raw, junc_prev[j_idx], VT, vcrit)
                     };
+                    if (vbc - vbc_raw).abs() > 1e-5 {
+                        noncon = true;
+                    }
                     if j_idx == junc_prev.len() {
                         junc_prev.push(vbc);
                     } else {
@@ -961,7 +989,7 @@ fn solve_nr_dc(
             max_err = max_err.max(err);
         }
         x = x_next;
-        if max_err < 1.0 {
+        if !noncon && max_err < 1.0 {
             return Ok((x, iter + 1));
         }
     }

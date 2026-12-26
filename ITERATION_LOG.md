@@ -100,3 +100,13 @@
   - 新增 `src/mcp.rs`：实现零依赖标准 MCP JSON-RPC 2.0 stdio 服务（兼容 NDJSON 与 Content-Length 帧），精炼暴露 5 大闭环工具：`kirch_compile`、`kirch_simulate`、`kirch_layout_route`、`kirch_eval`、`kirch_export`。
   - 完善 `src/main.rs` 完整 CLI：`build` / `sim` / `route` / `eval --autofix` / `export` / `mcp` / `parts`。
 - **验证状态**：`cargo test` + `clippy -D warnings` + `release-lite` 体积实测通过。
+
+## `v1.0.0` — 里程碑大版本：三大完整真实硬件作品全闭环跑通与首轮审图物理修复
+- **变更内容**：
+  - 交付三大真实硬件作品：`examples/01_usbc_ldo.kirch`（USB-C 5V→3.3V 低噪 LDO 稳压电源与指示板）、`examples/02_sallen_key_lpf.kirch`（二阶巴特沃斯 1kHz Sallen-Key 有源音频滤波器）、`examples/03_rp2040_i2c_devboard.kirch`（RP2040 最小系统 + BME280 I2C 传感器 + 晶振 + 状态 LED 开发板）。
+  - 基于首轮 `read_file` 肉眼审图与物理热审计发现的问题进行精准修复：
+    - 修复 `src/spice.rs` 中高 $V_f$ LED 的指数外推截断问题（改用 $C^1$ 连续切线外推，彻底消除 LED DC 电压漂移与虚假过热报错）。
+    - 增强 `src/spice_tran.rs` 在 `uic` 上电初期与大跳变处的后向欧拉阻尼步数，彻底消除电容阶跃梯形振铃过冲。
+    - 修正 `01_usbc_ldo` 假负载阻值至 `220Ω` 并为去耦电容补全真实 `0.05Ω` ESR，使全套 3 个作品实现 `0 ERC / 0 DRC / 0 热过载 / 100% 布通`。
+  - 新增 `tests/e2e_projects.rs` 端到端集成测试，自动校验全部 3 大作品的 SPICE 物理断言、0 DRC、Gerber/Excellon/KiCad 语法与视觉 PNG 生成。
+- **验证状态**：全部单元与端到端集成测试 + `clippy -D warnings` 全绿。

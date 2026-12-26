@@ -241,7 +241,8 @@ pub(crate) fn run_transient_analysis(
     let mut h = (h_max * 0.5).max(h_min);
     let mut step_count = 0usize;
     let max_steps = 25_000usize;
-    let mut force_be = true; // First step uses Backward Euler to damp initial discontinuities
+    // Use L-stable Backward Euler on initial UIC steps to prevent trapezoidal ringing on stiff capacitor steps
+    let mut be_remaining: usize = if uic { 4 } else { 1 };
 
     while t < t_stop - 1e-14 && step_count < max_steps {
         let mut h_try = h.min(t_stop - t);
@@ -249,7 +250,7 @@ pub(crate) fn run_transient_analysis(
 
         for _retry in 0..10 {
             let t_next = t + h_try;
-            let use_trap = !force_be;
+            let use_trap = be_remaining == 0;
             match solve_tran_step(netlist, &x, &state, t_next, h_try, use_trap) {
                 Ok((x_next, iters)) => {
                     // Check step voltage change for adaptive control
@@ -257,10 +258,10 @@ pub(crate) fn run_transient_analysis(
                     for i in 0..netlist.num_nodes {
                         max_dv = max_dv.max((x_next[i] - x[i]).abs());
                     }
-                    // If a large jump happened on a non-minimum step, refine with smaller step
-                    if max_dv > 0.75 && h_try > h_min * 4.0 && iters > 12 {
+                    // If a large jump happened on a non-minimum step, refine with smaller step & BE damping
+                    if max_dv > 0.45 && h_try > h_min * 4.0 && (iters > 8 || use_trap) {
                         h_try *= 0.5;
-                        force_be = true;
+                        be_remaining = be_remaining.max(2);
                         continue;
                     }
 
@@ -275,11 +276,11 @@ pub(crate) fn run_transient_analysis(
                     // Adapt next step size
                     if latch_flipped {
                         // Use Backward Euler right after digital latch transition to avoid ringing
-                        force_be = true;
+                        be_remaining = 2;
                         h = (h_try * 0.5).max(h_min);
                     } else {
-                        force_be = false;
-                        if iters <= 4 && max_dv < 0.2 {
+                        be_remaining = be_remaining.saturating_sub(1);
+                        if iters <= 4 && max_dv < 0.15 {
                             h = (h_try * 1.25).min(h_max);
                         } else if iters >= 15 {
                             h = (h_try * 0.7).max(h_min);
@@ -293,7 +294,7 @@ pub(crate) fn run_transient_analysis(
                 }
                 Err(_) => {
                     h_try *= 0.5;
-                    force_be = true;
+                    be_remaining = be_remaining.max(2);
                     if h_try < h_min {
                         break;
                     }
@@ -376,6 +377,7 @@ fn solve_tran_step(
         let mut l_idx = 0usize;
         let mut j_idx = 0usize;
         let mut t_idx = 0usize;
+        let mut noncon = false;
 
         for elem in &netlist.elements {
             match elem {
@@ -440,6 +442,9 @@ fn solve_tran_step(
                     } else {
                         pnjlim(vd_raw, junc_prev[j_idx], nvt, vcrit)
                     };
+                    if (vd - vd_raw).abs() > 1e-4 {
+                        noncon = true;
+                    }
                     if j_idx == junc_prev.len() {
                         junc_prev.push(vd);
                     } else {
@@ -463,6 +468,9 @@ fn solve_tran_step(
                     } else {
                         pnjlim(vbe_raw, junc_prev[j_idx], VT, vcrit)
                     };
+                    if (vbe - vbe_raw).abs() > 1e-4 {
+                        noncon = true;
+                    }
                     if j_idx == junc_prev.len() { junc_prev.push(vbe); } else { junc_prev[j_idx] = vbe; }
                     j_idx += 1;
 
@@ -471,6 +479,9 @@ fn solve_tran_step(
                     } else {
                         pnjlim(vbc_raw, junc_prev[j_idx], VT, vcrit)
                     };
+                    if (vbc - vbc_raw).abs() > 1e-4 {
+                        noncon = true;
+                    }
                     if j_idx == junc_prev.len() { junc_prev.push(vbc); } else { junc_prev[j_idx] = vbc; }
                     j_idx += 1;
 
@@ -577,7 +588,7 @@ fn solve_tran_step(
             max_err = max_err.max((x_next[i] - x[i]).abs() / tol);
         }
         x = x_next;
-        if max_err < 1.0 {
+        if !noncon && max_err < 1.0 {
             return Ok((x, iter + 1));
         }
     }

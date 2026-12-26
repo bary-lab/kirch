@@ -1,0 +1,51 @@
+// Project 2: 2nd-Order Sallen-Key Butterworth Active Low-Pass Audio Filter (fc = 1.00 kHz)
+board "Sallen-Key 1kHz Audio LPF" {
+  size: 54mm x 34mm
+  layers: 2
+  mask: black
+  rules {
+    trace: 0.25mm
+    power_trace: 0.45mm
+    clearance: 0.20mm
+    via_drill: 0.30mm
+    via_size: 0.60mm
+    edge_clearance: 0.50mm
+  }
+}
+
+parts {
+  J1: audio_jack   = AUDIO_IN  @ (6.5mm, 17mm, 0deg)
+  R1: res_0603     = 10k
+  R2: res_0603     = 10k
+  C1: cap_0603     = 22.508nF
+  C2: cap_0603     = 11.254nF
+  U1: opamp_soic8  = OPA134 (gbw=8MHz, aol=100000)
+  C3: cap_0603     = 100nF
+  C4: cap_0603     = 100nF
+  R3: res_0603     = 100
+  R4: res_0603     = 10k
+  J2: audio_jack   = AUDIO_OUT @ (47.5mm, 17mm, 180deg)
+  J3: header_1x3   = PWR_RAIL  @ (27mm, 4.5mm, 90deg)
+}
+
+nets {
+  VIN     { J1.TIP, R1.1 }
+  N1      { R1.2, R2.1, C1.1 }
+  N2      { R2.2, C2.1, U1.INP }
+  VAMP    { U1.OUT, U1.INM, C1.2, R3.1 }
+  VOUT    { R3.2, R4.1, J2.TIP }
+  VCC     { J3.1, U1.VCC, C3.1 } @power(width=0.45mm)
+  VEE     { J3.3, U1.VEE, C4.1 } @power(width=0.45mm)
+  GND     { J1.SLEEVE, J2.SLEEVE, J3.2, C2.2, C3.2, C4.2, R4.2 } @pour
+}
+
+sim {
+  supply VCC = dc(12V)
+  supply VEE = dc(-12V)
+  // Two-tone audio stimulus: 400Hz passband tone + 15kHz high-frequency noise
+  supply VIN = twotone(amp1=1.0V, f1=400Hz, amp2=0.6V, f2=15kHz)
+  op
+  ac 10Hz..100kHz pts 240 input(V_VIN) output(VOUT)
+  tran 0s..6ms step 10us probe(VIN, VOUT)
+  assert ac fc(VOUT) in 990Hz..1010Hz
+}
