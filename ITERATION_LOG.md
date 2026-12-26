@@ -60,3 +60,9 @@
   - 新增 `src/schematic.rs`：实现左→右信号流 5 列分层自动布局 + Barycenter 跨列低交叉排序；针对 GND 与高扇出电源轨自动生成局部 IEEE 接地/电源符号以消除长线交叉；针对信号网络运行正交 A* 障碍物避让走线器与三通节点圆点检测。
   - 实现经典工程图纸风格的完整 IEEE/IEC 电子符号（电阻/电容/电感/保险丝/二极管/肖特基/齐纳/LED/晶体管/运放/晶振/开关/IC/连接器）高清 PNG 与矢量 SVG 双导出。
 - **验证状态**：`cargo test` + `clippy -D warnings` 全绿。
+
+## `v0.10.0` — PCB 物理数据结构与模拟退火低交叉自动布局引擎
+- **变更内容**：
+  - 新增 `src/pcb.rs`：定义支持 2 层/4 层的 PCB 核心物理结构（`CopperLayer`, `PadWorld`, `PlacedPart`, `TraceSegment`, `Via`, `CopperPour`, `SilkLabel`, `PcbBoard`）。
+  - 实现确定性模拟退火（Simulated Annealing）自动布局器：联合优化加权半周线长（HPWL）、焊盘朝向亲和度（0°/90°/180°/270° 自动旋转）、飞线交叉数惩罚、板边安全距以及 1.6mm 布线走廊间隙，同时严格尊重固定接口位置约束。
+- **验证状态**：`cargo test` + `clippy -D warnings` 全绿。

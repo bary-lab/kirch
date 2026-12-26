@@ -6,6 +6,7 @@ pub mod dsl;
 pub mod json;
 pub mod library;
 pub mod math;
+pub mod pcb;
 pub mod plot;
 pub mod png;
 pub mod schematic;
