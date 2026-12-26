@@ -1,0 +1,755 @@
+//! GND copper pour (with thermal relief spokes and dead-copper island removal),
+//! pad-avoiding silkscreen label placement, and realistic 2D ENIG soldermask PCB PNG renderer.
+
+use std::collections::VecDeque;
+use std::path::Path;
+
+use crate::canvas::{Canvas, Color, TextAlign};
+use crate::circuit::{Circuit, MaskColor};
+use crate::library::{PadShape, PartKind};
+use crate::math::{Point, Rect, point_to_segment_dist};
+use crate::pcb::{CopperLayer, CopperPour, PcbBoard, SilkLabel, TraceSegment};
+
+const POUR_RES_MM: f64 = 0.20;
+
+/// Generate GND / `@pour` copper fills with clearance moats, thermal relief spokes, and dead-copper pruning.
+pub fn generate_copper_pours(circuit: &Circuit, board: &mut PcbBoard) {
+    board.pours.clear();
+
+    let pour_nets: Vec<usize> = circuit
+        .nets
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.is_pour || n.is_ground)
+        .map(|(i, _)| i)
+        .collect();
+    if pour_nets.is_empty() {
+        return;
+    }
+
+    let net_idx = pour_nets[0]; // Primary pour net (typically GND)
+    let target_layers: Vec<CopperLayer> = if board.layers >= 4 {
+        vec![CopperLayer::FCu, CopperLayer::In1Cu, CopperLayer::BCu]
+    } else {
+        vec![CopperLayer::FCu, CopperLayer::BCu]
+    };
+
+    let cols = ((board.width_mm / POUR_RES_MM).floor() as usize).max(10);
+    let rows = ((board.height_mm / POUR_RES_MM).floor() as usize).max(10);
+    let rules = &circuit.board.rules;
+    let clearance = (rules.clearance_mm + 0.08).max(0.26);
+    let edge_clr = (rules.edge_clearance_mm + 0.05).max(0.50);
+
+    for layer in target_layers {
+        let mut cells = vec![true; cols * rows];
+
+        // 1. Edge pullback
+        for y in 0..rows {
+            let wy = (y as f64 + 0.5) * POUR_RES_MM;
+            for x in 0..cols {
+                let wx = (x as f64 + 0.5) * POUR_RES_MM;
+                if wx < edge_clr
+                    || wx > board.width_mm - edge_clr
+                    || wy < edge_clr
+                    || wy > board.height_mm - edge_clr
+                {
+                    cells[y * cols + x] = false;
+                }
+            }
+        }
+
+        // 2. Subtract foreign pads (clearance moat) and own-net pads (thermal relief moat)
+        let mut thermal_spokes: Vec<TraceSegment> = Vec::new();
+        for pad in &board.pads {
+            if !pad.on_layer(layer) {
+                continue;
+            }
+            let same_net = pad.net_idx == Some(net_idx);
+            let moat = if same_net { 0.28 } else { clearance };
+            let r = pad.rect().expand(moat);
+            clear_rect(&mut cells, cols, rows, r);
+
+            if same_net {
+                // Add 4 thermal relief spokes connecting pad center out into the surrounding pour
+                let spoke_w = 0.25;
+                let reach_x = pad.w * 0.5 + moat + 0.22;
+                let reach_y = pad.h * 0.5 + moat + 0.22;
+                let candidates = [
+                    (pad.x - reach_x, pad.y),
+                    (pad.x + reach_x, pad.y),
+                    (pad.x, pad.y - reach_y),
+                    (pad.x, pad.y + reach_y),
+                ];
+                for &(tx, ty) in &candidates {
+                    if tx > edge_clr
+                        && tx < board.width_mm - edge_clr
+                        && ty > edge_clr
+                        && ty < board.height_mm - edge_clr
+                    {
+                        // Verify spoke tip doesn't intrude into any foreign pad/trace clearance
+                        let tip = Point::new(tx, ty);
+                        let safe = board.pads.iter().all(|other| {
+                            other.net_idx == Some(net_idx)
+                                || !other.on_layer(layer)
+                                || other.rect().dist_to_point(tip) >= clearance
+                        }) && board.traces.iter().all(|tr| {
+                            tr.net_idx == net_idx
+                                || tr.layer != layer
+                                || point_to_segment_dist(tip, Point::new(tr.x0, tr.y0), Point::new(tr.x1, tr.y1))
+                                    >= tr.width * 0.5 + clearance
+                        });
+                        if safe {
+                            thermal_spokes.push(TraceSegment {
+                                net_idx,
+                                layer,
+                                x0: pad.x,
+                                y0: pad.y,
+                                x1: tx,
+                                y1: ty,
+                                width: spoke_w,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Subtract foreign traces on this layer
+        for tr in &board.traces {
+            if tr.layer != layer || tr.net_idx == net_idx {
+                continue;
+            }
+            let rad = tr.width * 0.5 + clearance;
+            clear_segment(&mut cells, cols, rows, tr, rad);
+        }
+
+        // 4. Subtract foreign vias (all layers)
+        for v in &board.vias {
+            if v.net_idx == net_idx {
+                continue;
+            }
+            let rad = v.size * 0.5 + clearance;
+            clear_circle(&mut cells, cols, rows, v.x, v.y, rad);
+        }
+
+        // 5. Remove small isolated dead-copper islands (< 2.5 mm^2)
+        prune_dead_islands(&mut cells, cols, rows, 62);
+
+        board.pours.push(CopperPour {
+            net_idx,
+            layer,
+            resolution_mm: POUR_RES_MM,
+            cols,
+            rows,
+            cells,
+            thermal_spokes,
+        });
+    }
+}
+
+fn clear_rect(cells: &mut [bool], cols: usize, rows: usize, rect: Rect) {
+    let x0 = ((rect.min_x / POUR_RES_MM).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let x1 = ((rect.max_x / POUR_RES_MM).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let y0 = ((rect.min_y / POUR_RES_MM).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let y1 = ((rect.max_y / POUR_RES_MM).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+    for y in y0..=y1 {
+        let wy = (y as f64 + 0.5) * POUR_RES_MM;
+        for x in x0..=x1 {
+            let wx = (x as f64 + 0.5) * POUR_RES_MM;
+            if rect.contains(Point::new(wx, wy)) {
+                cells[y * cols + x] = false;
+            }
+        }
+    }
+}
+
+fn clear_circle(cells: &mut [bool], cols: usize, rows: usize, cx: f64, cy: f64, rad: f64) {
+    let x0 = (((cx - rad) / POUR_RES_MM).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let x1 = (((cx + rad) / POUR_RES_MM).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let y0 = (((cy - rad) / POUR_RES_MM).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let y1 = (((cy + rad) / POUR_RES_MM).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let r2 = rad * rad;
+    for y in y0..=y1 {
+        let dy = (y as f64 + 0.5) * POUR_RES_MM - cy;
+        for x in x0..=x1 {
+            let dx = (x as f64 + 0.5) * POUR_RES_MM - cx;
+            if dx * dx + dy * dy <= r2 {
+                cells[y * cols + x] = false;
+            }
+        }
+    }
+}
+
+fn clear_segment(cells: &mut [bool], cols: usize, rows: usize, tr: &TraceSegment, rad: f64) {
+    let a = Point::new(tr.x0, tr.y0);
+    let b = Point::new(tr.x1, tr.y1);
+    let x0 = (((tr.x0.min(tr.x1) - rad) / POUR_RES_MM).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let x1 = (((tr.x0.max(tr.x1) + rad) / POUR_RES_MM).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let y0 = (((tr.y0.min(tr.y1) - rad) / POUR_RES_MM).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let y1 = (((tr.y0.max(tr.y1) + rad) / POUR_RES_MM).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+    for y in y0..=y1 {
+        let wy = (y as f64 + 0.5) * POUR_RES_MM;
+        for x in x0..=x1 {
+            let wx = (x as f64 + 0.5) * POUR_RES_MM;
+            if point_to_segment_dist(Point::new(wx, wy), a, b) <= rad {
+                cells[y * cols + x] = false;
+            }
+        }
+    }
+}
+
+fn prune_dead_islands(cells: &mut [bool], cols: usize, rows: usize, min_cells: usize) {
+    let mut visited = vec![false; cols * rows];
+    let mut queue = VecDeque::new();
+    let mut comp = Vec::new();
+
+    for start in 0..(cols * rows) {
+        if !cells[start] || visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        queue.push_back(start);
+        comp.clear();
+
+        while let Some(idx) = queue.pop_front() {
+            comp.push(idx);
+            let x = idx % cols;
+            let y = idx / cols;
+            let nbrs = [
+                (x > 0).then(|| idx - 1),
+                (x + 1 < cols).then(|| idx + 1),
+                (y > 0).then(|| idx - cols),
+                (y + 1 < rows).then(|| idx + cols),
+            ];
+            for n in nbrs.into_iter().flatten() {
+                if cells[n] && !visited[n] {
+                    visited[n] = true;
+                    queue.push_back(n);
+                }
+            }
+        }
+
+        if comp.len() < min_cells {
+            for &idx in &comp {
+                cells[idx] = false;
+            }
+        }
+    }
+}
+
+/// Automatically place component silkscreen reference designators avoiding all pads, vias, board edges, and other labels.
+pub fn place_silkscreen_labels(circuit: &Circuit, board: &mut PcbBoard) {
+    board.silk_labels.clear();
+    let pad_keepouts: Vec<Rect> = board
+        .pads
+        .iter()
+        .map(|p| p.rect().expand(0.18))
+        .collect();
+    let via_keepouts: Vec<Rect> = board
+        .vias
+        .iter()
+        .map(|v| Rect::from_center(v.x, v.y, v.size + 0.25, v.size + 0.25))
+        .collect();
+    let mut placed_boxes: Vec<Rect> = Vec::new();
+
+    let board_inner = Rect::new(0.8, 0.8, board.width_mm - 0.8, board.height_mm - 0.8);
+
+    for pl in &board.placements {
+        let part = &circuit.parts[pl.part_idx];
+        let text = part.designator.clone();
+        let h_mm = if part.spec.body_w.max(part.spec.body_h) >= 8.0 {
+            1.35
+        } else {
+            1.05
+        };
+        let cy_rect = pl.courtyard(circuit);
+        let body = pl.body_rect(circuit);
+        let half_h = h_mm * 0.6 + 0.45;
+        let half_w = (text.chars().count() as f64) * h_mm * 0.34 + 0.45;
+
+        // Candidate positions around courtyard (above, below, left, right, diagonals, inside large MCU body)
+        let mut candidates = vec![
+            (pl.x, cy_rect.min_y - half_h, 0.0),
+            (pl.x, cy_rect.max_y + half_h, 0.0),
+            (cy_rect.max_x + half_w, pl.y, 0.0),
+            (cy_rect.min_x - half_w, pl.y, 0.0),
+            (pl.x, cy_rect.min_y - half_h - 1.1, 0.0),
+            (pl.x, cy_rect.max_y + half_h + 1.1, 0.0),
+            (cy_rect.max_x + half_w + 0.8, cy_rect.min_y - 0.5, 0.0),
+            (cy_rect.min_x - half_w - 0.8, cy_rect.max_y + 0.5, 0.0),
+            (cy_rect.max_x + half_h, pl.y, 90.0),
+            (cy_rect.min_x - half_h, pl.y, 90.0),
+        ];
+        // Large IC/MCU/Connector can cleanly host silkscreen text centered inside its body if no pad is there
+        if body.width() >= 6.0 && body.height() >= 4.0 {
+            candidates.insert(0, (pl.x, pl.y, 0.0));
+        }
+
+        let mut best_label = SilkLabel {
+            part_idx: pl.part_idx,
+            text: text.clone(),
+            x: pl.x,
+            y: cy_rect.min_y - half_h,
+            height_mm: h_mm,
+            rot_deg: 0.0,
+        };
+        let mut best_score = f64::INFINITY;
+
+        for (ci, &(cx, cy, rot)) in candidates.iter().enumerate() {
+            let cand = SilkLabel {
+                part_idx: pl.part_idx,
+                text: text.clone(),
+                x: cx,
+                y: cy,
+                height_mm: h_mm,
+                rot_deg: rot,
+            };
+            let bb = cand.bbox();
+            let mut score = (ci as f64) * 1.5;
+
+            // Huge penalty for touching any pad or via
+            for pk in &pad_keepouts {
+                if bb.intersects(*pk) {
+                    score += 10_000.0;
+                }
+            }
+            for vk in &via_keepouts {
+                if bb.intersects(*vk) {
+                    score += 4_000.0;
+                }
+            }
+            // Penalty for leaving board outline
+            if bb.min_x < board_inner.min_x
+                || bb.max_x > board_inner.max_x
+                || bb.min_y < board_inner.min_y
+                || bb.max_y > board_inner.max_y
+            {
+                score += 6_000.0;
+            }
+            // Penalty for overlapping other silkscreen labels
+            for ob in &placed_boxes {
+                if bb.intersects(*ob) {
+                    score += 2_000.0;
+                }
+            }
+
+            if score < best_score {
+                best_score = score;
+                best_label = cand;
+                if score < 5.0 {
+                    break;
+                }
+            }
+        }
+
+        placed_boxes.push(best_label.bbox());
+        board.silk_labels.push(best_label);
+    }
+}
+
+struct MaskPalette {
+    substrate: Color,
+    pour: Color,
+    trace: Color,
+    other_layer_trace: Color,
+    silk: Color,
+}
+
+fn mask_palette(mask: MaskColor) -> MaskPalette {
+    match mask {
+        MaskColor::Green => MaskPalette {
+            substrate: Color::rgb(13, 66, 36),
+            pour: Color::rgb(23, 102, 56),
+            trace: Color::rgb(46, 168, 92),
+            other_layer_trace: Color::rgba(28, 120, 146, 80),
+            silk: Color::rgb(244, 247, 250),
+        },
+        MaskColor::Black => MaskPalette {
+            substrate: Color::rgb(20, 23, 28),
+            pour: Color::rgb(34, 40, 48),
+            trace: Color::rgb(64, 74, 88),
+            other_layer_trace: Color::rgba(86, 98, 118, 70),
+            silk: Color::rgb(245, 247, 250),
+        },
+        MaskColor::Blue => MaskPalette {
+            substrate: Color::rgb(15, 42, 84),
+            pour: Color::rgb(24, 68, 128),
+            trace: Color::rgb(48, 118, 198),
+            other_layer_trace: Color::rgba(72, 160, 210, 75),
+            silk: Color::rgb(244, 247, 250),
+        },
+        MaskColor::Red => MaskPalette {
+            substrate: Color::rgb(96, 20, 22),
+            pour: Color::rgb(138, 30, 34),
+            trace: Color::rgb(198, 56, 54),
+            other_layer_trace: Color::rgba(220, 120, 90, 75),
+            silk: Color::rgb(246, 247, 250),
+        },
+        MaskColor::White => MaskPalette {
+            substrate: Color::rgb(225, 228, 232),
+            pour: Color::rgb(208, 213, 219),
+            trace: Color::rgb(184, 192, 202),
+            other_layer_trace: Color::rgba(140, 152, 168, 80),
+            silk: Color::rgb(28, 34, 42),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcbViewSide {
+    Top,
+    Bottom,
+}
+
+/// Render a high-resolution realistic 2D soldermask + ENIG gold-pad PCB preview PNG.
+pub fn render_pcb_png(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    side: PcbViewSide,
+    path: &Path,
+) -> Result<(), String> {
+    let img_w = 1600u32;
+    let img_h = 1080u32;
+    let workbench_bg = Color::rgb(18, 22, 29);
+    let mut c = Canvas::new(img_w, img_h, workbench_bg);
+
+    // Header bar
+    c.fill_rect(0.0, 0.0, img_w as f32, 66.0, Color::rgb(12, 16, 22));
+    c.draw_line(0.0, 66.0, img_w as f32, 66.0, 1.5, Color::rgb(42, 54, 72));
+    let side_badge = match side {
+        PcbViewSide::Top => "TOP F.Cu",
+        PcbViewSide::Bottom => "BOTTOM B.Cu",
+    };
+    let badge_col = match side {
+        PcbViewSide::Top => Color::rgb(26, 114, 62),
+        PcbViewSide::Bottom => Color::rgb(32, 86, 140),
+    };
+    c.fill_rounded_rect(24.0, 17.0, 156.0, 32.0, 6.0, badge_col);
+    c.draw_text(side_badge, 102.0, 26.0, 13.5, 1.6, Color::rgb(245, 248, 252), TextAlign::Center);
+    c.draw_text(
+        &format!("{}  ({:.0}x{:.0}mm, {}L, {} mask, ENIG)", circuit.board.name, board.width_mm, board.height_mm, board.layers, circuit.board.mask.as_str()),
+        198.0,
+        24.0,
+        16.0,
+        1.5,
+        Color::rgb(232, 238, 246),
+        TextAlign::Left,
+    );
+
+    let pct = board.routing_completion_pct(circuit);
+    let stats_txt = format!(
+        "Routed {:.0}%  |  Trace {:.1}mm  |  Vias {}  |  Parts {}",
+        pct,
+        board.total_trace_length_mm(),
+        board.vias.len(),
+        board.placements.len()
+    );
+    c.draw_text(&stats_txt, (img_w - 28) as f32, 26.0, 13.0, 1.3, Color::rgb(212, 180, 74), TextAlign::Right);
+
+    // Compute board scaling to fit nicely with margins
+    let margin_x = 110.0_f64;
+    let margin_top = 108.0_f64;
+    let margin_bot = 88.0_f64;
+    let avail_w = (img_w as f64) - margin_x * 2.0;
+    let avail_h = (img_h as f64) - margin_top - margin_bot;
+    let scale = (avail_w / board.width_mm).min(avail_h / board.height_mm);
+    let draw_w = (board.width_mm * scale) as f32;
+    let draw_h = (board.height_mm * scale) as f32;
+    let ox = (((img_w as f64) - draw_w as f64) * 0.5) as f32;
+    let oy = (margin_top + (avail_h - draw_h as f64) * 0.5) as f32;
+
+    let to_px_x = |mm_x: f64| -> f32 {
+        match side {
+            PcbViewSide::Top => ox + (mm_x * scale) as f32,
+            PcbViewSide::Bottom => ox + ((board.width_mm - mm_x) * scale) as f32,
+        }
+    };
+    let to_px_y = |mm_y: f64| -> f32 { oy + (mm_y * scale) as f32 };
+    let sc = scale as f32;
+
+    let pal = mask_palette(circuit.board.mask);
+    let active_layer = match side {
+        PcbViewSide::Top => CopperLayer::FCu,
+        PcbViewSide::Bottom => CopperLayer::BCu,
+    };
+
+    // Soft drop shadow under PCB
+    c.fill_rounded_rect(ox + 10.0, oy + 12.0, draw_w, draw_h, 1.2 * sc, Color::rgba(0, 0, 0, 120));
+    // FR-4 edge bevel
+    c.fill_rounded_rect(ox - 2.0, oy - 2.0, draw_w + 4.0, draw_h + 4.0, 1.2 * sc, Color::rgb(138, 128, 86));
+    // Main soldermask substrate
+    c.fill_rounded_rect(ox, oy, draw_w, draw_h, 1.0 * sc, pal.substrate);
+
+    // 1. Copper Pour (GND plane on active layer)
+    if let Some(pour) = board.pours.iter().find(|p| p.layer == active_layer) {
+        let cell_px = (pour.resolution_mm * scale) as f32;
+        for row in 0..pour.rows {
+            let mut col = 0usize;
+            while col < pour.cols {
+                if !pour.cells[row * pour.cols + col] {
+                    col += 1;
+                    continue;
+                }
+                let start_col = col;
+                while col < pour.cols && pour.cells[row * pour.cols + col] {
+                    col += 1;
+                }
+                let x_mm0 = start_col as f64 * pour.resolution_mm;
+                let x_mm1 = col as f64 * pour.resolution_mm;
+                let y_mm0 = row as f64 * pour.resolution_mm;
+                let rx0 = to_px_x(x_mm0).min(to_px_x(x_mm1));
+                let rx1 = to_px_x(x_mm0).max(to_px_x(x_mm1));
+                let ry0 = to_px_y(y_mm0);
+                c.fill_rect(rx0, ry0, (rx1 - rx0) + 0.4, cell_px + 0.4, pal.pour);
+            }
+        }
+        // Thermal relief spokes
+        for sp in &pour.thermal_spokes {
+            c.draw_line(
+                to_px_x(sp.x0),
+                to_px_y(sp.y0),
+                to_px_x(sp.x1),
+                to_px_y(sp.y1),
+                (sp.width as f32) * sc,
+                pal.pour,
+            );
+        }
+    }
+
+    // 2. Subtle X-ray hint of opposite-layer traces so 2-layer routing flow is immediately intelligible
+    for tr in &board.traces {
+        if tr.layer != active_layer {
+            c.draw_line(
+                to_px_x(tr.x0),
+                to_px_y(tr.y0),
+                to_px_x(tr.x1),
+                to_px_y(tr.y1),
+                ((tr.width as f32) * sc).max(1.5),
+                pal.other_layer_trace,
+            );
+        }
+    }
+
+    // 3. Active-layer copper traces (bright crisp solder-masked copper sheen)
+    for tr in &board.traces {
+        if tr.layer == active_layer {
+            c.draw_line(
+                to_px_x(tr.x0),
+                to_px_y(tr.y0),
+                to_px_x(tr.x1),
+                to_px_y(tr.y1),
+                ((tr.width as f32) * sc).max(2.0),
+                pal.trace,
+            );
+        }
+    }
+
+    // 4. Vias (ENIG gold annular ring + dark drilled hole)
+    let gold_edge = Color::rgb(164, 126, 36);
+    let gold_face = Color::rgb(228, 188, 68);
+    let gold_hi = Color::rgb(248, 224, 134);
+    let drill_col = Color::rgb(12, 15, 20);
+
+    for v in &board.vias {
+        let vx = to_px_x(v.x);
+        let vy = to_px_y(v.y);
+        let vr = (v.size * 0.5) as f32 * sc;
+        let dr = (v.drill * 0.5) as f32 * sc;
+        c.fill_circle(vx, vy, vr + 0.8, gold_edge);
+        c.fill_circle(vx, vy, vr, gold_face);
+        c.fill_circle(vx, vy, dr.max(1.5), drill_col);
+    }
+
+    // 5. ENIG Gold Pads (Top SMD + Through-hole on both sides)
+    for pad in &board.pads {
+        if !pad.on_layer(active_layer) {
+            continue;
+        }
+        let px = to_px_x(pad.x);
+        let py = to_px_y(pad.y);
+        let pw = (pad.w as f32) * sc;
+        let ph = (pad.h as f32) * sc;
+
+        match pad.shape {
+            PadShape::Circle => {
+                let r = pw.min(ph) * 0.5;
+                c.fill_circle(px, py, r + 1.0, gold_edge);
+                c.fill_circle(px, py, r, gold_face);
+                c.stroke_circle(px, py, (r - 1.5).max(1.0), 1.2, gold_hi.with_alpha(150));
+            }
+            PadShape::Rect => {
+                c.fill_rect(px - pw * 0.5 - 0.8, py - ph * 0.5 - 0.8, pw + 1.6, ph + 1.6, gold_edge);
+                c.fill_rect(px - pw * 0.5, py - ph * 0.5, pw, ph, gold_face);
+                c.stroke_rect(px - pw * 0.5 + 1.2, py - ph * 0.5 + 1.2, (pw - 2.4).max(1.0), (ph - 2.4).max(1.0), 1.0, gold_hi.with_alpha(140));
+            }
+            PadShape::RoundRect | PadShape::Oval => {
+                let rad = pw.min(ph) * 0.22;
+                c.fill_rounded_rect(px - pw * 0.5 - 0.8, py - ph * 0.5 - 0.8, pw + 1.6, ph + 1.6, rad + 0.6, gold_edge);
+                c.fill_rounded_rect(px - pw * 0.5, py - ph * 0.5, pw, ph, rad, gold_face);
+                c.stroke_rounded_rect(
+                    px - pw * 0.5 + 1.4,
+                    py - ph * 0.5 + 1.4,
+                    (pw - 2.8).max(1.0),
+                    (ph - 2.8).max(1.0),
+                    (rad - 0.8).max(0.5),
+                    1.0,
+                    gold_hi.with_alpha(150),
+                );
+            }
+        }
+
+        if let Some(drill) = pad.drill {
+            let dr = (drill * 0.5) as f32 * sc;
+            c.fill_circle(px, py, dr.max(2.0), drill_col);
+        }
+    }
+
+    // 6. Top Silkscreen (Component outlines, Pin 1 indicators, non-overlapping reference labels)
+    if side == PcbViewSide::Top {
+        let silk_w = (0.14 * sc).clamp(1.2, 2.2);
+        for pl in &board.placements {
+            let part = &circuit.parts[pl.part_idx];
+            let br = pl.body_rect(circuit);
+            let x0 = to_px_x(br.min_x);
+            let y0 = to_px_y(br.min_y);
+            let bw = (br.width() as f32) * sc;
+            let bh = (br.height() as f32) * sc;
+
+            // Subtle component silkscreen frame (for ICs/Modules/Connectors/Diodes draw crisp perimeter;
+            // for small 2-pin SMD draw side rails avoiding pads)
+            if part.spec.kind.is_ic_or_module() || matches!(part.spec.kind, PartKind::Connector | PartKind::Crystal | PartKind::Switch) {
+                c.stroke_rounded_rect(x0, y0, bw, bh, 2.0, silk_w, pal.silk.with_alpha(230));
+                // Pin-1 polarity dot on ICs & connectors
+                if let Some(pin1) = part.spec.pins.first() {
+                    let off = Point::new(pin1.pad_x, pin1.pad_y).rotate_deg(pl.rot_deg);
+                    let dot_x = to_px_x(pl.x + off.x * 0.55);
+                    let dot_y = to_px_y(pl.y + off.y * 0.55);
+                    c.fill_circle(dot_x, dot_y, (0.32 * sc).clamp(2.5, 5.0), pal.silk);
+                }
+            } else {
+                // Two parallel silkscreen brackets on long edges so silkscreen never crosses pads
+                let rot_90 = ((pl.rot_deg.round() as i32).rem_euclid(180)) == 90;
+                if rot_90 {
+                    c.draw_line(x0, y0 + bh * 0.15, x0, y0 + bh * 0.85, silk_w, pal.silk);
+                    c.draw_line(x0 + bw, y0 + bh * 0.15, x0 + bw, y0 + bh * 0.85, silk_w, pal.silk);
+                } else {
+                    c.draw_line(x0 + bw * 0.15, y0, x0 + bw * 0.85, y0, silk_w, pal.silk);
+                    c.draw_line(x0 + bw * 0.15, y0 + bh, x0 + bw * 0.85, y0 + bh, silk_w, pal.silk);
+                }
+                // Cathode polarity bar on Diodes / LEDs
+                if matches!(part.spec.kind, PartKind::Diode | PartKind::Schottky | PartKind::Zener | PartKind::Led) {
+                    let k_off = Point::new(part.spec.body_w * 0.36, 0.0).rotate_deg(pl.rot_deg);
+                    let kx = to_px_x(pl.x + k_off.x);
+                    let ky = to_px_y(pl.y + k_off.y);
+                    c.fill_circle(kx, ky, (0.20 * sc).clamp(2.0, 3.5), pal.silk);
+                }
+            }
+        }
+
+        // Pad-avoiding reference designators
+        for lbl in &board.silk_labels {
+            let lx = to_px_x(lbl.x);
+            let ly = to_px_y(lbl.y) - (lbl.height_mm as f32 * sc * 0.5);
+            let h_px = ((lbl.height_mm as f32) * sc).clamp(10.0, 22.0);
+            c.draw_text_rotated(
+                &lbl.text,
+                lx,
+                ly,
+                h_px,
+                (h_px * 0.12).clamp(1.2, 2.2),
+                pal.silk,
+                TextAlign::Center,
+                lbl.rot_deg as f32,
+            );
+        }
+    }
+
+    // 7. Unrouted airwires in bright magenta (should be ZERO on clean boards!)
+    for aw in &board.airwires {
+        c.draw_dashed_line(
+            to_px_x(aw.x0),
+            to_px_y(aw.y0),
+            to_px_x(aw.x1),
+            to_px_y(aw.y1),
+            2.0,
+            6.0,
+            4.0,
+            Color::rgb(255, 64, 180),
+        );
+    }
+
+    // Board outline crisp edge
+    c.stroke_rounded_rect(ox, oy, draw_w, draw_h, 1.0 * sc, 2.0, Color::rgb(186, 178, 128));
+
+    // Bottom ruler & scale bar (10 mm)
+    let bar_len = 10.0 * sc;
+    let bx = ox;
+    let by = oy + draw_h + 34.0;
+    c.draw_line(bx, by, bx + bar_len, by, 2.2, Color::rgb(200, 212, 228));
+    c.draw_line(bx, by - 5.0, bx, by + 5.0, 2.0, Color::rgb(200, 212, 228));
+    c.draw_line(bx + bar_len, by - 5.0, bx + bar_len, by + 5.0, 2.0, Color::rgb(200, 212, 228));
+    c.draw_text("10 mm", bx + bar_len * 0.5, by + 10.0, 12.0, 1.3, Color::rgb(180, 194, 214), TextAlign::Center);
+
+    // Dimensions callout
+    c.draw_text(
+        &format!("Outline: {:.1} mm x {:.1} mm  |  Grid: 0.20 mm  |  Clearance: {:.2} mm  |  kirch v{}", board.width_mm, board.height_mm, circuit.board.rules.clearance_mm, env!("CARGO_PKG_VERSION")),
+        ox + draw_w,
+        by - 4.0,
+        12.0,
+        1.2,
+        Color::rgb(148, 166, 190),
+        TextAlign::Right,
+    );
+
+    c.save_png(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::parse_kirch;
+    use crate::pcb::auto_place_pcb;
+    use crate::router::route_pcb;
+
+    #[test]
+    fn test_pour_silkscreen_and_pcb_png_render() {
+        let dsl = r#"
+            board "Render Test" { size: 42mm x 26mm; layers: 2; mask: green }
+            parts {
+                J1: usb_c_power @ (5.5mm, 13mm, 0deg)
+                R1: res_0603 = 1k
+                LED1: led_0603 = green
+                C1: cap_0805 = 10uF
+            }
+            nets {
+                VBUS { J1.VBUS, R1.1, C1.1 } @power(width=0.5mm)
+                LEDA { R1.2, LED1.A }
+                GND  { J1.GND, LED1.K, C1.2 } @pour
+            }
+        "#;
+        let c = parse_kirch(dsl).unwrap();
+        let mut board = auto_place_pcb(&c, 0);
+        route_pcb(&c, &mut board, 4);
+        generate_copper_pours(&c, &mut board);
+        place_silkscreen_labels(&c, &mut board);
+
+        assert!(!board.pours.is_empty());
+        assert_eq!(board.silk_labels.len(), 4);
+        // Verify zero silkscreen-on-pad collisions
+        for lbl in &board.silk_labels {
+            let bb = lbl.bbox();
+            for pad in &board.pads {
+                assert!(!bb.intersects(pad.rect()), "silkscreen {} overlaps pad!", lbl.text);
+            }
+        }
+
+        let tmp = std::env::temp_dir().join("kirch_pcb_render_test");
+        let p_top = tmp.join("top.png");
+        let p_bot = tmp.join("bot.png");
+        render_pcb_png(&c, &board, PcbViewSide::Top, &p_top).unwrap();
+        render_pcb_png(&c, &board, PcbViewSide::Bottom, &p_bot).unwrap();
+        assert!(std::fs::metadata(&p_top).unwrap().len() > 5000);
+        assert!(std::fs::metadata(&p_bot).unwrap().len() > 4000);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
