@@ -77,6 +77,14 @@ fn format_tick(val: f64, unit: &str) -> String {
     }
 }
 
+fn format_scope_v(val: f64) -> String {
+    if !val.is_finite() || val.abs() < 1e-4 {
+        "0V".to_string()
+    } else {
+        format_eng(val, "V")
+    }
+}
+
 /// Render a multi-channel Transient waveform PNG in professional digital oscilloscope style.
 pub fn render_transient_png(
     title: &str,
@@ -265,19 +273,19 @@ pub fn render_transient_png(
 
         if let Some(st) = tran.stats.get(*name) {
             let line1 = format!(
-                "Vpp {}   Avg {}   RMS {}",
-                format_eng(st.vpp, "V"),
-                format_eng(st.avg, "V"),
-                format_eng(st.rms, "V"),
+                "Vpp {}  Avg {}  RMS {}",
+                format_scope_v(st.vpp),
+                format_scope_v(st.avg),
+                format_scope_v(st.rms),
             );
             let line2 = format!(
-                "Min {}   Max {}   Ripple {}",
-                format_eng(st.min, "V"),
-                format_eng(st.max, "V"),
-                format_eng(st.ripple_vpp, "V"),
+                "Min {}  Max {}  Rpl {}",
+                format_scope_v(st.min),
+                format_scope_v(st.max),
+                format_scope_v(st.ripple_vpp),
             );
-            c.draw_text(&line1, cx + 16.0, bar_y + 34.0, 11.5, 1.2, TEXT_PRIMARY, TextAlign::Left);
-            c.draw_text(&line2, cx + 16.0, bar_y + 53.0, 11.5, 1.2, TEXT_MUTED, TextAlign::Left);
+            c.draw_text(&line1, cx + 14.0, bar_y + 34.0, 10.8, 1.15, TEXT_PRIMARY, TextAlign::Left);
+            c.draw_text(&line2, cx + 14.0, bar_y + 53.0, 10.8, 1.15, TEXT_MUTED, TextAlign::Left);
         }
     }
 

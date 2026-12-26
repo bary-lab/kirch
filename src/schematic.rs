@@ -476,8 +476,21 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
     let mut net_labels: Vec<(f64, f64, String)> = Vec::new();
     let mut used_cells = vec![0u16; gw * gh];
 
+    // Pass 1: Place all GND & high-fanout power rail symbols first and mark their bounding cells blocked
+    // so signal wires neatly route around power/GND symbols without ever crossing their text!
+    let mut deferred_signal_nets: Vec<usize> = Vec::new();
+
     for (net_idx, net) in circuit.nets.iter().enumerate() {
         if net.pins.is_empty() {
+            continue;
+        }
+        let is_power_rail = matches!(net.class, crate::circuit::NetClass::Power { .. })
+            || net.name.to_ascii_uppercase().starts_with("V3V3")
+            || net.name.to_ascii_uppercase().starts_with("VCC")
+            || net.name.to_ascii_uppercase().starts_with("VDD");
+
+        if !net.is_ground && !(is_power_rail && net.pins.len() >= 4) {
+            deferred_signal_nets.push(net_idx);
             continue;
         }
 
@@ -488,117 +501,86 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
             endpoints.push((pr.part_idx, pin_pos.x, pin_pos.y, pin_pos.side));
         }
 
-        // Helper: group same-part same-side power/GND pins onto a single neat bus stub (no stacked symbols!)
-        let is_power_rail = matches!(net.class, crate::circuit::NetClass::Power { .. })
-            || net.name.to_ascii_uppercase().starts_with("V3V3")
-            || net.name.to_ascii_uppercase().starts_with("VCC")
-            || net.name.to_ascii_uppercase().starts_with("VDD");
-
-        if net.is_ground || (is_power_rail && endpoints.len() >= 4) {
-            let is_gnd = net.is_ground;
-            type PinSideGroup = HashMap<(usize, u8), Vec<(f64, f64, SchSide)>>;
-            let mut groups: PinSideGroup = HashMap::new();
-            for &(p_idx, px, py, side) in &endpoints {
-                let s_id = match side {
-                    SchSide::Left => 0,
-                    SchSide::Right => 1,
-                    SchSide::Top => 2,
-                    SchSide::Bottom => 3,
-                };
-                groups.entry((p_idx, s_id)).or_default().push((px, py, side));
-            }
-            for (_, mut pts) in groups {
-                pts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-                let side = pts[0].2;
-                if pts.len() >= 2 && matches!(side, SchSide::Left | SchSide::Right) {
-                    // Merge adjacent power/GND pins on a connector into a single vertical bus + 1 symbol!
-                    let bus_x = if side == SchSide::Left {
-                        pts[0].0 - 12.0
-                    } else {
-                        pts[0].0 + 12.0
-                    };
-                    let y_top = pts.first().unwrap().1;
-                    let y_bot = pts.last().unwrap().1;
-                    for &(px, py, _) in &pts {
-                        wires.push(SchWire {
-                            net_idx,
-                            points: vec![(px, py), (bus_x, py)],
-                        });
-                    }
-                    wires.push(SchWire {
-                        net_idx,
-                        points: vec![(bus_x, y_top), (bus_x, y_bot)],
-                    });
-                    if is_gnd {
-                        let gy = y_bot + 12.0;
-                        wires.push(SchWire {
-                            net_idx,
-                            points: vec![(bus_x, y_bot), (bus_x, gy)],
-                        });
-                        power_symbols.push(SchPowerSymbol {
-                            x: bus_x,
-                            y: gy,
-                            label: net.name.clone(),
-                            is_gnd: true,
-                            dir_down: true,
-                        });
-                    } else {
-                        let ty = y_top - 12.0;
-                        wires.push(SchWire {
-                            net_idx,
-                            points: vec![(bus_x, y_top), (bus_x, ty)],
-                        });
-                        power_symbols.push(SchPowerSymbol {
-                            x: bus_x,
-                            y: ty,
-                            label: net.name.clone(),
-                            is_gnd: false,
-                            dir_down: false,
-                        });
-                    }
+        let is_gnd = net.is_ground;
+        type PinSideGroup = HashMap<(usize, u8), Vec<(f64, f64, SchSide)>>;
+        let mut groups: PinSideGroup = HashMap::new();
+        for &(p_idx, px, py, side) in &endpoints {
+            let s_id = match side {
+                SchSide::Left => 0,
+                SchSide::Right => 1,
+                SchSide::Top => 2,
+                SchSide::Bottom => 3,
+            };
+            groups.entry((p_idx, s_id)).or_default().push((px, py, side));
+        }
+        for (_, mut pts) in groups {
+            pts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+            let side = pts[0].2;
+            if pts.len() >= 2 && matches!(side, SchSide::Left | SchSide::Right) {
+                let bus_x = if side == SchSide::Left { pts[0].0 - 12.0 } else { pts[0].0 + 12.0 };
+                let y_top = pts.first().unwrap().1;
+                let y_bot = pts.last().unwrap().1;
+                for &(px, py, _) in &pts {
+                    wires.push(SchWire { net_idx, points: vec![(px, py), (bus_x, py)] });
+                }
+                wires.push(SchWire { net_idx, points: vec![(bus_x, y_top), (bus_x, y_bot)] });
+                if is_gnd {
+                    let gy = y_bot + 12.0;
+                    wires.push(SchWire { net_idx, points: vec![(bus_x, y_bot), (bus_x, gy)] });
+                    power_symbols.push(SchPowerSymbol { x: bus_x, y: gy, label: net.name.clone(), is_gnd: true, dir_down: true });
                 } else {
-                    for &(px, py, s) in &pts {
-                        if is_gnd {
-                            let (gx, gy) = match s {
-                                SchSide::Bottom => (px, py + 12.0),
-                                SchSide::Left => (px - 12.0, py + 12.0),
-                                SchSide::Right => (px + 12.0, py + 12.0),
-                                SchSide::Top => (px + 12.0, py + 12.0),
-                            };
-                            wires.push(SchWire {
-                                net_idx,
-                                points: vec![(px, py), (gx, py), (gx, gy)],
-                            });
-                            power_symbols.push(SchPowerSymbol {
-                                x: gx,
-                                y: gy,
-                                label: net.name.clone(),
-                                is_gnd: true,
-                                dir_down: true,
-                            });
-                        } else {
-                            let (tx, ty) = match s {
-                                SchSide::Top => (px, py - 12.0),
-                                SchSide::Left => (px - 12.0, py - 12.0),
-                                SchSide::Right => (px + 12.0, py - 12.0),
-                                SchSide::Bottom => (px, py + 12.0),
-                            };
-                            wires.push(SchWire {
-                                net_idx,
-                                points: vec![(px, py), (tx, py), (tx, ty)],
-                            });
-                            power_symbols.push(SchPowerSymbol {
-                                x: tx,
-                                y: ty,
-                                label: net.name.clone(),
-                                is_gnd: false,
-                                dir_down: matches!(s, SchSide::Bottom),
-                            });
-                        }
+                    let ty = y_top - 12.0;
+                    wires.push(SchWire { net_idx, points: vec![(bus_x, y_top), (bus_x, ty)] });
+                    power_symbols.push(SchPowerSymbol { x: bus_x, y: ty, label: net.name.clone(), is_gnd: false, dir_down: false });
+                }
+            } else {
+                for &(px, py, s) in &pts {
+                    if is_gnd {
+                        let (gx, gy) = match s {
+                            SchSide::Bottom => (px, py + 12.0),
+                            SchSide::Left => (px - 12.0, py + 12.0),
+                            SchSide::Right => (px + 12.0, py + 12.0),
+                            SchSide::Top => (px + 12.0, py + 12.0),
+                        };
+                        wires.push(SchWire { net_idx, points: vec![(px, py), (gx, py), (gx, gy)] });
+                        power_symbols.push(SchPowerSymbol { x: gx, y: gy, label: net.name.clone(), is_gnd: true, dir_down: true });
+                    } else {
+                        let (tx, ty) = match s {
+                            SchSide::Top => (px, py - 12.0),
+                            SchSide::Left => (px - 12.0, py - 12.0),
+                            SchSide::Right => (px + 12.0, py - 12.0),
+                            SchSide::Bottom => (px, py + 12.0),
+                        };
+                        wires.push(SchWire { net_idx, points: vec![(px, py), (tx, py), (tx, ty)] });
+                        power_symbols.push(SchPowerSymbol { x: tx, y: ty, label: net.name.clone(), is_gnd: false, dir_down: matches!(s, SchSide::Bottom) });
                     }
                 }
             }
-            continue;
+        }
+    }
+
+    // Block power/GND symbol footprints so Pass 2 signal wires never cross power labels
+    for ps in &power_symbols {
+        let r = Rect::from_center(ps.x, ps.y, 34.0, 34.0);
+        let x0 = ((r.min_x / SCH_GRID).floor() as isize).clamp(0, (gw - 1) as isize) as usize;
+        let x1 = ((r.max_x / SCH_GRID).ceil() as isize).clamp(0, (gw - 1) as isize) as usize;
+        let y0 = ((r.min_y / SCH_GRID).floor() as isize).clamp(0, (gh - 1) as isize) as usize;
+        let y1 = ((r.max_y / SCH_GRID).ceil() as isize).clamp(0, (gh - 1) as isize) as usize;
+        for gy in y0..=y1 {
+            for gx in x0..=x1 {
+                blocked[gy * gw + gx] = true;
+            }
+        }
+    }
+
+    // Pass 2: Route all signal nets cleanly around bodies and power symbols
+    for net_idx in deferred_signal_nets {
+        let net = &circuit.nets[net_idx];
+        let mut endpoints: Vec<(usize, f64, f64, SchSide)> = Vec::new();
+        for pr in &net.pins {
+            let p_lay = &parts[pr.part_idx];
+            let pin_pos = &p_lay.pins[pr.pin_idx];
+            endpoints.push((pr.part_idx, pin_pos.x, pin_pos.y, pin_pos.side));
         }
 
         if endpoints.len() == 1 {
@@ -654,7 +636,6 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
             wires.push(SchWire { net_idx, points: path });
         }
 
-        // Place net label on the longest horizontal segment of this net for crisp horizontal reading
         type ScoredSeg = ((f64, f64), (f64, f64), f64);
         let mut best_seg: Option<ScoredSeg> = None;
         for w in wires.iter().filter(|w| w.net_idx == net_idx) {
