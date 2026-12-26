@@ -480,30 +480,64 @@ pub fn render_pcb_png(
     // Main soldermask substrate
     c.fill_rounded_rect(ox, oy, draw_w, draw_h, 1.0 * sc, pal.substrate);
 
-    // 1. Copper Pour (GND plane on active layer)
+    // 1. Copper Pour (GND plane on active layer) with laser-smooth SDF clearance moats & thermal reliefs
     if let Some(pour) = board.pours.iter().find(|p| p.layer == active_layer) {
-        let cell_px = (pour.resolution_mm * scale) as f32;
-        for row in 0..pour.rows {
-            let mut col = 0usize;
-            while col < pour.cols {
-                if !pour.cells[row * pour.cols + col] {
-                    col += 1;
-                    continue;
-                }
-                let start_col = col;
-                while col < pour.cols && pour.cells[row * pour.cols + col] {
-                    col += 1;
-                }
-                let x_mm0 = start_col as f64 * pour.resolution_mm;
-                let x_mm1 = col as f64 * pour.resolution_mm;
-                let y_mm0 = row as f64 * pour.resolution_mm;
-                let rx0 = to_px_x(x_mm0).min(to_px_x(x_mm1));
-                let rx1 = to_px_x(x_mm0).max(to_px_x(x_mm1));
-                let ry0 = to_px_y(y_mm0);
-                c.fill_rect(rx0, ry0, (rx1 - rx0) + 0.4, cell_px + 0.4, pal.pour);
+        let edge_clr = (circuit.board.rules.edge_clearance_mm + 0.05).max(0.50);
+        let moat = (circuit.board.rules.clearance_mm + 0.08).max(0.26);
+
+        // Smooth continuous GND copper pour fill inside edge pullback
+        let px0 = ox + (edge_clr * scale) as f32;
+        let py0 = oy + (edge_clr * scale) as f32;
+        let pw_pour = ((board.width_mm - 2.0 * edge_clr) * scale) as f32;
+        let ph_pour = ((board.height_mm - 2.0 * edge_clr) * scale) as f32;
+        c.fill_rounded_rect(px0, py0, pw_pour, ph_pour, 0.7 * sc, pal.pour);
+
+        // Carve laser-smooth SDF clearance moats around foreign traces on this layer
+        for tr in &board.traces {
+            if tr.layer != active_layer || tr.net_idx == pour.net_idx {
+                continue;
+            }
+            c.draw_line(
+                to_px_x(tr.x0),
+                to_px_y(tr.y0),
+                to_px_x(tr.x1),
+                to_px_y(tr.y1),
+                ((tr.width + 2.0 * moat) as f32) * sc,
+                pal.substrate,
+            );
+        }
+
+        // Carve smooth clearance moats around foreign vias
+        for v in &board.vias {
+            if v.net_idx == pour.net_idx {
+                continue;
+            }
+            c.fill_circle(
+                to_px_x(v.x),
+                to_px_y(v.y),
+                ((v.size * 0.5 + moat) as f32) * sc,
+                pal.substrate,
+            );
+        }
+
+        // Carve smooth clearance / thermal relief moats around pads
+        for pad in &board.pads {
+            if !pad.on_layer(active_layer) {
+                continue;
+            }
+            let same_net = pad.net_idx == Some(pour.net_idx);
+            let pad_moat = if same_net { 0.28 } else { moat };
+            let px = to_px_x(pad.x);
+            let py = to_px_y(pad.y);
+            let mw = ((pad.w + 2.0 * pad_moat) as f32) * sc;
+            let mh = ((pad.h + 2.0 * pad_moat) as f32) * sc;
+            match pad.shape {
+                PadShape::Circle => c.fill_circle(px, py, mw.max(mh) * 0.5, pal.substrate),
+                _ => c.fill_rounded_rect(px - mw * 0.5, py - mh * 0.5, mw, mh, 0.25 * sc, pal.substrate),
             }
         }
-        // Thermal relief spokes
+
+        // Draw crisp thermal relief spokes bridging GND pads to surrounding pour
         for sp in &pour.thermal_spokes {
             c.draw_line(
                 to_px_x(sp.x0),
@@ -530,16 +564,26 @@ pub fn render_pcb_png(
         }
     }
 
-    // 3. Active-layer copper traces (bright crisp solder-masked copper sheen)
+    // 3. Active-layer copper traces with subtle raised-copper center highlight sheen
+    let trace_sheen = Color::rgba(255, 255, 255, 36);
     for tr in &board.traces {
         if tr.layer == active_layer {
+            let tw_px = ((tr.width as f32) * sc).max(2.2);
             c.draw_line(
                 to_px_x(tr.x0),
                 to_px_y(tr.y0),
                 to_px_x(tr.x1),
                 to_px_y(tr.y1),
-                ((tr.width as f32) * sc).max(2.0),
+                tw_px,
                 pal.trace,
+            );
+            c.draw_line(
+                to_px_x(tr.x0),
+                to_px_y(tr.y0),
+                to_px_x(tr.x1),
+                to_px_y(tr.y1),
+                (tw_px * 0.38).max(1.0),
+                trace_sheen,
             );
         }
     }
