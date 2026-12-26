@@ -87,3 +87,9 @@
   - 集成 SPICE DC OP 真实元件功耗与结温升（$\Delta T = P \cdot R_{\theta JA}$）热审查。
   - 实现 `eval --autofix` 硬件自修复闭环：自动丝印避让、多退火种子布局优化 + 拆线重布迭代直至达成 `0 DRC`。
 - **验证状态**：`cargo test` + `clippy -D warnings` 全绿。
+
+## `v0.14.0` — 完整工业制造导出器（RS-274X Gerber / Excellon / BOM / CPL / KiCad）与语法校验
+- **变更内容**：
+  - 新增 `src/export.rs`：实现标准 RS-274X Gerber 导出（F.Cu/B.Cu/In1.Cu/In2.Cu/F.Mask/B.Mask/F.SilkS/Edge.Cuts，含 `G36/G37` 铺铜与热焊盘桥）、Excellon 公制钻孔 `.drl`、JLCPCB 兼容 BOM & CPL CSV、以及原生 KiCad 7/8/9 `.kicad_pro`/`.kicad_sch`/`.kicad_pcb` S-Expression 导出。
+  - 新增严格 `validate_gerber_syntax`、`validate_excellon_syntax`、`validate_sexpr_balanced` 校验器与端到端单测。
+- **验证状态**：`cargo test` + `clippy -D warnings` 全绿。

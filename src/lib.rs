@@ -4,6 +4,7 @@ pub mod canvas;
 pub mod check;
 pub mod circuit;
 pub mod dsl;
+pub mod export;
 pub mod json;
 pub mod library;
 pub mod math;
