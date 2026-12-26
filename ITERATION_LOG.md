@@ -48,3 +48,9 @@
   - 新增 `src/canvas.rs`：实现基于距离场（SDF）的抗锯齿图形原语（圆角矩形、圆、圆环、圆头粗线段、虚线、圆弧、2x2 超采样三角形、Porter-Duff Alpha 混合）。
   - 内置无锯齿 CAD 单线矢量笔画字体（覆盖全部 ASCII 与 `Ω`, `µ`, `°`, `→`），支持任意字号与任意角度旋转渲染。
 - **验证状态**：`cargo test` + `clippy -D warnings` 全绿。
+
+## `v0.8.0` — 专业示波器多通道波形图、双联 Bode 图与 DC 扫描曲线渲染器
+- **变更内容**：
+  - 新增 `src/plot.rs`：实现 Keysight 风格深色荧光示波器多通道瞬态波形图（含荧光外晕、漂亮刻度 Nice-Tick 算法、底部通道 `Vpp/Avg/RMS/Min/Max/Ripple` 仪器测量卡片）。
+  - 实现双联 AC Bode 图（对数频标主副网格、幅频 dB + 连续展开相频、`-3 dB` 虚线参考线与实测截止频率 $f_c$ 发光十字靶标）及 DC 传输扫描图。
+- **验证状态**：`cargo test` + `clippy -D warnings` 全绿。
