@@ -154,3 +154,11 @@
 - **变更内容**：
   - 新增 `tests/mcp_e2e.rs`：通过真实子进程启动 `kirch mcp`，按 MCP JSON-RPC 2.0 协议经 stdio 顺序驱动 `initialize` → `tools/list`（校验恰好 5 工具）→ `kirch_compile` → `kirch_simulate` → `kirch_layout_route` → `kirch_eval(autofix=true)` → `kirch_export` 全闭环并验证所有产物落盘。
 - **验证状态**：37/37 单元与集成测试 + `clippy -D warnings` 全绿。
+
+## `v2.0.0` — 正式发布大版本：全量基准测试报告、中英文文档定稿与终版全量验收
+- **变更内容**：
+  - 产出详实透明的 `BENCHMARK_REPORT.md`（记录 `release-lite` 654.2 KB 与 `release` 1.08 MB 双档实测速度、布通率、过孔数、Gerber 26/26 合规率及 11 项 SPICE 解析理论解精度表）。
+  - 产出完整英文 `README.md` 与简体中文 `README_CN.md`。
+  - 使用最终 `v2.0.0` `release-lite` 单二进制重新生成全部 4 大真实硬件作品终版产物并完成最终全绿验证。
+- **总版本数**：累计 **24 个本地迭代版本**（`v0.1.0`..`v0.15.0` → `v1.0.0`..`v1.7.0` → `v2.0.0`），全程本地 Git 历史与 Tag 管理，无任何远程推送。
+- **验证状态**：37/37 全部测试 + `RUSTFLAGS="-D warnings"` + `clippy --all-targets -- -D warnings` 全绿，`release-lite` 二进制体积 **~654 KB（<< 3.0 MB）**。
