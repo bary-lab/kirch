@@ -149,3 +149,8 @@
   - 在 `src/library.rs` 扩展 `cap_elec_5mm`（径向电解电容）与 `mosfet_to252`（DPAK 大功率 MOSFET），内置封装库扩充至 40 种标准 IPC-7351 封装。
   - 在 `src/main.rs` 新增 `kirch bench` 子命令，全自动实测所有工程的 SPICE 仿真耗时、布局布线耗时与通率、渲染耗时、Gerber/Excellon/KiCad 语法合规率及单二进制体积。
 - **验证状态**：36/36 测试 + `clippy -D warnings` 全绿。
+
+## `v1.7.0` — 真实子进程 Slim 5 工具 MCP JSON-RPC 全闭环集成测试
+- **变更内容**：
+  - 新增 `tests/mcp_e2e.rs`：通过真实子进程启动 `kirch mcp`，按 MCP JSON-RPC 2.0 协议经 stdio 顺序驱动 `initialize` → `tools/list`（校验恰好 5 工具）→ `kirch_compile` → `kirch_simulate` → `kirch_layout_route` → `kirch_eval(autofix=true)` → `kirch_export` 全闭环并验证所有产物落盘。
+- **验证状态**：37/37 单元与集成测试 + `clippy -D warnings` 全绿。
