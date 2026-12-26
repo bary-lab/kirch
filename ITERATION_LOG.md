@@ -93,3 +93,10 @@
   - 新增 `src/export.rs`：实现标准 RS-274X Gerber 导出（F.Cu/B.Cu/In1.Cu/In2.Cu/F.Mask/B.Mask/F.SilkS/Edge.Cuts，含 `G36/G37` 铺铜与热焊盘桥）、Excellon 公制钻孔 `.drl`、JLCPCB 兼容 BOM & CPL CSV、以及原生 KiCad 7/8/9 `.kicad_pro`/`.kicad_sch`/`.kicad_pcb` S-Expression 导出。
   - 新增严格 `validate_gerber_syntax`、`validate_excellon_syntax`、`validate_sexpr_balanced` 校验器与端到端单测。
 - **验证状态**：`cargo test` + `clippy -D warnings` 全绿。
+
+## `v0.15.0` — Slim 5 工具 MCP Server 与全闭环 CLI 编排引擎
+- **变更内容**：
+  - 新增 `src/pipeline.rs`：实现全流程计时与端到端闭环编排（`run_full_build`）以及结构化 JSON 报告序列化。
+  - 新增 `src/mcp.rs`：实现零依赖标准 MCP JSON-RPC 2.0 stdio 服务（兼容 NDJSON 与 Content-Length 帧），精炼暴露 5 大闭环工具：`kirch_compile`、`kirch_simulate`、`kirch_layout_route`、`kirch_eval`、`kirch_export`。
+  - 完善 `src/main.rs` 完整 CLI：`build` / `sim` / `route` / `eval --autofix` / `export` / `mcp` / `parts`。
+- **验证状态**：`cargo test` + `clippy -D warnings` + `release-lite` 体积实测通过。
