@@ -1255,8 +1255,24 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 )?;
                 report.ac.push(res);
             }
-            AnalysisSpec::Transient { .. } => {
-                // Implemented in v0.6.0
+            AnalysisSpec::Transient {
+                t_start,
+                t_stop,
+                t_step,
+                uic,
+                probes,
+            } => {
+                let res = crate::spice_tran::run_transient_analysis(
+                    circuit,
+                    &netlist,
+                    &x_op,
+                    *t_start,
+                    *t_stop,
+                    *t_step,
+                    *uic,
+                    probes,
+                )?;
+                report.transients.push(res);
             }
         }
     }

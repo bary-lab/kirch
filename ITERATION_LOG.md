@@ -36,3 +36,9 @@
   - 新增 `src/spice_ac.rs`：基于 DC 工作点自动冻结全部非线性元件雅可比小信号电导/跨导，含运放主极点米勒电容 $C_{int}=g_{m0}/(2\pi\cdot\text{GBW})$，在每个对数频点执行复数 MNA LU 求解，实现连续相位展开（Phase Unwrapping）与对数插值 `-3 dB` 截止频率/相移提取。
   - 新增硬核理论解析解单测：一阶 RC 低通滤波器（$f_c=1591.55\text{ Hz}$ 误差 `< 0.2%`，相移 `-45.0°`）、二阶 Sallen-Key 巴特沃斯有源低通滤波器（$f_c=1000.0\text{ Hz}$ 误差 `< 0.5%`，相移 `-90°`，阻带 `-40 dB/dec` 滚降）。
 - **验证状态**：`cargo test` + `clippy -D warnings` 全绿。
+
+## `v0.6.0` — 纯 Rust 自适应步长瞬态时域 SPICE 内核（Backward-Euler + Trapezoidal）
+- **变更内容**：
+  - 新增 `src/spice_tran.rs`：实现后向欧拉与梯形法混合自适应步长时域积分，内置运放主极点动态电容、非线性器件 `pnjlim` 迭代、真实 NE555 锁存振荡器模型及多通道 `Vpp/RMS/Avg/Ripple` 统计。
+  - 新增 3 项硬核瞬态物理单测：RLC 欠阻尼二阶阶跃解析解验证（峰值超调误差 `< 0.5%`）、Sallen-Key 双音（400 Hz + 15 kHz）音频滤波瞬态验证、NE555 无稳态多谐振荡器理论周期 $T=\ln(2)(R_A+2R_B)C$ 验证。
+- **验证状态**：`cargo test` + `clippy -D warnings` 全绿。

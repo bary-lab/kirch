@@ -8,3 +8,4 @@ pub mod math;
 pub mod png;
 pub mod spice;
 pub mod spice_ac;
+pub mod spice_tran;
