@@ -9,3 +9,10 @@
   - 初始化本地 Git 仓库 `kirch`，配置 `Cargo.toml`（含 `release-lite` 极简配置：`opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`）。
   - 构建底层公共数学与编码基建：`math`（复数 `Complex64`、工程单位解析与格式化、2D 几何线段距离与包围盒）、`json`（纯 Rust RFC 8259 完整 JSON 解析/序列化器）、`png`（纯 Rust RFC 1950/1951 压缩无损 PNG 编码器）。
 - **验证状态**：`cargo test`（6/6 通过）、`clippy --all-targets -- -D warnings` 全绿、`release-lite` 单二进制编译通过。
+
+## `v0.2.0` — 内置标准元件库与 IPC-7351 封装库
+- **变更内容**：
+  - 新增 `src/library.rs`，内置 38 种标准元件与 IPC-7351 物理封装：0402/0603/0805/1206 阻容、0603/0805/1210 电感、保险丝、SOD-123 普通/肖特基/齐纳二极管、0603/0805 LED、SOT-23 NPN/PNP/NMOS/PMOS、SOIC-8 运放与 NE555、SOT-223/SOT-23-5 LDO、3225 晶振、轻触开关、LGA-8 I2C 传感器、RP2040/ESP32/STM32 模块、USB-C、3.5mm 音频口及多种 2.54mm 排针。
+  - 每个封装均包含真实物理焊盘坐标、钻孔径、丝印体、布局安全包络（Courtyard）、热阻 $R_{\theta JA}$、电气引脚方向（用于 ERC）及引脚别名。
+  - 新增单测自动校验全部 38 种封装的任意相邻焊盘边缘安全间距 $\ge 0.24\text{ mm}$。
+- **验证状态**：`cargo test` + `clippy -D warnings` 全绿。
