@@ -295,6 +295,22 @@ pub fn lookup_component(raw_type: &str) -> Option<ComponentSpec> {
             3.0, 1.2, 1.7, 3.2, 1.6, 150.0, 0.25,
             ("1", &["P", "+", "POS"]), ("2", &["N", "-", "NEG"]),
         ),
+        "cap_elec_5mm" | "cap_elec" => ComponentSpec {
+            type_name: "cap_elec_5mm".to_string(),
+            kind: PartKind::Capacitor,
+            footprint_name: "CP_Radial_D5.0mm_P2.00mm".to_string(),
+            symbol: SymbolStyle::CapacitorPol,
+            body_w: 5.0,
+            body_h: 5.0,
+            courtyard_w: 5.8,
+            courtyard_h: 5.8,
+            rtheta_ja: 120.0,
+            max_power_w: 0.5,
+            pins: vec![
+                pin("1", "+", &["P", "POS"], PinElecType::Passive, -1.0, 0.0, 1.5, 1.5, PadShape::Rect, Some(0.8), SchSide::Left),
+                pin("2", "-", &["N", "NEG"], PinElecType::Passive, 1.0, 0.0, 1.5, 1.5, PadShape::Circle, Some(0.8), SchSide::Right),
+            ],
+        },
 
         // ---- Inductors & Fuses ----
         "ind_0603" | "l_0603" => two_pin_smd(
@@ -412,6 +428,23 @@ pub fn lookup_component(raw_type: &str) -> Option<ComponentSpec> {
                 pin("1", "G", &["GATE"], PinElecType::Input, -0.95, 1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Left),
                 pin("2", "S", &["SOURCE"], PinElecType::Passive, 0.95, 1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Top),
                 pin("3", "D", &["DRAIN"], PinElecType::Passive, 0.0, -1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Bottom),
+            ],
+        },
+        "mosfet_to252" | "dpak_nmos" => ComponentSpec {
+            type_name: "mosfet_to252".to_string(),
+            kind: PartKind::Nmos,
+            footprint_name: "TO-252-2_DPAK".to_string(),
+            symbol: SymbolStyle::Nmos,
+            body_w: 6.6,
+            body_h: 6.1,
+            courtyard_w: 7.8,
+            courtyard_h: 10.4,
+            rtheta_ja: 50.0,
+            max_power_w: 2.5,
+            pins: vec![
+                pin("1", "G", &["GATE"], PinElecType::Input, -2.28, 3.8, 1.3, 2.2, PadShape::RoundRect, None, SchSide::Left),
+                pin("2", "D", &["DRAIN", "TAB"], PinElecType::Passive, 0.0, -2.6, 5.6, 5.4, PadShape::RoundRect, None, SchSide::Top),
+                pin("3", "S", &["SOURCE"], PinElecType::Passive, 2.28, 3.8, 1.3, 2.2, PadShape::RoundRect, None, SchSide::Bottom),
             ],
         },
 
@@ -856,6 +889,7 @@ pub fn all_canonical_types() -> &'static [&'static str] {
         "cap_0603",
         "cap_0805",
         "cap_1206",
+        "cap_elec_5mm",
         "ind_0603",
         "ind_0805",
         "ind_1210",
@@ -869,6 +903,7 @@ pub fn all_canonical_types() -> &'static [&'static str] {
         "pnp_sot23",
         "nmos_sot23",
         "pmos_sot23",
+        "mosfet_to252",
         "opamp_soic8",
         "timer555_soic8",
         "ldo_sot223",

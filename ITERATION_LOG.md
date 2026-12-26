@@ -143,3 +143,9 @@
   - 新增 4 层板实战作品 `examples/04_esp32_4layer_iot.kirch`（蓝油沉金 4 层板 `F.Cu + In1.Cu + In2.Cu + B.Cu`，ESP32-C3 + USB 差分对 + LDO + BME280 + 复位按钮 + 状态 LED），直出全部 8 层 RS-274X Gerber 且 0 DRC。
   - 新增 `tests/physics_verification.rs` 独立物理精度回归套件：覆盖 RC 低通 `< 0.2%` 误差、NPN BJT 共射极直流偏置与中频小信号交流增益（~13.2 dB）、5.1V 齐纳反向击穿并联稳压以及 4 层板 8 层 Gerber 语法 100% 校验。
 - **验证状态**：全部 36 项单测与集成测试 + `clippy -D warnings` 全绿。
+
+## `v1.6.0` — 内置 `kirch bench` 性能基准子命令与 40 种封装库扩展
+- **变更内容**：
+  - 在 `src/library.rs` 扩展 `cap_elec_5mm`（径向电解电容）与 `mosfet_to252`（DPAK 大功率 MOSFET），内置封装库扩充至 40 种标准 IPC-7351 封装。
+  - 在 `src/main.rs` 新增 `kirch bench` 子命令，全自动实测所有工程的 SPICE 仿真耗时、布局布线耗时与通率、渲染耗时、Gerber/Excellon/KiCad 语法合规率及单二进制体积。
+- **验证状态**：36/36 测试 + `clippy -D warnings` 全绿。

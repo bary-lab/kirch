@@ -7,7 +7,9 @@ use std::process;
 
 use kirch::check::evaluate_hardware;
 use kirch::dsl::parse_kirch;
-use kirch::export::export_all_manufacturing;
+use kirch::export::{
+    export_all_manufacturing, validate_excellon_syntax, validate_gerber_syntax, validate_sexpr_balanced,
+};
 use kirch::json::Json;
 use kirch::library::{all_canonical_types, lookup_component};
 use kirch::math::format_eng;
@@ -31,6 +33,7 @@ USAGE:
   kirch eval   <file.kirch> [-o <dir>] [--autofix] [--json]   Run ERC + DRC + Thermal power audit (optional --autofix)
   kirch export <file.kirch> [-o <dir>] [--autofix]            Export RS-274X Gerber, Excellon .drl, BOM/CPL, KiCad files
   kirch mcp                                                   Start Slim 5-tool MCP JSON-RPC 2.0 stdio server
+  kirch bench  <file1.kirch> [file2.kirch ...]                Benchmark simulation, routing, Gerber compliance & binary size
   kirch parts                                                 List built-in standard components and IPC-7351 footprints
   kirch --version                                             Print version",
         env!("CARGO_PKG_VERSION")
@@ -100,6 +103,72 @@ fn run() -> Result<(), String> {
 
     match args[1].as_str() {
         "mcp" => run_mcp_stdio(),
+        "bench" => {
+            let files: Vec<String> = if args.len() > 2 {
+                args[2..].to_vec()
+            } else {
+                vec![
+                    "examples/01_usbc_ldo.kirch".to_string(),
+                    "examples/02_sallen_key_lpf.kirch".to_string(),
+                    "examples/03_rp2040_i2c_devboard.kirch".to_string(),
+                    "examples/04_esp32_4layer_iot.kirch".to_string(),
+                ]
+            };
+            let exe_size = env::current_exe()
+                .ok()
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            println!(
+                "kirch v{} benchmark | binary = {} bytes ({:.1} KB)",
+                env!("CARGO_PKG_VERSION"),
+                exe_size,
+                exe_size as f64 / 1024.0
+            );
+            println!(
+                "{:<30} {:>4} {:>5} {:>7} {:>8} {:>8} {:>8} {:>6} {:>5} {:>4} {:>7}",
+                "PROJECT", "LYR", "PARTS", "SIM_MS", "ROUTE_MS", "REND_MS", "TOTAL_MS", "ROUTE%", "VIAS", "DRC", "GERBER"
+            );
+            for f in &files {
+                let src = fs::read_to_string(f).map_err(|e| format!("read {f}: {e}"))?;
+                let stem = PathBuf::from(f)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("bench")
+                    .to_string();
+                let out_dir = env::temp_dir().join(format!("kirch_bench_{stem}"));
+                let out = run_full_build(&src, &out_dir, true)?;
+                let mut g_ok = 0usize;
+                for gf in &out.artifacts.export.gerber_files {
+                    let txt = fs::read_to_string(gf).map_err(|e| e.to_string())?;
+                    validate_gerber_syntax(&txt)?;
+                    g_ok += 1;
+                }
+                let drl = fs::read_to_string(&out.artifacts.export.drill_file).map_err(|e| e.to_string())?;
+                validate_excellon_syntax(&drl)?;
+                let kpcb = fs::read_to_string(&out.artifacts.export.kicad_pcb).map_err(|e| e.to_string())?;
+                validate_sexpr_balanced(&kpcb)?;
+                let ksch = fs::read_to_string(&out.artifacts.export.kicad_sch).map_err(|e| e.to_string())?;
+                validate_sexpr_balanced(&ksch)?;
+                println!(
+                    "{:<30} {:>3}L {:>5} {:>7.2} {:>8.2} {:>8.2} {:>8.2} {:>5.1}% {:>5} {:>4} {:>2}/{} OK",
+                    out.circuit.board.name,
+                    out.board.layers,
+                    out.circuit.parts.len(),
+                    out.timings.sim_ms,
+                    out.timings.layout_route_ms,
+                    out.timings.render_ms,
+                    out.timings.total_ms,
+                    out.board.routing_completion_pct(&out.circuit),
+                    out.board.vias.len(),
+                    out.eval.drc_errors(),
+                    g_ok,
+                    out.artifacts.export.gerber_files.len(),
+                );
+                let _ = fs::remove_dir_all(&out_dir);
+            }
+            Ok(())
+        }
         "parts" => {
             println!("{:<18} {:<36} {:<6} {:<10}", "TYPE", "FOOTPRINT", "PINS", "RthetaJA");
             for &ty in all_canonical_types() {
