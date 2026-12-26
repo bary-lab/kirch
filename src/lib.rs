@@ -6,3 +6,4 @@ pub mod json;
 pub mod library;
 pub mod math;
 pub mod png;
+pub mod spice;

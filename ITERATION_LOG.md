@@ -22,3 +22,11 @@
   - 新增 `src/circuit.rs` 强类型电路 IR（BoardSpec、DesignRules、PartInstance、NetClass 含信号/电源/差分对/铺铜、Waveform 含 DC/AC/Sin/TwoTone/Pulse/Step、SimSpec 含 OP/DC/AC/Tran/Assert）。
   - 新增 `src/dsl.rs` 手写递归下降 `.kirch` 词法与语法编译器，支持行/列精准错误定位、元件引脚别名解析、引脚冲突短路检测与同名网络合并。
 - **验证状态**：`cargo test` + `clippy -D warnings` 全绿。
+
+## `v0.4.0` — 纯 Rust MNA 非线性 DC 工作点与 DC 扫描 SPICE 内核
+- **变更内容**：
+  - 新增 `src/spice.rs`：实现完整改进节点分析法（MNA）编译器与非线性 Newton-Raphson 求解器（含 SPICE3 `pnjlim` 对数电压阻尼、Gmin stepping、Source stepping）。
+  - 实现全套真实半导体物理模型：Shockley 二极管/肖特基/LED/齐纳击穿、Ebers-Moll NPN/PNP BJT、Shichman-Hodges Level-1 NMOS/PMOS、单极点轨钳位 OpAmp 宏模型、压差+静态电流+能量守恒 LDO 宏模型。
+  - 实现 DC OP、DC Sweep、以及精确元件实时功耗与结温升估算。
+  - 新增 5 项硬核物理理论单测：分压网络功率守恒（误差 `< 1e-7`）、二极管 Shockley 指数方程（误差 `< 0.01%`）、运放反相 `-5x` 与同相 `+10x` 放大（误差 `< 0.2%`）、LDO 稳压与压差扫描、NMOS 饱和区电流验证。
+- **验证状态**：`cargo test` + `clippy -D warnings` 全绿。

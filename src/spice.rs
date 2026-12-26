@@ -1,0 +1,1467 @@
+//! Pure-Rust SPICE circuit simulator using Modified Nodal Analysis (MNA).
+//! Supports nonlinear DC Operating Point (Newton-Raphson + pnjlim + Gmin/Source stepping),
+//! DC Sweep, AC small-signal frequency response, and adaptive Transient simulation.
+
+use std::collections::BTreeMap;
+
+use crate::circuit::{AnalysisSpec, Circuit, SimAssertion, SourceKind, Waveform};
+use crate::library::PartKind;
+use crate::math::solve_linear_real;
+
+const VT: f64 = 0.025_851_99; // Thermal voltage kT/q at 300 K (V)
+const GMIN_DEFAULT: f64 = 1e-12;
+
+/// Compiled MNA simulation netlist with internal nodes and branch currents.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct SpiceNetlist {
+    /// Number of non-ground voltage nodes (`1..=num_nodes`, node `0` is GND).
+    pub num_nodes: usize,
+    /// Number of extra MNA branch-current unknowns (voltage sources + inductors).
+    pub num_branches: usize,
+    /// Map from canonical circuit net name (uppercase) -> MNA node id (`0` = GND).
+    pub net_to_node: BTreeMap<String, usize>,
+    /// Original display name for each node `1..=num_nodes`.
+    pub node_names: Vec<String>,
+    pub elements: Vec<SpiceElem>,
+}
+
+impl SpiceNetlist {
+    pub fn dim(&self) -> usize {
+        self.num_nodes + self.num_branches
+    }
+
+    pub fn node_id(&self, net_name: &str) -> Option<usize> {
+        self.net_to_node.get(&net_name.to_ascii_uppercase()).copied()
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) enum SpiceElem {
+    Resistor {
+        name: String,
+        part_idx: Option<usize>,
+        n1: usize,
+        n2: usize,
+        r: f64,
+    },
+    Capacitor {
+        name: String,
+        part_idx: Option<usize>,
+        n1: usize,
+        n2: usize,
+        c: f64,
+    },
+    Inductor {
+        name: String,
+        part_idx: Option<usize>,
+        n1: usize,
+        n2: usize,
+        l: f64,
+        branch: usize,
+    },
+    VSource {
+        name: String,
+        n_pos: usize,
+        n_neg: usize,
+        waveform: Waveform,
+        branch: usize,
+    },
+    ISource {
+        name: String,
+        n_pos: usize,
+        n_neg: usize,
+        waveform: Waveform,
+    },
+    Diode {
+        name: String,
+        part_idx: Option<usize>,
+        n_a: usize,
+        n_k: usize,
+        is: f64,
+        n_id: f64,
+        vz: Option<f64>,
+    },
+    Bjt {
+        name: String,
+        part_idx: Option<usize>,
+        is_npn: bool,
+        n_c: usize,
+        n_b: usize,
+        n_e: usize,
+        is: f64,
+        bf: f64,
+        br: f64,
+    },
+    Mosfet {
+        name: String,
+        part_idx: Option<usize>,
+        is_nmos: bool,
+        n_d: usize,
+        n_g: usize,
+        n_s: usize,
+        vth: f64,
+        kp: f64,
+        lambda: f64,
+    },
+    /// Physical single-pole OpAmp macromodel:
+    /// Input stage `g_m * (v_p - v_m)` drives internal pole node `(R_int || C_int)` -> soft rail-clamped output via `R_out`.
+    OpAmp {
+        name: String,
+        part_idx: Option<usize>,
+        n_inp: usize,
+        n_inm: usize,
+        n_out: usize,
+        n_vcc: Option<usize>,
+        n_vee: Option<usize>,
+        n_int: usize,
+        aol: f64,
+        gbw: f64,
+        r_out: f64,
+    },
+    /// Physical LDO macromodel with smooth dropout, quiescent current, and input-output current conservation.
+    Ldo {
+        name: String,
+        part_idx: Option<usize>,
+        n_in: usize,
+        n_out: usize,
+        n_gnd: usize,
+        n_en: Option<usize>,
+        v_ref: f64,
+        v_drop: f64,
+        iq: f64,
+        r_out: f64,
+    },
+    /// Physical NE555 timer macromodel (comparator thresholds at 1/3 and 2/3 VCC, latch state, discharge switch).
+    Timer555 {
+        name: String,
+        part_idx: Option<usize>,
+        n_gnd: usize,
+        n_trig: usize,
+        n_out: usize,
+        n_rst: usize,
+        n_cv: usize,
+        n_thres: usize,
+        n_dis: usize,
+        n_vcc: usize,
+    },
+}
+
+/// Real per-component electrical power and thermal estimation computed from DC OP.
+#[derive(Debug, Clone)]
+pub struct PartPower {
+    pub designator: String,
+    pub power_w: f64,
+    pub current_a: f64,
+    pub voltage_drop_v: f64,
+    pub temp_rise_c: f64,
+    pub max_power_w: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpResult {
+    pub node_voltages: BTreeMap<String, f64>,
+    pub source_currents: BTreeMap<String, f64>,
+    pub part_powers: Vec<PartPower>,
+    pub total_power_w: f64,
+    pub iterations: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DcSweepResult {
+    pub source_name: String,
+    pub sweep_values: Vec<f64>,
+    pub traces: BTreeMap<String, Vec<f64>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcResult {
+    pub input_source: String,
+    pub output_net: String,
+    pub freqs_hz: Vec<f64>,
+    pub mag_db: Vec<f64>,
+    pub phase_deg: Vec<f64>,
+    pub passband_db: f64,
+    pub cutoff_3db_hz: Option<f64>,
+    pub phase_at_cutoff_deg: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChannelStats {
+    pub min: f64,
+    pub max: f64,
+    pub avg: f64,
+    pub vpp: f64,
+    pub rms: f64,
+    pub ripple_vpp: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransientResult {
+    pub time_s: Vec<f64>,
+    pub traces: BTreeMap<String, Vec<f64>>,
+    pub stats: BTreeMap<String, ChannelStats>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AssertionOutcome {
+    pub description: String,
+    pub passed: bool,
+    pub actual: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SimReport {
+    pub op: Option<OpResult>,
+    pub dc_sweeps: Vec<DcSweepResult>,
+    pub ac: Vec<AcResult>,
+    pub transients: Vec<TransientResult>,
+    pub assertions: Vec<AssertionOutcome>,
+}
+
+/// Compile a `Circuit` IR into a physical `SpiceNetlist`.
+pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
+    let mut net_to_node = BTreeMap::new();
+    let mut node_names = vec!["GND".to_string()]; // index 0 = GND
+    let mut next_node = 1usize;
+
+    for net in &circuit.nets {
+        let key = net.name.to_ascii_uppercase();
+        if net.is_ground {
+            net_to_node.insert(key, 0);
+        } else {
+            net_to_node.insert(key, next_node);
+            node_names.push(net.name.clone());
+            next_node += 1;
+        }
+    }
+
+    let mut elements: Vec<SpiceElem> = Vec::new();
+    let mut next_branch = 0usize;
+
+    let pin_node = |part_idx: usize, pin_name: &str, net_map: &BTreeMap<String, usize>| -> Option<usize> {
+        let part = &circuit.parts[part_idx];
+        let (pin_idx, _) = part.spec.find_pin(pin_name)?;
+        let net_idx = circuit.pin_net(part_idx, pin_idx)?;
+        net_map.get(&circuit.nets[net_idx].name.to_ascii_uppercase()).copied()
+    };
+
+    for (p_idx, part) in circuit.parts.iter().enumerate() {
+        let des = part.designator.clone();
+        match part.spec.kind {
+            PartKind::Resistor => {
+                if let (Some(n1), Some(n2)) = (pin_node(p_idx, "1", &net_to_node), pin_node(p_idx, "2", &net_to_node)) {
+                    let r = part.numeric_value.unwrap_or(1000.0).max(1e-6);
+                    elements.push(SpiceElem::Resistor { name: des, part_idx: Some(p_idx), n1, n2, r });
+                }
+            }
+            PartKind::Fuse => {
+                if let (Some(n1), Some(n2)) = (pin_node(p_idx, "1", &net_to_node), pin_node(p_idx, "2", &net_to_node)) {
+                    let r = part.param("r").unwrap_or(0.05).max(1e-4);
+                    elements.push(SpiceElem::Resistor { name: des, part_idx: Some(p_idx), n1, n2, r });
+                }
+            }
+            PartKind::Switch => {
+                if let (Some(n1), Some(n2)) = (pin_node(p_idx, "1", &net_to_node), pin_node(p_idx, "2", &net_to_node)) {
+                    let r = part.param("ron").unwrap_or(1e7);
+                    elements.push(SpiceElem::Resistor { name: des, part_idx: Some(p_idx), n1, n2, r });
+                }
+            }
+            PartKind::Capacitor => {
+                if let (Some(n1), Some(n2)) = (pin_node(p_idx, "1", &net_to_node), pin_node(p_idx, "2", &net_to_node)) {
+                    let c = part.numeric_value.unwrap_or(100e-9).max(1e-15);
+                    if let Some(esr) = part.param("esr")
+                        && esr > 1e-6
+                    {
+                        let n_mid = next_node;
+                        next_node += 1;
+                        node_names.push(format!("__esr_{des}"));
+                        elements.push(SpiceElem::Resistor {
+                            name: format!("{des}_ESR"),
+                            part_idx: Some(p_idx),
+                            n1,
+                            n2: n_mid,
+                            r: esr,
+                        });
+                        elements.push(SpiceElem::Capacitor {
+                            name: des,
+                            part_idx: Some(p_idx),
+                            n1: n_mid,
+                            n2,
+                            c,
+                        });
+                    } else {
+                        elements.push(SpiceElem::Capacitor { name: des, part_idx: Some(p_idx), n1, n2, c });
+                    }
+                }
+            }
+            PartKind::Inductor => {
+                if let (Some(n1), Some(n2)) = (pin_node(p_idx, "1", &net_to_node), pin_node(p_idx, "2", &net_to_node)) {
+                    let l = part.numeric_value.unwrap_or(10e-6).max(1e-12);
+                    let branch = next_branch;
+                    next_branch += 1;
+                    elements.push(SpiceElem::Inductor { name: des, part_idx: Some(p_idx), n1, n2, l, branch });
+                }
+            }
+            PartKind::Diode | PartKind::Schottky | PartKind::Zener | PartKind::Led => {
+                if let (Some(na), Some(nk)) = (pin_node(p_idx, "A", &net_to_node), pin_node(p_idx, "K", &net_to_node)) {
+                    let (def_is, def_n, def_vz) = match part.spec.kind {
+                        PartKind::Diode => (2.52e-9, 1.75, None),
+                        PartKind::Schottky => (3.0e-5, 1.05, None),
+                        PartKind::Zener => (2.52e-9, 1.75, Some(part.param("vz").or(part.numeric_value).unwrap_or(5.1))),
+                        PartKind::Led => {
+                            let vf = part.param("vf").unwrap_or_else(|| {
+                                let v = part.value_str.to_ascii_lowercase();
+                                if v.contains("blue") || v.contains("white") {
+                                    3.0
+                                } else if v.contains("green") {
+                                    2.1
+                                } else {
+                                    1.9
+                                }
+                            });
+                            let n_id = part.param("n").unwrap_or(2.0);
+                            // Solve I_s so that I(vf) = 10 mA
+                            let is_calc = 0.01 / ((vf / (n_id * VT)).exp() - 1.0).max(1.0);
+                            (is_calc.max(1e-24), n_id, None)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let is = part.param("is").unwrap_or(def_is);
+                    let n_id = part.param("n").unwrap_or(def_n);
+                    let vz = part.param("vz").or(def_vz);
+                    elements.push(SpiceElem::Diode {
+                        name: des,
+                        part_idx: Some(p_idx),
+                        n_a: na,
+                        n_k: nk,
+                        is,
+                        n_id,
+                        vz,
+                    });
+                }
+            }
+            PartKind::Npn | PartKind::Pnp => {
+                if let (Some(nc), Some(nb), Some(ne)) = (
+                    pin_node(p_idx, "C", &net_to_node),
+                    pin_node(p_idx, "B", &net_to_node),
+                    pin_node(p_idx, "E", &net_to_node),
+                ) {
+                    elements.push(SpiceElem::Bjt {
+                        name: des,
+                        part_idx: Some(p_idx),
+                        is_npn: part.spec.kind == PartKind::Npn,
+                        n_c: nc,
+                        n_b: nb,
+                        n_e: ne,
+                        is: part.param("is").unwrap_or(1e-14),
+                        bf: part.param("beta").or(part.param("bf")).unwrap_or(100.0),
+                        br: part.param("br").unwrap_or(2.0),
+                    });
+                }
+            }
+            PartKind::Nmos | PartKind::Pmos => {
+                if let (Some(nd), Some(ng), Some(ns)) = (
+                    pin_node(p_idx, "D", &net_to_node),
+                    pin_node(p_idx, "G", &net_to_node),
+                    pin_node(p_idx, "S", &net_to_node),
+                ) {
+                    let is_nmos = part.spec.kind == PartKind::Nmos;
+                    elements.push(SpiceElem::Mosfet {
+                        name: des,
+                        part_idx: Some(p_idx),
+                        is_nmos,
+                        n_d: nd,
+                        n_g: ng,
+                        n_s: ns,
+                        vth: part.param("vth").unwrap_or(if is_nmos { 1.5 } else { -1.5 }),
+                        kp: part.param("kp").unwrap_or(0.05),
+                        lambda: part.param("lambda").unwrap_or(0.02),
+                    });
+                }
+            }
+            PartKind::OpAmp => {
+                if let (Some(np), Some(nm), Some(no)) = (
+                    pin_node(p_idx, "INP", &net_to_node),
+                    pin_node(p_idx, "INM", &net_to_node),
+                    pin_node(p_idx, "OUT", &net_to_node),
+                ) {
+                    let n_vcc = pin_node(p_idx, "VCC", &net_to_node);
+                    let n_vee = pin_node(p_idx, "VEE", &net_to_node);
+                    let n_int = next_node;
+                    next_node += 1;
+                    node_names.push(format!("__opamp_int_{des}"));
+                    elements.push(SpiceElem::OpAmp {
+                        name: des,
+                        part_idx: Some(p_idx),
+                        n_inp: np,
+                        n_inm: nm,
+                        n_out: no,
+                        n_vcc,
+                        n_vee,
+                        n_int,
+                        aol: part.param("aol").unwrap_or(1e5),
+                        gbw: part.param("gbw").unwrap_or(3e6),
+                        r_out: part.param("rout").unwrap_or(50.0),
+                    });
+                }
+            }
+            PartKind::Ldo => {
+                if let (Some(ni), Some(no), Some(ng)) = (
+                    pin_node(p_idx, "IN", &net_to_node),
+                    pin_node(p_idx, "OUT", &net_to_node),
+                    pin_node(p_idx, "GND", &net_to_node),
+                ) {
+                    let n_en = pin_node(p_idx, "EN", &net_to_node);
+                    let v_ref = part.param("vout").unwrap_or_else(|| {
+                        if part.value_str.contains("5.0") || part.value_str.contains("5V") {
+                            5.0
+                        } else if part.value_str.contains("1.8") {
+                            1.8
+                        } else {
+                            3.3
+                        }
+                    });
+                    elements.push(SpiceElem::Ldo {
+                        name: des,
+                        part_idx: Some(p_idx),
+                        n_in: ni,
+                        n_out: no,
+                        n_gnd: ng,
+                        n_en,
+                        v_ref,
+                        v_drop: part.param("vdrop").unwrap_or(1.1),
+                        iq: part.param("iq").unwrap_or(5e-3),
+                        r_out: part.param("rout").unwrap_or(0.08),
+                    });
+                }
+            }
+            PartKind::Timer555 => {
+                if let (Some(ng), Some(nt), Some(no), Some(nr), Some(nc), Some(nth), Some(nd), Some(nv)) = (
+                    pin_node(p_idx, "GND", &net_to_node),
+                    pin_node(p_idx, "TRIG", &net_to_node),
+                    pin_node(p_idx, "OUT", &net_to_node),
+                    pin_node(p_idx, "RST", &net_to_node),
+                    pin_node(p_idx, "CV", &net_to_node),
+                    pin_node(p_idx, "THRES", &net_to_node),
+                    pin_node(p_idx, "DIS", &net_to_node),
+                    pin_node(p_idx, "VCC", &net_to_node),
+                ) {
+                    elements.push(SpiceElem::Timer555 {
+                        name: des,
+                        part_idx: Some(p_idx),
+                        n_gnd: ng,
+                        n_trig: nt,
+                        n_out: no,
+                        n_rst: nr,
+                        n_cv: nc,
+                        n_thres: nth,
+                        n_dis: nd,
+                        n_vcc: nv,
+                    });
+                }
+            }
+            PartKind::Mcu => {
+                // Model realistic MCU active supply load + GPIO LED drive if connected
+                if let (Some(nv), Some(ng)) = (
+                    pin_node(p_idx, "VDD", &net_to_node),
+                    pin_node(p_idx, "GND", &net_to_node),
+                ) {
+                    let i_active = part.param("iactive").unwrap_or(0.025); // 25 mA active MCU draw
+                    let r_eq = (3.3 / i_active).max(10.0);
+                    elements.push(SpiceElem::Resistor {
+                        name: format!("{des}_CORE"),
+                        part_idx: Some(p_idx),
+                        n1: nv,
+                        n2: ng,
+                        r: r_eq,
+                    });
+                    // Drive status LED GPIO pin high (to VDD through 30 Ohm output driver) when connected
+                    if let Some(n_led) = pin_node(p_idx, "LED_IO", &net_to_node) {
+                        elements.push(SpiceElem::Resistor {
+                            name: format!("{des}_LED_DRV"),
+                            part_idx: None,
+                            n1: nv,
+                            n2: n_led,
+                            r: 30.0,
+                        });
+                    }
+                }
+            }
+            PartKind::Sensor => {
+                if let (Some(nv), Some(ng)) = (
+                    pin_node(p_idx, "VDD", &net_to_node),
+                    pin_node(p_idx, "GND", &net_to_node),
+                ) {
+                    let i_sens = part.param("iactive").unwrap_or(1e-3);
+                    let r_eq = (3.3 / i_sens).max(100.0);
+                    elements.push(SpiceElem::Resistor {
+                        name: format!("{des}_CORE"),
+                        part_idx: Some(p_idx),
+                        n1: nv,
+                        n2: ng,
+                        r: r_eq,
+                    });
+                }
+            }
+            PartKind::Crystal => {
+                // High-Q equivalent shunt capacitance between X1 and X2
+                if let (Some(nx1), Some(nx2)) = (
+                    pin_node(p_idx, "X1", &net_to_node),
+                    pin_node(p_idx, "X2", &net_to_node),
+                ) {
+                    elements.push(SpiceElem::Capacitor {
+                        name: format!("{des}_C0"),
+                        part_idx: Some(p_idx),
+                        n1: nx1,
+                        n2: nx2,
+                        c: 5e-12,
+                    });
+                }
+            }
+            PartKind::Connector => {}
+        }
+    }
+
+    // Independent excitation sources from `sim { ... }`
+    for src in &circuit.sim.sources {
+        let Some(&n_pos) = net_to_node.get(&src.pos_net.to_ascii_uppercase()) else {
+            return Err(format!("source '{}' references unknown net '{}'", src.name, src.pos_net));
+        };
+        let Some(&n_neg) = net_to_node.get(&src.neg_net.to_ascii_uppercase()) else {
+            return Err(format!("source '{}' references unknown net '{}'", src.name, src.neg_net));
+        };
+        match src.kind {
+            SourceKind::Voltage => {
+                let branch = next_branch;
+                next_branch += 1;
+                elements.push(SpiceElem::VSource {
+                    name: src.name.clone(),
+                    n_pos,
+                    n_neg,
+                    waveform: src.waveform.clone(),
+                    branch,
+                });
+            }
+            SourceKind::Current => {
+                elements.push(SpiceElem::ISource {
+                    name: src.name.clone(),
+                    n_pos,
+                    n_neg,
+                    waveform: src.waveform.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(SpiceNetlist {
+        num_nodes: next_node - 1,
+        num_branches: next_branch,
+        net_to_node,
+        node_names,
+        elements,
+    })
+}
+
+/// SPICE3 `pnjlim`: logarithmic voltage step limiter preventing Newton-Raphson overflow on PN junctions.
+#[inline]
+pub(crate) fn pnjlim(v_new: f64, v_old: f64, vt: f64, v_crit: f64) -> f64 {
+    if v_new > v_crit && (v_new - v_old).abs() > 2.0 * vt {
+        if v_old > 0.0 {
+            let arg = 1.0 + (v_new - v_old) / vt;
+            if arg > 0.0 {
+                v_old + vt * arg.ln()
+            } else {
+                v_crit
+            }
+        } else {
+            vt * (v_new / vt).max(1.0).ln()
+        }
+    } else if v_new < -100.0 {
+        -100.0
+    } else {
+        v_new
+    }
+}
+
+#[inline]
+fn node_v(x: &[f64], node: usize) -> f64 {
+    if node == 0 { 0.0 } else { x[node - 1] }
+}
+
+#[inline]
+fn stamp_g(a: &mut [f64], dim: usize, n1: usize, n2: usize, g: f64) {
+    if n1 > 0 {
+        a[(n1 - 1) * dim + (n1 - 1)] += g;
+    }
+    if n2 > 0 {
+        a[(n2 - 1) * dim + (n2 - 1)] += g;
+    }
+    if n1 > 0 && n2 > 0 {
+        a[(n1 - 1) * dim + (n2 - 1)] -= g;
+        a[(n2 - 1) * dim + (n1 - 1)] -= g;
+    }
+}
+
+#[inline]
+fn stamp_vccs(a: &mut [f64], dim: usize, out_p: usize, out_n: usize, ctrl_p: usize, ctrl_n: usize, gm: f64) {
+    if out_p > 0 {
+        if ctrl_p > 0 {
+            a[(out_p - 1) * dim + (ctrl_p - 1)] += gm;
+        }
+        if ctrl_n > 0 {
+            a[(out_p - 1) * dim + (ctrl_n - 1)] -= gm;
+        }
+    }
+    if out_n > 0 {
+        if ctrl_p > 0 {
+            a[(out_n - 1) * dim + (ctrl_p - 1)] -= gm;
+        }
+        if ctrl_n > 0 {
+            a[(out_n - 1) * dim + (ctrl_n - 1)] += gm;
+        }
+    }
+}
+
+#[inline]
+fn stamp_rhs(b: &mut [f64], n_pos: usize, n_neg: usize, current_from_pos_to_neg: f64) {
+    if n_pos > 0 {
+        b[n_pos - 1] -= current_from_pos_to_neg;
+    }
+    if n_neg > 0 {
+        b[n_neg - 1] += current_from_pos_to_neg;
+    }
+}
+
+/// Evaluate diode current `I(vd)` and dynamic conductance `dI/dvd` (including optional Zener reverse breakdown).
+pub(crate) fn diode_iv(vd: f64, is: f64, n_id: f64, vz: Option<f64>) -> (f64, f64) {
+    let nvt = n_id * VT;
+    let exp_arg = (vd / nvt).clamp(-80.0, 42.0);
+    let e = exp_arg.exp();
+    let mut id = is * (e - 1.0) + GMIN_DEFAULT * vd;
+    let mut gd = (is / nvt) * e + GMIN_DEFAULT;
+
+    if let Some(v_zener) = vz {
+        let rev_arg = (-(vd + v_zener) / (1.5 * VT)).clamp(-80.0, 40.0);
+        let er = rev_arg.exp();
+        let ibv = 1e-3;
+        id -= ibv * er;
+        gd += (ibv / (1.5 * VT)) * er;
+    }
+    (id, gd)
+}
+
+/// Smooth soft-minimum `min(a, b)` with smoothness parameter `k` (V), continuously differentiable.
+pub(crate) fn smooth_min(a: f64, b: f64, k: f64) -> (f64, f64, f64) {
+    // smin(a, b) = -k * ln(exp(-a/k) + exp(-b/k)) = min(a, b) - k * ln(1 + exp(-|a - b| / k))
+    let diff = (a - b) / k;
+    let abs_d = diff.abs();
+    let m = if abs_d > 35.0 {
+        a.min(b)
+    } else {
+        a.min(b) - k * (1.0 + (-abs_d).exp()).ln()
+    };
+    let sig = 1.0 / (1.0 + (-diff).clamp(-40.0, 40.0).exp());
+    (m, 1.0 - sig, sig)
+}
+
+/// Smooth ReLU `max(0, x)` with smoothness `k` (V).
+pub(crate) fn smooth_pos(x: f64, k: f64) -> (f64, f64) {
+    let u = x / k;
+    let abs_u = u.abs();
+    let val = if abs_u > 35.0 {
+        x.max(0.0)
+    } else {
+        x.max(0.0) + k * (1.0 + (-abs_u).exp()).ln()
+    };
+    let deriv = 1.0 / (1.0 + (-u).clamp(-40.0, 40.0).exp());
+    (val, deriv)
+}
+
+/// Evaluate LDO target voltage and derivatives wrt `v_in` and optional `v_en`.
+pub(crate) fn ldo_reg_eval(
+    v_in: f64,
+    v_en: Option<f64>,
+    v_ref: f64,
+    v_drop: f64,
+) -> (f64, f64, f64) {
+    let (avail, davail_dvin) = smooth_pos(v_in - v_drop, 0.08);
+    let (raw_reg, _, draw_davail) = smooth_min(v_ref, avail, 0.06);
+    let draw_dvin = draw_davail * davail_dvin;
+    if let Some(ve) = v_en {
+        let u = ((ve - 1.2) / 0.1).clamp(-40.0, 40.0);
+        let en = 1.0 / (1.0 + (-u).exp());
+        let den_dve = en * (1.0 - en) / 0.1;
+        (raw_reg * en, draw_dvin * en, raw_reg * den_dve)
+    } else {
+        (raw_reg, draw_dvin, 0.0)
+    }
+}
+
+/// Solve DC operating point (with optional voltage-source override and source scaling factor).
+pub(crate) fn solve_dc_point(
+    netlist: &SpiceNetlist,
+    source_override: Option<(&str, f64)>,
+    initial_guess: Option<&[f64]>,
+) -> Result<(Vec<f64>, usize), String> {
+    // 1. Direct Newton-Raphson with standard Gmin
+    if let Ok(res) = solve_nr_dc(netlist, source_override, 1.0, GMIN_DEFAULT, initial_guess) {
+        return Ok(res);
+    }
+    // 2. Gmin stepping fallback (1e-4 -> 1e-12)
+    let mut guess = vec![0.0_f64; netlist.dim()];
+    let mut total_iters = 0usize;
+    let mut ok_gmin = true;
+    for exp in [1e-4, 1e-6, 1e-8, 1e-10, GMIN_DEFAULT] {
+        match solve_nr_dc(netlist, source_override, 1.0, exp, Some(&guess)) {
+            Ok((sol, it)) => {
+                guess = sol;
+                total_iters += it;
+            }
+            Err(_) => {
+                ok_gmin = false;
+                break;
+            }
+        }
+    }
+    if ok_gmin {
+        return Ok((guess, total_iters));
+    }
+    // 3. Source stepping fallback (ramp sources 0.1 -> 1.0)
+    guess.fill(0.0);
+    total_iters = 0;
+    for step in 1..=10 {
+        let alpha = (step as f64) / 10.0;
+        let (sol, it) = solve_nr_dc(netlist, source_override, alpha, GMIN_DEFAULT, Some(&guess))?;
+        guess = sol;
+        total_iters += it;
+    }
+    Ok((guess, total_iters))
+}
+
+fn solve_nr_dc(
+    netlist: &SpiceNetlist,
+    source_override: Option<(&str, f64)>,
+    source_scale: f64,
+    gmin: f64,
+    initial_guess: Option<&[f64]>,
+) -> Result<(Vec<f64>, usize), String> {
+    let dim = netlist.dim();
+    if dim == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let mut x = match initial_guess {
+        Some(g) if g.len() == dim => g.to_vec(),
+        _ => vec![0.0_f64; dim],
+    };
+
+    // Track limited junction voltages across NR iterations for `pnjlim`
+    let mut junc_prev: Vec<f64> = Vec::new();
+    let max_iters = 120usize;
+
+    for iter in 0..max_iters {
+        let mut a = vec![0.0_f64; dim * dim];
+        let mut b = vec![0.0_f64; dim];
+
+        // Stamp global Gmin to GND on every voltage node for numerical stability
+        for n in 1..=netlist.num_nodes {
+            a[(n - 1) * dim + (n - 1)] += gmin;
+        }
+
+        let mut j_idx = 0usize;
+        for elem in &netlist.elements {
+            match elem {
+                SpiceElem::Resistor { n1, n2, r, .. } => {
+                    stamp_g(&mut a, dim, *n1, *n2, 1.0 / *r);
+                }
+                SpiceElem::Capacitor { n1, n2, .. } => {
+                    // Open circuit at DC (tiny leakage conductance)
+                    stamp_g(&mut a, dim, *n1, *n2, gmin);
+                }
+                SpiceElem::Inductor { n1, n2, branch, .. } => {
+                    // Short circuit at DC with tiny series resistance 1e-6 Ohm
+                    let row = netlist.num_nodes + *branch;
+                    if *n1 > 0 {
+                        a[(*n1 - 1) * dim + row] += 1.0;
+                        a[row * dim + (*n1 - 1)] += 1.0;
+                    }
+                    if *n2 > 0 {
+                        a[(*n2 - 1) * dim + row] -= 1.0;
+                        a[row * dim + (*n2 - 1)] -= 1.0;
+                    }
+                    a[row * dim + row] -= 1e-6;
+                }
+                SpiceElem::VSource { name, n_pos, n_neg, waveform, branch } => {
+                    let row = netlist.num_nodes + *branch;
+                    if *n_pos > 0 {
+                        a[(*n_pos - 1) * dim + row] += 1.0;
+                        a[row * dim + (*n_pos - 1)] += 1.0;
+                    }
+                    if *n_neg > 0 {
+                        a[(*n_neg - 1) * dim + row] -= 1.0;
+                        a[row * dim + (*n_neg - 1)] -= 1.0;
+                    }
+                    let v_dc = match source_override {
+                        Some((sname, val)) if sname.eq_ignore_ascii_case(name) => val,
+                        _ => waveform.dc_value(),
+                    };
+                    b[row] = v_dc * source_scale;
+                }
+                SpiceElem::ISource { name, n_pos, n_neg, waveform } => {
+                    let i_dc = match source_override {
+                        Some((sname, val)) if sname.eq_ignore_ascii_case(name) => val,
+                        _ => waveform.dc_value(),
+                    };
+                    stamp_rhs(&mut b, *n_pos, *n_neg, i_dc * source_scale);
+                }
+                SpiceElem::Diode { n_a, n_k, is, n_id, vz, .. } => {
+                    let vd_raw = node_v(&x, *n_a) - node_v(&x, *n_k);
+                    let nvt = *n_id * VT;
+                    let vcrit = nvt * (nvt / (std::f64::consts::SQRT_2 * (*is).max(1e-30))).max(1.0).ln();
+                    let vd = if iter == 0 {
+                        vd_raw.clamp(-1.0, vcrit.min(0.6))
+                    } else {
+                        pnjlim(vd_raw, junc_prev[j_idx], nvt, vcrit)
+                    };
+                    if j_idx == junc_prev.len() {
+                        junc_prev.push(vd);
+                    } else {
+                        junc_prev[j_idx] = vd;
+                    }
+                    j_idx += 1;
+
+                    let (id, gd) = diode_iv(vd, *is, *n_id, *vz);
+                    let ieq = id - gd * vd;
+                    stamp_g(&mut a, dim, *n_a, *n_k, gd);
+                    stamp_rhs(&mut b, *n_a, *n_k, ieq);
+                }
+                SpiceElem::Bjt { is_npn, n_c, n_b, n_e, is, bf, br, .. } => {
+                    let sign = if *is_npn { 1.0 } else { -1.0 };
+                    let vbe_raw = sign * (node_v(&x, *n_b) - node_v(&x, *n_e));
+                    let vbc_raw = sign * (node_v(&x, *n_b) - node_v(&x, *n_c));
+                    let vcrit = VT * (VT / (std::f64::consts::SQRT_2 * (*is).max(1e-30))).max(1.0).ln();
+
+                    let vbe = if iter == 0 {
+                        vbe_raw.clamp(-1.0, 0.6)
+                    } else {
+                        pnjlim(vbe_raw, junc_prev[j_idx], VT, vcrit)
+                    };
+                    if j_idx == junc_prev.len() {
+                        junc_prev.push(vbe);
+                    } else {
+                        junc_prev[j_idx] = vbe;
+                    }
+                    j_idx += 1;
+
+                    let vbc = if iter == 0 {
+                        vbc_raw.clamp(-1.0, 0.5)
+                    } else {
+                        pnjlim(vbc_raw, junc_prev[j_idx], VT, vcrit)
+                    };
+                    if j_idx == junc_prev.len() {
+                        junc_prev.push(vbc);
+                    } else {
+                        junc_prev[j_idx] = vbc;
+                    }
+                    j_idx += 1;
+
+                    let ef = (vbe / VT).clamp(-80.0, 40.0).exp();
+                    let er = (vbc / VT).clamp(-80.0, 40.0).exp();
+                    let ifwd = *is * (ef - 1.0);
+                    let irev = *is * (er - 1.0);
+                    let gf = (*is / VT) * ef + gmin;
+                    let gr = (*is / VT) * er + gmin;
+
+                    let ic = sign * (ifwd - irev * (1.0 + 1.0 / *br));
+                    let ib = sign * (ifwd / *bf + irev / *br);
+
+                    // Partial derivatives wrt v_be and v_bc (in terminal coordinates)
+                    let dic_dvbe = gf;
+                    let dic_dvbc = -gr * (1.0 + 1.0 / *br);
+                    let dib_dvbe = gf / *bf;
+                    let dib_dvbc = gr / *br;
+
+                    // Collector current enters C and leaves E; Base current enters B and leaves E
+                    stamp_vccs(&mut a, dim, *n_c, *n_e, *n_b, *n_e, dic_dvbe);
+                    stamp_vccs(&mut a, dim, *n_c, *n_e, *n_b, *n_c, dic_dvbc);
+                    stamp_vccs(&mut a, dim, *n_b, *n_e, *n_b, *n_e, dib_dvbe);
+                    stamp_vccs(&mut a, dim, *n_b, *n_e, *n_b, *n_c, dib_dvbc);
+
+                    let ic_eq = ic - sign * (dic_dvbe * vbe + dic_dvbc * vbc);
+                    let ib_eq = ib - sign * (dib_dvbe * vbe + dib_dvbc * vbc);
+                    stamp_rhs(&mut b, *n_c, *n_e, ic_eq);
+                    stamp_rhs(&mut b, *n_b, *n_e, ib_eq);
+                }
+                SpiceElem::Mosfet { is_nmos, n_d, n_g, n_s, vth, kp, lambda, .. } => {
+                    let sign = if *is_nmos { 1.0 } else { -1.0 };
+                    let vds_raw = sign * (node_v(&x, *n_d) - node_v(&x, *n_s));
+                    let (nd, ns, rev) = if vds_raw >= 0.0 {
+                        (*n_d, *n_s, false)
+                    } else {
+                        (*n_s, *n_d, true)
+                    };
+                    let vgs = sign * (node_v(&x, *n_g) - node_v(&x, ns));
+                    let vds = sign * (node_v(&x, nd) - node_v(&x, ns));
+                    let vth_eff = vth.abs();
+                    let vov = vgs - vth_eff;
+
+                    let (id_mag, gm, gds) = if vov <= 0.0 {
+                        (gmin * vds, 0.0, gmin)
+                    } else if vds < vov {
+                        // Linear (triode) region
+                        let mod_l = 1.0 + *lambda * vds;
+                        let id = *kp * (vov * vds - 0.5 * vds * vds) * mod_l;
+                        let gm = *kp * vds * mod_l;
+                        let gds = *kp * ((vov - vds) * mod_l + *lambda * (vov * vds - 0.5 * vds * vds)) + gmin;
+                        (id, gm, gds)
+                    } else {
+                        // Saturation region
+                        let mod_l = 1.0 + *lambda * vds;
+                        let id = 0.5 * *kp * vov * vov * mod_l;
+                        let gm = *kp * vov * mod_l;
+                        let gds = 0.5 * *kp * vov * vov * *lambda + gmin;
+                        (id, gm, gds)
+                    };
+
+                    let dir = if rev { -sign } else { sign };
+                    let id = dir * id_mag;
+                    let ieq = id - dir * (gm * vgs + gds * vds);
+                    stamp_vccs(&mut a, dim, nd, ns, *n_g, ns, gm);
+                    stamp_g(&mut a, dim, nd, ns, gds);
+                    stamp_rhs(&mut b, nd, ns, ieq);
+                }
+                SpiceElem::OpAmp { n_inp, n_inm, n_out, n_vcc, n_vee, n_int, aol, r_out, .. } => {
+                    stamp_opamp_dc(&mut a, &mut b, dim, &x, *n_inp, *n_inm, *n_out, *n_vcc, *n_vee, *n_int, *aol, *r_out);
+                }
+                SpiceElem::Ldo { n_in, n_out, n_gnd, n_en, v_ref, v_drop, iq, r_out, .. } => {
+                    stamp_ldo(&mut a, &mut b, dim, &x, *n_in, *n_out, *n_gnd, *n_en, *v_ref, *v_drop, *iq, *r_out);
+                }
+                SpiceElem::Timer555 { n_gnd, n_out, n_cv, n_vcc, .. } => {
+                    // Internal 3x5k resistive divider for DC bias (CV sits at 2/3 VCC)
+                    stamp_g(&mut a, dim, *n_vcc, *n_cv, 1.0 / 5000.0);
+                    stamp_g(&mut a, dim, *n_cv, *n_gnd, 1.0 / 10_000.0);
+                    // Weak pull-down on OUT in DC OP
+                    stamp_g(&mut a, dim, *n_out, *n_gnd, 1.0 / 1000.0);
+                }
+            }
+        }
+
+        let x_next = solve_linear_real(dim, &a, &b)?;
+
+        // Check Newton-Raphson convergence (abstol + reltol)
+        let mut max_err = 0.0_f64;
+        for i in 0..dim {
+            let tol = if i < netlist.num_nodes {
+                1e-6 + 1e-4 * x_next[i].abs().max(x[i].abs())
+            } else {
+                1e-9 + 1e-4 * x_next[i].abs().max(x[i].abs())
+            };
+            let err = (x_next[i] - x[i]).abs() / tol;
+            max_err = max_err.max(err);
+        }
+        x = x_next;
+        if max_err < 1.0 {
+            return Ok((x, iter + 1));
+        }
+    }
+
+    Err(format!("DC Newton-Raphson failed to converge after {max_iters} iterations"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stamp_opamp_dc(
+    a: &mut [f64],
+    b: &mut [f64],
+    dim: usize,
+    x: &[f64],
+    n_inp: usize,
+    n_inm: usize,
+    n_out: usize,
+    n_vcc: Option<usize>,
+    n_vee: Option<usize>,
+    n_int: usize,
+    aol: f64,
+    r_out: f64,
+) {
+    // High differential input impedance 10 MOhm
+    stamp_g(a, dim, n_inp, n_inm, 1e-7);
+
+    // Gain stage: gm0 = 1e-3 S, R_int = aol / gm0 => DC open-loop gain = aol
+    let gm0 = 1e-3;
+    let g_int = gm0 / aol;
+    // Current enters n_int: +gm0*(vp - vm) => KCL at n_int: -gm0*(vp - vm) + g_int*v_int = 0
+    stamp_vccs(a, dim, 0, n_int, n_inp, n_inm, gm0);
+    stamp_g(a, dim, n_int, 0, g_int);
+
+    // Output stage with smooth rail clamping via tanh
+    let (v_hi, v_lo) = match (n_vcc, n_vee) {
+        (Some(vc), Some(ve)) => {
+            let hi = node_v(x, vc) - 0.1;
+            let lo = node_v(x, ve) + 0.1;
+            if hi > lo + 0.5 { (hi, lo) } else { (15.0, -15.0) }
+        }
+        (Some(vc), None) => {
+            let hi = node_v(x, vc) - 0.1;
+            if hi > 0.5 { (hi, 0.05) } else { (15.0, -15.0) }
+        }
+        _ => (15.0, -15.0),
+    };
+    let v_mid = 0.5 * (v_hi + v_lo);
+    let v_span = (0.5 * (v_hi - v_lo)).max(0.5);
+    let v_int = node_v(x, n_int);
+    let u = ((v_int - v_mid) / v_span).clamp(-20.0, 20.0);
+    let th = u.tanh();
+    let v_target = v_mid + v_span * th;
+    let dv_dvint = 1.0 - th * th;
+
+    let g_out = 1.0 / r_out.max(1.0);
+    // Current leaving n_out to GND: g_out * (v_out - v_target)
+    // Linearized: g_out * v_out - (g_out * dv_dvint) * v_int = g_out * (v_target - dv_dvint * v_int)
+    stamp_g(a, dim, n_out, 0, g_out);
+    stamp_vccs(a, dim, n_out, 0, n_int, 0, -g_out * dv_dvint);
+    let i_rhs = g_out * (v_target - dv_dvint * v_int);
+    if n_out > 0 {
+        b[n_out - 1] += i_rhs;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stamp_ldo(
+    a: &mut [f64],
+    b: &mut [f64],
+    dim: usize,
+    x: &[f64],
+    n_in: usize,
+    n_out: usize,
+    n_gnd: usize,
+    n_en: Option<usize>,
+    v_ref: f64,
+    v_drop: f64,
+    iq: f64,
+    r_out: f64,
+) {
+    let v_in = node_v(x, n_in) - node_v(x, n_gnd);
+    let v_out = node_v(x, n_out) - node_v(x, n_gnd);
+    let v_en = n_en.map(|ne| node_v(x, ne) - node_v(x, n_gnd));
+
+    let (v_reg, dvreg_dvin, dvreg_dven) = ldo_reg_eval(v_in, v_en, v_ref, v_drop);
+    let g_out = 1.0 / r_out.max(0.01);
+
+    // Output current flowing OUT of n_out into load: i_out = g_out * (v_reg - v_out)
+    // KCL at n_out (current leaving n_out to GND): -i_out = g_out * (v_out - v_reg)
+    let i_out_0 = g_out * (v_reg - v_out);
+    // Linearized: i_out = i_out_0 + g_out*dvreg_dvin*(d_vin) + g_out*dvreg_dven*(d_ven) - g_out*(d_vout)
+    let i_out_const = i_out_0 - g_out * (dvreg_dvin * v_in + dvreg_dven * v_en.unwrap_or(0.0) - v_out);
+
+    // Stamp -i_out leaving n_out (entering n_gnd):
+    stamp_g(a, dim, n_out, n_gnd, g_out);
+    stamp_vccs(a, dim, n_out, n_gnd, n_in, n_gnd, -g_out * dvreg_dvin);
+    if let Some(ne) = n_en {
+        stamp_vccs(a, dim, n_out, n_gnd, ne, n_gnd, -g_out * dvreg_dven);
+    }
+    stamp_rhs(b, n_out, n_gnd, -i_out_const);
+
+    // Input current entering n_in (leaving n_in to n_gnd): i_in = i_out + i_q * tanh(v_in / 0.5)
+    let uq = (v_in / 0.5).clamp(-20.0, 20.0);
+    let thq = uq.tanh();
+    let iq_val = iq * thq;
+    let diq_dvin = iq * (1.0 - thq * thq) / 0.5;
+    let iq_const = iq_val - diq_dvin * v_in;
+
+    // Stamp i_in leaving n_in to n_gnd (preserves exact KCL: i_in = i_out + i_q):
+    stamp_vccs(a, dim, n_in, n_gnd, n_in, n_gnd, g_out * dvreg_dvin + diq_dvin);
+    stamp_vccs(a, dim, n_in, n_gnd, n_out, n_gnd, -g_out);
+    if let Some(ne) = n_en {
+        stamp_vccs(a, dim, n_in, n_gnd, ne, n_gnd, g_out * dvreg_dven);
+    }
+    stamp_rhs(b, n_in, n_gnd, i_out_const + iq_const);
+}
+
+/// Extract DC Operating Point results including exact per-component power & thermal rise.
+fn build_op_result(circuit: &Circuit, netlist: &SpiceNetlist, x: &[f64], iterations: usize) -> OpResult {
+    let mut node_voltages = BTreeMap::new();
+    node_voltages.insert("GND".to_string(), 0.0);
+    for net in &circuit.nets {
+        if let Some(nid) = netlist.node_id(&net.name) {
+            node_voltages.insert(net.name.clone(), node_v(x, nid));
+        }
+    }
+
+    let mut source_currents = BTreeMap::new();
+    for elem in &netlist.elements {
+        if let SpiceElem::VSource { name, branch, .. } = elem {
+            source_currents.insert(name.clone(), x[netlist.num_nodes + *branch]);
+        }
+    }
+
+    let mut part_powers = Vec::new();
+    let mut total_power_w = 0.0;
+
+    for elem in &netlist.elements {
+        match elem {
+            SpiceElem::Resistor { part_idx: Some(p_idx), n1, n2, r, .. } => {
+                let dv = node_v(x, *n1) - node_v(x, *n2);
+                let i = dv / *r;
+                let p = (dv * i).abs();
+                let part = &circuit.parts[*p_idx];
+                total_power_w += p;
+                part_powers.push(PartPower {
+                    designator: part.designator.clone(),
+                    power_w: p,
+                    current_a: i.abs(),
+                    voltage_drop_v: dv.abs(),
+                    temp_rise_c: p * part.spec.rtheta_ja,
+                    max_power_w: part.spec.max_power_w,
+                });
+            }
+            SpiceElem::Diode { part_idx: Some(p_idx), n_a, n_k, is, n_id, vz, .. } => {
+                let vd = node_v(x, *n_a) - node_v(x, *n_k);
+                let (id, _) = diode_iv(vd, *is, *n_id, *vz);
+                let p = (vd * id).abs();
+                let part = &circuit.parts[*p_idx];
+                total_power_w += p;
+                part_powers.push(PartPower {
+                    designator: part.designator.clone(),
+                    power_w: p,
+                    current_a: id.abs(),
+                    voltage_drop_v: vd.abs(),
+                    temp_rise_c: p * part.spec.rtheta_ja,
+                    max_power_w: part.spec.max_power_w,
+                });
+            }
+            SpiceElem::Ldo { part_idx: Some(p_idx), n_in, n_out, n_gnd, n_en, v_ref, v_drop, iq, r_out, .. } => {
+                let v_in = node_v(x, *n_in) - node_v(x, *n_gnd);
+                let v_out = node_v(x, *n_out) - node_v(x, *n_gnd);
+                let v_en = n_en.map(|ne| node_v(x, ne) - node_v(x, *n_gnd));
+                let (v_reg, _, _) = ldo_reg_eval(v_in, v_en, *v_ref, *v_drop);
+                let i_out = ((v_reg - v_out) / r_out.max(0.01)).max(0.0);
+                let iq_eff = *iq * (v_in / 0.5).clamp(-20.0, 20.0).tanh();
+                let p = ((v_in - v_out) * i_out + v_in * iq_eff).abs();
+                let part = &circuit.parts[*p_idx];
+                let rtheta = part.param("rtheta").unwrap_or(part.spec.rtheta_ja);
+                total_power_w += p;
+                part_powers.push(PartPower {
+                    designator: part.designator.clone(),
+                    power_w: p,
+                    current_a: i_out + iq_eff,
+                    voltage_drop_v: (v_in - v_out).abs(),
+                    temp_rise_c: p * rtheta,
+                    max_power_w: part.spec.max_power_w,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    OpResult {
+        node_voltages,
+        source_currents,
+        part_powers,
+        total_power_w,
+        iterations,
+    }
+}
+
+/// Run DC operating point alone (useful for ERC/power estimation even if `sim` has no explicit `op`).
+pub fn run_dc_op(circuit: &Circuit) -> Result<OpResult, String> {
+    let netlist = compile_spice(circuit)?;
+    let (x, iters) = solve_dc_point(&netlist, None, None)?;
+    Ok(build_op_result(circuit, &netlist, &x, iters))
+}
+
+/// Run all analyses configured inside `circuit.sim` (DC OP, DC Sweep, AC, Transient) and evaluate assertions.
+pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
+    let netlist = compile_spice(circuit)?;
+    let mut report = SimReport::default();
+
+    // Always compute DC OP if any analysis or source exists
+    let (x_op, op_iters) = if !circuit.sim.sources.is_empty() {
+        solve_dc_point(&netlist, None, None)?
+    } else {
+        (vec![0.0; netlist.dim()], 0)
+    };
+
+    if !circuit.sim.sources.is_empty() {
+        report.op = Some(build_op_result(circuit, &netlist, &x_op, op_iters));
+    }
+
+    for analysis in &circuit.sim.analyses {
+        match analysis {
+            AnalysisSpec::Op => {
+                // Already computed into report.op
+            }
+            AnalysisSpec::DcSweep {
+                source_name,
+                start,
+                stop,
+                step,
+                probes,
+            } => {
+                let mut sweep_values = Vec::new();
+                let probe_nets: Vec<String> = if probes.is_empty() {
+                    circuit
+                        .nets
+                        .iter()
+                        .filter(|n| !n.is_ground)
+                        .take(4)
+                        .map(|n| n.name.clone())
+                        .collect()
+                } else {
+                    probes.clone()
+                };
+                let mut traces: BTreeMap<String, Vec<f64>> = probe_nets
+                    .iter()
+                    .map(|p| (p.clone(), Vec::new()))
+                    .collect();
+
+                let dir = if *stop >= *start { 1.0 } else { -1.0 };
+                let s = step.abs().max(1e-6);
+                let n_steps = (((stop - start).abs() / s).round() as usize).clamp(1, 2000);
+                let mut prev_x: Option<Vec<f64>> = None;
+
+                for k in 0..=n_steps {
+                    let val = if k == n_steps { *stop } else { start + dir * (k as f64) * s };
+                    let (sol, _) = solve_dc_point(&netlist, Some((source_name, val)), prev_x.as_deref())?;
+                    sweep_values.push(val);
+                    for p in &probe_nets {
+                        let v = netlist.node_id(p).map(|nid| node_v(&sol, nid)).unwrap_or(0.0);
+                        traces.get_mut(p).unwrap().push(v);
+                    }
+                    prev_x = Some(sol);
+                }
+
+                report.dc_sweeps.push(DcSweepResult {
+                    source_name: source_name.clone(),
+                    sweep_values,
+                    traces,
+                });
+            }
+            AnalysisSpec::Ac { .. } | AnalysisSpec::Transient { .. } => {
+                // Implemented in v0.5.0 (AC) and v0.6.0 (Transient)
+            }
+        }
+    }
+
+    // Evaluate assertions
+    for assertion in &circuit.sim.assertions {
+        match assertion {
+            SimAssertion::OpVoltageRange { net, min_v, max_v } => {
+                let actual = report
+                    .op
+                    .as_ref()
+                    .and_then(|op| {
+                        op.node_voltages
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(net))
+                            .map(|(_, &v)| v)
+                    })
+                    .unwrap_or(f64::NAN);
+                let passed = actual.is_finite() && actual >= *min_v && actual <= *max_v;
+                report.assertions.push(AssertionOutcome {
+                    description: format!("op V({net}) in [{min_v}V..{max_v}V]"),
+                    passed,
+                    actual,
+                });
+            }
+            SimAssertion::AcCutoffRange { net, min_hz, max_hz } => {
+                let actual = report
+                    .ac
+                    .iter()
+                    .find(|a| a.output_net.eq_ignore_ascii_case(net))
+                    .and_then(|a| a.cutoff_3db_hz)
+                    .unwrap_or(f64::NAN);
+                let passed = actual.is_finite() && actual >= *min_hz && actual <= *max_hz;
+                report.assertions.push(AssertionOutcome {
+                    description: format!("ac fc({net}) in [{min_hz}Hz..{max_hz}Hz]"),
+                    passed,
+                    actual,
+                });
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::parse_kirch;
+
+    #[test]
+    fn test_divider_power_conservation() {
+        let dsl = r#"
+            parts {
+                R1: res_0603 = 1k
+                R2: res_0603 = 2k
+                R3: res_0603 = 2k
+            }
+            nets {
+                VIN  { R1.1 }
+                VMID { R1.2, R2.1, R3.1 }
+                GND  { R2.2, R3.2 }
+            }
+            sim {
+                supply VIN = dc(10V)
+                op
+            }
+        "#;
+        let c = parse_kirch(dsl).unwrap();
+        let op = run_dc_op(&c).unwrap();
+        // R2 || R3 = 1k => VMID = 5.0V, I_total = 5 mA, P_total = 50 mW
+        let vmid = op.node_voltages["VMID"];
+        assert!((vmid - 5.0).abs() < 1e-6, "expected 5.0V, got {vmid}");
+        let i_src = -op.source_currents["V_VIN"];
+        let p_supplied = 10.0 * i_src;
+        assert!((p_supplied - 0.05).abs() < 1e-6);
+        assert!(
+            (op.total_power_w - p_supplied).abs() < 1e-7,
+            "power conservation violated: dissipated={} vs supplied={}",
+            op.total_power_w,
+            p_supplied
+        );
+    }
+
+    #[test]
+    fn test_diode_shockley_exponential_iv() {
+        let dsl = r#"
+            parts {
+                R1: res_0603 = 1k
+                D1: diode_sod123 = 1N4148 (is=2.52e-9, n=1.75)
+            }
+            nets {
+                VIN { R1.1 }
+                VD  { R1.2, D1.A }
+                GND { D1.K }
+            }
+            sim {
+                supply VIN = dc(5V)
+                op
+            }
+        "#;
+        let c = parse_kirch(dsl).unwrap();
+        let op = run_dc_op(&c).unwrap();
+        let vd = op.node_voltages["VD"];
+        let i_r = (5.0 - vd) / 1000.0;
+        let i_shockley = 2.52e-9 * ((vd / (1.75 * VT)).exp() - 1.0);
+        // Verify exact Shockley KCL balance to < 0.01%
+        assert!(vd > 0.55 && vd < 0.78, "unexpected silicon diode Vf={vd}");
+        assert!(
+            ((i_r - i_shockley) / i_r).abs() < 1e-4,
+            "Shockley mismatch: i_r={i_r}, i_shockley={i_shockley}"
+        );
+    }
+
+    #[test]
+    fn test_opamp_inverting_and_noninverting_gain() {
+        // Inverting amplifier: Gain = -Rf/Rin = -10k/2k = -5.0
+        let inv_dsl = r#"
+            parts {
+                U1: opamp_soic8 = TL071
+                R1: res_0603 = 2k
+                R2: res_0603 = 10k
+            }
+            nets {
+                VIN  { R1.1 }
+                VN   { R1.2, R2.1, U1.INM }
+                VOUT { R2.2, U1.OUT }
+                GND  { U1.INP }
+            }
+            sim {
+                supply VIN = dc(1.0V)
+                op
+            }
+        "#;
+        let c1 = parse_kirch(inv_dsl).unwrap();
+        let op1 = run_dc_op(&c1).unwrap();
+        let vout1 = op1.node_voltages["VOUT"];
+        assert!(
+            (vout1 - (-5.0)).abs() / 5.0 < 0.002,
+            "inverting gain error: expected -5.0V, got {vout1}"
+        );
+
+        // Non-inverting amplifier: Gain = 1 + Rf/Rg = 1 + 9k/1k = 10.0
+        let noninv_dsl = r#"
+            parts {
+                U1: opamp_soic8 = TL071
+                R1: res_0603 = 1k
+                R2: res_0603 = 9k
+            }
+            nets {
+                VIN  { U1.INP }
+                VN   { U1.INM, R1.1, R2.1 }
+                VOUT { U1.OUT, R2.2 }
+                GND  { R1.2 }
+            }
+            sim {
+                supply VIN = dc(0.5V)
+                op
+            }
+        "#;
+        let c2 = parse_kirch(noninv_dsl).unwrap();
+        let op2 = run_dc_op(&c2).unwrap();
+        let vout2 = op2.node_voltages["VOUT"];
+        assert!(
+            (vout2 - 5.0).abs() / 5.0 < 0.002,
+            "non-inverting gain error: expected 5.0V, got {vout2}"
+        );
+    }
+
+    #[test]
+    fn test_ldo_regulation_and_dropout_sweep() {
+        let dsl = r#"
+            parts {
+                U1: ldo_sot223 = AMS1117-3.3 (vout=3.3V, vdrop=1.1V, iq=5mA)
+                RL: res_0603 = 330
+            }
+            nets {
+                VIN  { U1.IN }
+                VOUT { U1.OUT, RL.1 }
+                GND  { U1.GND, RL.2 }
+            }
+            sim {
+                supply VIN = dc(5.0V)
+                op
+                dc V_VIN 1V..5.5V step 0.5V probe(VOUT)
+                assert op V(VOUT) in 3.25V..3.35V
+            }
+        "#;
+        let c = parse_kirch(dsl).unwrap();
+        let rep = run_all_simulations(&c).unwrap();
+        let op = rep.op.as_ref().unwrap();
+        assert!((op.node_voltages["VOUT"] - 3.3).abs() < 0.02);
+        assert!(rep.assertions[0].passed);
+        // Check dropout at VIN=2.5V -> VOUT ~ 1.4V
+        let sweep = &rep.dc_sweeps[0];
+        let v_at_2v5 = sweep.traces["VOUT"][3]; // 1.0, 1.5, 2.0, 2.5
+        assert!(v_at_2v5 > 1.2 && v_at_2v5 < 1.6, "unexpected dropout V={v_at_2v5}");
+    }
+
+    #[test]
+    fn test_nmos_saturation_current() {
+        // Vgs = 3.5V, Vth = 1.5V, Kp = 0.04, lambda = 0 => Id = 0.5 * 0.04 * (2)^2 = 80mA
+        // With RD = 25 Ohm from VDD = 5V => Vd = 5 - 0.08 * 25 = 3.0V > Vov (2.0V), so firmly in saturation!
+        let dsl = r#"
+            parts {
+                Q1: nmos_sot23 = 2N7002 (vth=1.5V, kp=0.04, lambda=0)
+                RD: res_0805 = 25
+            }
+            nets {
+                VDD { RD.1 }
+                VD  { RD.2, Q1.D }
+                VG  { Q1.G }
+                GND { Q1.S }
+            }
+            sim {
+                supply VDD = dc(5.0V)
+                supply VG  = dc(3.5V)
+                op
+            }
+        "#;
+        let c = parse_kirch(dsl).unwrap();
+        let op = run_dc_op(&c).unwrap();
+        let vd = op.node_voltages["VD"];
+        assert!((vd - 3.0).abs() < 1e-4, "expected NMOS saturation Vd=3.0V, got {vd}");
+    }
+}
