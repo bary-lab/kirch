@@ -236,6 +236,95 @@ pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usiz
     board.traces = best_traces;
     board.vias = best_vias;
     board.airwires = best_airwires;
+
+    // Post-route geometric polish: chamfer eligible 90-degree corners into smooth 45-degree miters
+    chamfer_traces(circuit, board);
+}
+
+/// Replace sharp 90-degree elbows along traces with smooth 45-degree miters whenever DRC clearance is preserved.
+fn chamfer_traces(circuit: &Circuit, board: &mut PcbBoard) {
+    let clr = circuit.board.rules.clearance_mm + 0.03;
+    let miter = 0.40_f64;
+
+    let mut i = 0usize;
+    while i + 1 < board.traces.len() {
+        let a = board.traces[i].clone();
+        let b = board.traces[i + 1].clone();
+        // Must be consecutive segments of same net, layer, width meeting at (a.x1, a.y1) == (b.x0, b.y0)
+        let same_joint = a.net_idx == b.net_idx
+            && a.layer == b.layer
+            && (a.width - b.width).abs() < 1e-6
+            && (a.x1 - b.x0).hypot(a.y1 - b.y0) < 1e-4;
+        if !same_joint {
+            i += 1;
+            continue;
+        }
+        let len_a = a.length();
+        let len_b = b.length();
+        if len_a < miter * 2.2 || len_b < miter * 2.2 {
+            i += 1;
+            continue;
+        }
+        let uax = (a.x1 - a.x0) / len_a;
+        let uay = (a.y1 - a.y0) / len_a;
+        let ubx = (b.x1 - b.x0) / len_b;
+        let uby = (b.y1 - b.y0) / len_b;
+        // Only chamfer pure 90-degree corners (dot product ~ 0)
+        if (uax * ubx + uay * uby).abs() > 0.05 {
+            i += 1;
+            continue;
+        }
+
+        let p_cut_a = Point::new(a.x1 - uax * miter, a.y1 - uay * miter);
+        let p_cut_b = Point::new(b.x0 + ubx * miter, b.y0 + uby * miter);
+        let hw = a.width * 0.5;
+
+        // Verify the diagonal miter segment clears all foreign pads, vias, and traces
+        let pad_safe = board.pads.iter().all(|pad| {
+            pad.net_idx == Some(a.net_idx)
+                || !pad.on_layer(a.layer)
+                || segment_to_rect_dist(p_cut_a, p_cut_b, pad.rect()) >= hw + clr
+        });
+        let via_safe = pad_safe
+            && board.vias.iter().all(|v| {
+                v.net_idx == a.net_idx
+                    || point_to_segment_dist(Point::new(v.x, v.y), p_cut_a, p_cut_b)
+                        >= hw + v.size * 0.5 + clr
+            });
+        let trace_safe = via_safe
+            && board.traces.iter().all(|tr| {
+                tr.net_idx == a.net_idx
+                    || tr.layer != a.layer
+                    || crate::math::segment_to_segment_dist(
+                        p_cut_a,
+                        p_cut_b,
+                        Point::new(tr.x0, tr.y0),
+                        Point::new(tr.x1, tr.y1),
+                    ) >= hw + tr.width * 0.5 + clr
+            });
+
+        if trace_safe {
+            board.traces[i].x1 = p_cut_a.x;
+            board.traces[i].y1 = p_cut_a.y;
+            board.traces[i + 1].x0 = p_cut_b.x;
+            board.traces[i + 1].y0 = p_cut_b.y;
+            board.traces.insert(
+                i + 1,
+                TraceSegment {
+                    net_idx: a.net_idx,
+                    layer: a.layer,
+                    x0: p_cut_a.x,
+                    y0: p_cut_a.y,
+                    x1: p_cut_b.x,
+                    y1: p_cut_b.y,
+                    width: a.width,
+                },
+            );
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
 }
 
 fn mark_trace_history(
@@ -459,8 +548,8 @@ fn route_single_connection(
                     if dx != 0 && dy == 0 {
                         step_cost += 1;
                     }
-                    // Slight preference for keeping short traces on F.Cu unless needed
-                    step_cost += 2;
+                    // Prefer keeping short nets on F.Cu to minimize unnecessary vias
+                    step_cost += 4;
                 }
                 CopperLayer::In1Cu => {
                     // Dedicated GND inner plane on 4-layer boards
@@ -542,7 +631,7 @@ fn route_single_connection(
                 if blocked[n_idx] {
                     continue;
                 }
-                let via_cost = 115u32 + u32::from(history_cost[n_idx]);
+                let via_cost = 165u32 + u32::from(history_cost[n_idx]);
                 let ng = cur.g + via_cost;
                 if ng < best_g[n_idx] {
                     best_g[n_idx] = ng;
