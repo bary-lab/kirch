@@ -66,3 +66,10 @@
   - 新增 `src/pcb.rs`：定义支持 2 层/4 层的 PCB 核心物理结构（`CopperLayer`, `PadWorld`, `PlacedPart`, `TraceSegment`, `Via`, `CopperPour`, `SilkLabel`, `PcbBoard`）。
   - 实现确定性模拟退火（Simulated Annealing）自动布局器：联合优化加权半周线长（HPWL）、焊盘朝向亲和度（0°/90°/180°/270° 自动旋转）、飞线交叉数惩罚、板边安全距以及 1.6mm 布线走廊间隙，同时严格尊重固定接口位置约束。
 - **验证状态**：`cargo test` + `clippy -D warnings` 全绿。
+
+## `v0.11.0` — 多图层 8 方向 45° A* 自动布线器与 PathFinder 拆线重布引擎
+- **变更内容**：
+  - 新增 `src/router.rs`：实现支持 2 层/4 层的 8 方向（45° octilinear）A* 自动布线引擎，内建严格防锐角转弯约束、斜线穿缝防护、保守安全胀大（零 DRC 保证）、过孔代价、层偏好、同网 T 型共享与差分对并行引导。
+  - 实现 PathFinder 协商拥堵 Rip-up & Reroute 迭代，以及同层共线走线段自动合并优化。
+  - 新增双层与四层板 100% 布通单测。
+- **验证状态**：`cargo test` + `clippy -D warnings` 全绿。

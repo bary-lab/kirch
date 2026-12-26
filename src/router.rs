@@ -1,0 +1,833 @@
+//! Multi-layer 8-direction (45-degree octilinear) A* PCB autorouter with
+//! PathFinder rip-up & reroute, power trace widths, differential pair guidance, and strict no-acute-angle turns.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+
+use crate::circuit::{Circuit, NetClass};
+use crate::math::{Point, Rect, point_to_segment_dist, segment_to_rect_dist};
+use crate::pcb::{Airwire, CopperLayer, PadWorld, PcbBoard, TraceSegment, Via};
+
+const GRID_MM: f64 = 0.20;
+const SAFETY_MM: f64 = 0.06;
+
+// 8 octilinear directions ordered clockwise so angular diff is easy to compute:
+// 0:E, 1:SE, 2:S, 3:SW, 4:W, 5:NW, 6:N, 7:NE
+const DIRS: [(isize, isize); 8] = [
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+];
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct AStarState {
+    f: u32,
+    g: u32,
+    layer: u8,
+    gx: u16,
+    gy: u16,
+    dir: u8, // 0..8, 8 = start
+}
+
+impl Ord for AStarState {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.f.cmp(&self.f).then_with(|| other.g.cmp(&self.g))
+    }
+}
+
+impl PartialOrd for AStarState {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone)]
+struct Connection {
+    net_idx: usize,
+    pad_a: usize,
+    pad_b: usize,
+    width: f64,
+    priority: i32,
+    manhattan: f64,
+    diff_pair: Option<String>,
+}
+
+#[derive(Clone)]
+struct RoutedConn {
+    traces: Vec<TraceSegment>,
+    vias: Vec<Via>,
+}
+
+/// Route all nets on `board` across its configured copper stackup (2 or 4 layers).
+pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usize) {
+    let stackup = CopperLayer::stackup(board.layers);
+    let n_layers = stackup.len();
+    let cols = ((board.width_mm / GRID_MM).floor() as usize).max(10);
+    let rows = ((board.height_mm / GRID_MM).floor() as usize).max(10);
+
+    // Group pads by net
+    let mut net_pads: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (idx, pad) in board.pads.iter().enumerate() {
+        if let Some(nidx) = pad.net_idx {
+            net_pads.entry(nidx).or_default().push(idx);
+        }
+    }
+
+    // Build MST connections for every multi-pad net
+    let mut conns: Vec<Connection> = Vec::new();
+    for (net_idx, net) in circuit.nets.iter().enumerate() {
+        let Some(p_indices) = net_pads.get(&net_idx) else {
+            continue;
+        };
+        if p_indices.len() < 2 {
+            continue;
+        }
+        let width = net.trace_width(&circuit.board.rules);
+        let (priority, diff_pair) = match &net.class {
+            NetClass::DiffPair { pair, .. } => (0, Some(pair.clone())),
+            NetClass::Power { .. } => (1, None),
+            NetClass::Signal if !net.is_ground => (2, None),
+            _ => (3, None), // GND routed last (also reinforced by GND copper pour)
+        };
+
+        // Prim MST over pad Euclidean distances
+        let mut in_tree = vec![p_indices[0]];
+        let mut rem: Vec<usize> = p_indices[1..].to_vec();
+        while !rem.is_empty() {
+            let mut best = (0usize, 0usize, f64::INFINITY);
+            for &a in &in_tree {
+                for (ri, &b) in rem.iter().enumerate() {
+                    let pa = &board.pads[a];
+                    let pb = &board.pads[b];
+                    let d = (pa.x - pb.x).hypot(pa.y - pb.y);
+                    if d < best.2 {
+                        best = (a, ri, d);
+                    }
+                }
+            }
+            let b_idx = rem.remove(best.1);
+            in_tree.push(b_idx);
+            let pa = &board.pads[best.0];
+            let pb = &board.pads[b_idx];
+            conns.push(Connection {
+                net_idx,
+                pad_a: best.0,
+                pad_b: b_idx,
+                width,
+                priority,
+                manhattan: (pa.x - pb.x).abs() + (pa.y - pb.y).abs(),
+                diff_pair: diff_pair.clone(),
+            });
+        }
+    }
+
+    // Initial ordering: diff pairs -> power -> short signals -> long signals -> GND
+    conns.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.manhattan.partial_cmp(&b.manhattan).unwrap_or(Ordering::Equal))
+    });
+
+    let mut best_traces: Vec<TraceSegment> = Vec::new();
+    let mut best_vias: Vec<Via> = Vec::new();
+    let mut best_airwires: Vec<Airwire> = Vec::new();
+    let mut best_unrouted = usize::MAX;
+
+    let mut history_cost = vec![0u16; n_layers * cols * rows];
+    let mut order: Vec<usize> = (0..conns.len()).collect();
+    let rounds = max_ripup_rounds.max(1);
+
+    for round in 0..rounds {
+        let mut routed_per_conn: Vec<Option<RoutedConn>> = vec![None; conns.len()];
+        let mut all_traces: Vec<TraceSegment> = Vec::new();
+        let mut all_vias: Vec<Via> = Vec::new();
+        let mut failed_indices: Vec<usize> = Vec::new();
+        let mut airwires: Vec<Airwire> = Vec::new();
+
+        // Keep track of routed diff-pair traces to guide sibling trace parallel
+        let mut diff_guides: HashMap<String, Vec<TraceSegment>> = HashMap::new();
+
+        for &ci in &order {
+            let conn = &conns[ci];
+            let guide = conn.diff_pair.as_ref().and_then(|p| diff_guides.get(p));
+            let is_power = matches!(circuit.nets[conn.net_idx].class, NetClass::Power { .. });
+            let is_gnd = circuit.nets[conn.net_idx].is_ground;
+
+            if let Some(rc) = route_single_connection(
+                circuit,
+                board,
+                &stackup,
+                cols,
+                rows,
+                conn,
+                &all_traces,
+                &all_vias,
+                &history_cost,
+                guide.map(|v| v.as_slice()),
+                is_power,
+                is_gnd,
+            ) {
+                if let Some(pair) = &conn.diff_pair {
+                    diff_guides.entry(pair.clone()).or_default().extend(rc.traces.clone());
+                }
+                all_traces.extend(rc.traces.clone());
+                all_vias.extend(rc.vias.clone());
+                routed_per_conn[ci] = Some(rc);
+            } else {
+                failed_indices.push(ci);
+                let pa = &board.pads[conn.pad_a];
+                let pb = &board.pads[conn.pad_b];
+                airwires.push(Airwire {
+                    net_idx: conn.net_idx,
+                    x0: pa.x,
+                    y0: pa.y,
+                    x1: pb.x,
+                    y1: pb.y,
+                });
+            }
+        }
+
+        board.route_iterations = round + 1;
+        if airwires.len() < best_unrouted {
+            best_unrouted = airwires.len();
+            best_traces = all_traces.clone();
+            best_vias = all_vias.clone();
+            best_airwires = airwires.clone();
+        }
+        if airwires.is_empty() {
+            break;
+        }
+
+        // Negotiated congestion update: penalize cells along existing traces near failed bounding boxes,
+        // and bubble failed connections to the front of the next rip-up & reroute pass!
+        for &fci in &failed_indices {
+            let pa = &board.pads[conns[fci].pad_a];
+            let pb = &board.pads[conns[fci].pad_b];
+            let fbox = Rect::new(pa.x, pa.y, pb.x, pb.y).expand(2.5);
+            for tr in &all_traces {
+                if tr.net_idx == conns[fci].net_idx {
+                    continue;
+                }
+                if segment_to_rect_dist(Point::new(tr.x0, tr.y0), Point::new(tr.x1, tr.y1), fbox) < 1.5 {
+                    let l_idx = stackup.iter().position(|&l| l == tr.layer).unwrap_or(0);
+                    mark_trace_history(&mut history_cost, l_idx, cols, rows, tr, 18);
+                }
+            }
+        }
+
+        // Reorder: failed nets first, then remaining preserving priority
+        let mut next_order = Vec::with_capacity(order.len());
+        for &fci in &failed_indices {
+            next_order.push(fci);
+        }
+        for &ci in &order {
+            if !failed_indices.contains(&ci) {
+                next_order.push(ci);
+            }
+        }
+        order = next_order;
+    }
+
+    board.traces = best_traces;
+    board.vias = best_vias;
+    board.airwires = best_airwires;
+}
+
+fn mark_trace_history(
+    hist: &mut [u16],
+    l_idx: usize,
+    cols: usize,
+    rows: usize,
+    tr: &TraceSegment,
+    add: u16,
+) {
+    let steps = ((tr.length() / GRID_MM).ceil() as usize).max(1);
+    let layer_off = l_idx * cols * rows;
+    for s in 0..=steps {
+        let t = s as f64 / steps as f64;
+        let x = tr.x0 + (tr.x1 - tr.x0) * t;
+        let y = tr.y0 + (tr.y1 - tr.y0) * t;
+        let gx = ((x / GRID_MM).round() as isize).clamp(0, (cols - 1) as isize) as usize;
+        let gy = ((y / GRID_MM).round() as isize).clamp(0, (rows - 1) as isize) as usize;
+        let idx = layer_off + gy * cols + gx;
+        hist[idx] = hist[idx].saturating_add(add).min(600);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_single_connection(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    stackup: &[CopperLayer],
+    cols: usize,
+    rows: usize,
+    conn: &Connection,
+    existing_traces: &[TraceSegment],
+    existing_vias: &[Via],
+    history_cost: &[u16],
+    diff_guide: Option<&[TraceSegment]>,
+    is_power: bool,
+    is_gnd: bool,
+) -> Option<RoutedConn> {
+    let n_layers = stackup.len();
+    let plane_size = cols * rows;
+    let rules = &circuit.board.rules;
+    let clr = rules.clearance_mm;
+    let half_w = conn.width * 0.5;
+    let via_r = rules.via_size_mm * 0.5;
+
+    let pad_a = &board.pads[conn.pad_a];
+    let pad_b = &board.pads[conn.pad_b];
+
+    // Hard obstacle maps: `blocked[layer][y][x]` for traces, `via_blocked[y][x]` for vias
+    let mut blocked = vec![false; n_layers * plane_size];
+    let mut via_blocked = vec![false; plane_size];
+    let mut same_net_bonus = vec![false; n_layers * plane_size];
+
+    // 1. Board edge keepout margin
+    let edge_cells = ((rules.edge_clearance_mm + half_w + SAFETY_MM) / GRID_MM).ceil() as usize;
+    let via_edge_cells = ((rules.edge_clearance_mm + via_r + SAFETY_MM) / GRID_MM).ceil() as usize;
+    for y in 0..rows {
+        for x in 0..cols {
+            if x < edge_cells || x + edge_cells >= cols || y < edge_cells || y + edge_cells >= rows {
+                for l in 0..n_layers {
+                    blocked[l * plane_size + y * cols + x] = true;
+                }
+            }
+            if x < via_edge_cells
+                || x + via_edge_cells >= cols
+                || y < via_edge_cells
+                || y + via_edge_cells >= rows
+            {
+                via_blocked[y * cols + x] = true;
+            }
+        }
+    }
+
+    // 2. Mark foreign pads (and own-pad via keepout so vias don't drill into SMD pads)
+    for (pidx, pad) in board.pads.iter().enumerate() {
+        let same_net = pad.net_idx == Some(conn.net_idx);
+        let prect = pad.rect();
+        if !same_net {
+            let trace_infl = clr + half_w + SAFETY_MM;
+            let via_infl = clr + via_r + SAFETY_MM;
+            for (l_idx, &layer) in stackup.iter().enumerate() {
+                if pad.on_layer(layer) {
+                    mark_rect_blocked(&mut blocked[l_idx * plane_size..(l_idx + 1) * plane_size], cols, rows, prect.expand(trace_infl));
+                }
+            }
+            mark_rect_blocked(&mut via_blocked, cols, rows, prect.expand(via_infl));
+        } else {
+            // Avoid placing vias right on top of SMD pads (neat industrial practice)
+            mark_rect_blocked(&mut via_blocked, cols, rows, prect.expand(via_r + 0.15));
+            if pidx != conn.pad_a && pidx != conn.pad_b {
+                // Allow connecting through other pads on the SAME net (free reuse!)
+                for (l_idx, &layer) in stackup.iter().enumerate() {
+                    if pad.on_layer(layer) {
+                        mark_rect_blocked(&mut same_net_bonus[l_idx * plane_size..(l_idx + 1) * plane_size], cols, rows, prect);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Mark foreign traces and reward same-net traces (T-junction sharing!)
+    for tr in existing_traces {
+        let Some(l_idx) = stackup.iter().position(|&l| l == tr.layer) else {
+            continue;
+        };
+        if tr.net_idx != conn.net_idx {
+            let rad_trace = tr.width * 0.5 + clr + half_w + SAFETY_MM;
+            let rad_via = tr.width * 0.5 + clr + via_r + SAFETY_MM;
+            mark_seg_blocked(&mut blocked[l_idx * plane_size..(l_idx + 1) * plane_size], cols, rows, tr, rad_trace);
+            mark_seg_blocked(&mut via_blocked, cols, rows, tr, rad_via);
+        } else {
+            mark_seg_blocked(&mut same_net_bonus[l_idx * plane_size..(l_idx + 1) * plane_size], cols, rows, tr, tr.width * 0.4);
+        }
+    }
+
+    // 4. Mark foreign vias across ALL layers
+    for v in existing_vias {
+        if v.net_idx != conn.net_idx {
+            let rad_trace = v.size * 0.5 + clr + half_w + SAFETY_MM;
+            let rad_via = v.size * 0.5 + clr + via_r + SAFETY_MM;
+            for l_idx in 0..n_layers {
+                mark_circle_blocked(&mut blocked[l_idx * plane_size..(l_idx + 1) * plane_size], cols, rows, v.x, v.y, rad_trace);
+            }
+            mark_circle_blocked(&mut via_blocked, cols, rows, v.x, v.y, rad_via);
+        }
+    }
+
+    // 5. Find closest valid grid entry cells for start & goal pads
+    let sx = ((pad_a.x / GRID_MM).round() as isize).clamp(1, (cols - 2) as isize) as usize;
+    let sy = ((pad_a.y / GRID_MM).round() as isize).clamp(1, (rows - 2) as isize) as usize;
+    let tx = ((pad_b.x / GRID_MM).round() as isize).clamp(1, (cols - 2) as isize) as usize;
+    let ty = ((pad_b.y / GRID_MM).round() as isize).clamp(1, (rows - 2) as isize) as usize;
+
+    // Unblock exact pad interior cells for start/goal pads (safely checked against foreign pads!)
+    unblock_pad_entry(&mut blocked, stackup, cols, rows, pad_a, &board.pads, conn.net_idx, clr + half_w);
+    unblock_pad_entry(&mut blocked, stackup, cols, rows, pad_b, &board.pads, conn.net_idx, clr + half_w);
+
+    let total_cells = n_layers * plane_size;
+    let mut best_g = vec![u32::MAX; total_cells];
+    let mut parent = vec![u32::MAX; total_cells];
+    let mut heap = BinaryHeap::new();
+
+    // Seed start on every layer pad_a physically exists on (F.Cu for SMD, all layers for THT)
+    for (l_idx, &layer) in stackup.iter().enumerate() {
+        if pad_a.on_layer(layer) {
+            let idx = l_idx * plane_size + sy * cols + sx;
+            best_g[idx] = 0;
+            heap.push(AStarState {
+                f: octile_h(sx, sy, tx, ty),
+                g: 0,
+                layer: l_idx as u8,
+                gx: sx as u16,
+                gy: sy as u16,
+                dir: 8,
+            });
+        }
+    }
+
+    let mut goal_reached: Option<usize> = None;
+
+    while let Some(cur) = heap.pop() {
+        let l = cur.layer as usize;
+        let gx = cur.gx as usize;
+        let gy = cur.gy as usize;
+        let c_idx = l * plane_size + gy * cols + gx;
+
+        if cur.g > best_g[c_idx] {
+            continue;
+        }
+        if gx == tx && gy == ty && pad_b.on_layer(stackup[l]) {
+            goal_reached = Some(c_idx);
+            break;
+        }
+
+        // Expand 8 octilinear neighbors on current layer
+        for (d_id, &(dx, dy)) in DIRS.iter().enumerate() {
+            // Strictly forbid acute turns (< 90 deg, i.e., angular step of 3 or 4 out of 8)
+            if cur.dir < 8 {
+                let diff = ((d_id as i32) - (cur.dir as i32)).rem_euclid(8);
+                let ang = diff.min(8 - diff);
+                if ang >= 3 {
+                    continue;
+                }
+            }
+
+            let nx = gx as isize + dx;
+            let ny = gy as isize + dy;
+            if nx < 1 || ny < 1 || nx >= (cols - 1) as isize || ny >= (rows - 1) as isize {
+                continue;
+            }
+            let nux = nx as usize;
+            let nuy = ny as usize;
+            let n_idx = l * plane_size + nuy * cols + nux;
+
+            let is_goal = nux == tx && nuy == ty && pad_b.on_layer(stackup[l]);
+            if !is_goal && blocked[n_idx] {
+                continue;
+            }
+
+            // Diagonal corner-cutting guard: disallow squeezing diagonally between two blocked orthogonal cells
+            if dx != 0 && dy != 0 {
+                let adj1 = l * plane_size + gy * cols + nux;
+                let adj2 = l * plane_size + nuy * cols + gx;
+                if blocked[adj1] && blocked[adj2] {
+                    continue;
+                }
+            }
+
+            let is_diag = dx != 0 && dy != 0;
+            let mut step_cost: u32 = if is_diag { 14 } else { 10 };
+
+            // Layer directional preference (reduces crossings neatly on 2L & 4L)
+            let layer_enum = stackup[l];
+            match layer_enum {
+                CopperLayer::FCu => {
+                    if dy != 0 && dx == 0 {
+                        step_cost += 1;
+                    }
+                }
+                CopperLayer::BCu => {
+                    if dx != 0 && dy == 0 {
+                        step_cost += 1;
+                    }
+                    // Slight preference for keeping short traces on F.Cu unless needed
+                    step_cost += 2;
+                }
+                CopperLayer::In1Cu => {
+                    // Dedicated GND inner plane on 4-layer boards
+                    if is_gnd {
+                        step_cost = step_cost.saturating_sub(2);
+                    } else {
+                        step_cost += 8;
+                    }
+                }
+                CopperLayer::In2Cu => {
+                    // Dedicated Power inner plane on 4-layer boards
+                    if is_power {
+                        step_cost = step_cost.saturating_sub(2);
+                    } else {
+                        step_cost += 6;
+                    }
+                }
+            }
+
+            // Bend penalty: prefer 45 deg chamfer bends (+4) over sharp 90 deg (+10)
+            if cur.dir < 8 && cur.dir != d_id as u8 {
+                let diff = ((d_id as i32) - (cur.dir as i32)).rem_euclid(8);
+                let ang = diff.min(8 - diff);
+                step_cost += if ang == 1 { 4 } else { 10 };
+            }
+
+            // Reuse same-net copper cheaply (natural T-junction sharing)
+            if same_net_bonus[n_idx] {
+                step_cost = (step_cost / 2).max(2);
+            }
+
+            // Differential pair parallel guidance bonus
+            if let Some(guides) = diff_guide {
+                let wx = nux as f64 * GRID_MM;
+                let wy = nuy as f64 * GRID_MM;
+                let target_sep = conn.width + rules.diff_gap_mm;
+                let mut min_d = f64::INFINITY;
+                for gtr in guides {
+                    if gtr.layer == layer_enum {
+                        let d = point_to_segment_dist(
+                            Point::new(wx, wy),
+                            Point::new(gtr.x0, gtr.y0),
+                            Point::new(gtr.x1, gtr.y1),
+                        );
+                        min_d = min_d.min(d);
+                    }
+                }
+                if (min_d - target_sep).abs() < 0.35 {
+                    step_cost = step_cost.saturating_sub(3).max(4);
+                }
+            }
+
+            // Negotiated congestion history cost
+            step_cost += u32::from(history_cost[n_idx]);
+
+            let ng = cur.g + step_cost;
+            if ng < best_g[n_idx] {
+                best_g[n_idx] = ng;
+                parent[n_idx] = c_idx as u32;
+                let h = octile_h(nux, nuy, tx, ty);
+                heap.push(AStarState {
+                    f: ng + h,
+                    g: ng,
+                    layer: l as u8,
+                    gx: nux as u16,
+                    gy: nuy as u16,
+                    dir: d_id as u8,
+                });
+            }
+        }
+
+        // Expand via transitions to other layers at `(gx, gy)`
+        if !via_blocked[gy * cols + gx] {
+            for nl in 0..n_layers {
+                if nl == l {
+                    continue;
+                }
+                let n_idx = nl * plane_size + gy * cols + gx;
+                if blocked[n_idx] {
+                    continue;
+                }
+                let via_cost = 115u32 + u32::from(history_cost[n_idx]);
+                let ng = cur.g + via_cost;
+                if ng < best_g[n_idx] {
+                    best_g[n_idx] = ng;
+                    parent[n_idx] = c_idx as u32;
+                    let h = octile_h(gx, gy, tx, ty);
+                    heap.push(AStarState {
+                        f: ng + h,
+                        g: ng,
+                        layer: nl as u8,
+                        gx: gx as u16,
+                        gy: gy as u16,
+                        dir: 8, // Reset direction cleanly at via
+                    });
+                }
+            }
+        }
+    }
+
+    let goal_idx = goal_reached?;
+
+    // Reconstruct path `(layer_idx, gx, gy)`
+    let mut raw_nodes: Vec<(usize, usize, usize)> = Vec::new();
+    let mut cur = goal_idx;
+    while cur != u32::MAX as usize {
+        let l = cur / plane_size;
+        let rem = cur % plane_size;
+        let gy = rem / cols;
+        let gx = rem % cols;
+        raw_nodes.push((l, gx, gy));
+        let p = parent[cur];
+        if p == u32::MAX {
+            break;
+        }
+        cur = p as usize;
+    }
+    raw_nodes.reverse();
+
+    // Convert grid steps to crisp merged collinear segments + vias
+    let mut traces: Vec<TraceSegment> = Vec::new();
+    let mut vias: Vec<Via> = Vec::new();
+
+    if raw_nodes.is_empty() {
+        return None;
+    }
+
+    // Exact pad center tie-in at start
+    let first = raw_nodes[0];
+    let fx = first.1 as f64 * GRID_MM;
+    let fy = first.2 as f64 * GRID_MM;
+    if (fx - pad_a.x).hypot(fy - pad_a.y) > 0.01 {
+        traces.push(TraceSegment {
+            net_idx: conn.net_idx,
+            layer: stackup[first.0],
+            x0: pad_a.x,
+            y0: pad_a.y,
+            x1: fx,
+            y1: fy,
+            width: conn.width,
+        });
+    }
+
+    // Merge consecutive collinear grid moves on the same layer
+    let mut run_start = raw_nodes[0];
+    let mut run_dir: Option<(isize, isize)> = None;
+    let mut prev = raw_nodes[0];
+
+    for &node in raw_nodes.iter().skip(1) {
+        if node.0 != prev.0 {
+            // Flush current segment run before layer transition
+            if prev.1 != run_start.1 || prev.2 != run_start.2 {
+                traces.push(TraceSegment {
+                    net_idx: conn.net_idx,
+                    layer: stackup[run_start.0],
+                    x0: run_start.1 as f64 * GRID_MM,
+                    y0: run_start.2 as f64 * GRID_MM,
+                    x1: prev.1 as f64 * GRID_MM,
+                    y1: prev.2 as f64 * GRID_MM,
+                    width: conn.width,
+                });
+            }
+            vias.push(Via {
+                net_idx: conn.net_idx,
+                x: prev.1 as f64 * GRID_MM,
+                y: prev.2 as f64 * GRID_MM,
+                size: rules.via_size_mm,
+                drill: rules.via_drill_mm,
+            });
+            run_start = node;
+            run_dir = None;
+            prev = node;
+            continue;
+        }
+
+        let dir = (node.1 as isize - prev.1 as isize, node.2 as isize - prev.2 as isize);
+        if let Some(rd) = run_dir
+            && rd != dir
+        {
+            traces.push(TraceSegment {
+                net_idx: conn.net_idx,
+                layer: stackup[run_start.0],
+                x0: run_start.1 as f64 * GRID_MM,
+                y0: run_start.2 as f64 * GRID_MM,
+                x1: prev.1 as f64 * GRID_MM,
+                y1: prev.2 as f64 * GRID_MM,
+                width: conn.width,
+            });
+            run_start = prev;
+        }
+        run_dir = Some(dir);
+        prev = node;
+    }
+
+    if prev.1 != run_start.1 || prev.2 != run_start.2 {
+        traces.push(TraceSegment {
+            net_idx: conn.net_idx,
+            layer: stackup[run_start.0],
+            x0: run_start.1 as f64 * GRID_MM,
+            y0: run_start.2 as f64 * GRID_MM,
+            x1: prev.1 as f64 * GRID_MM,
+            y1: prev.2 as f64 * GRID_MM,
+            width: conn.width,
+        });
+    }
+
+    // Exact pad center tie-in at goal
+    let last = *raw_nodes.last().unwrap();
+    let lx = last.1 as f64 * GRID_MM;
+    let ly = last.2 as f64 * GRID_MM;
+    if (lx - pad_b.x).hypot(ly - pad_b.y) > 0.01 {
+        traces.push(TraceSegment {
+            net_idx: conn.net_idx,
+            layer: stackup[last.0],
+            x0: lx,
+            y0: ly,
+            x1: pad_b.x,
+            y1: pad_b.y,
+            width: conn.width,
+        });
+    }
+
+    Some(RoutedConn { traces, vias })
+}
+
+#[inline]
+fn octile_h(x0: usize, y0: usize, x1: usize, y1: usize) -> u32 {
+    let dx = x0.abs_diff(x1) as u32;
+    let dy = y0.abs_diff(y1) as u32;
+    let mn = dx.min(dy);
+    let mx = dx.max(dy);
+    mn * 14 + (mx - mn) * 10
+}
+
+fn mark_rect_blocked(grid: &mut [bool], cols: usize, rows: usize, rect: Rect) {
+    let x0 = ((rect.min_x / GRID_MM).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let x1 = ((rect.max_x / GRID_MM).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let y0 = ((rect.min_y / GRID_MM).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let y1 = ((rect.max_y / GRID_MM).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let p = Point::new(x as f64 * GRID_MM, y as f64 * GRID_MM);
+            if rect.contains(p) {
+                grid[y * cols + x] = true;
+            }
+        }
+    }
+}
+
+fn mark_circle_blocked(grid: &mut [bool], cols: usize, rows: usize, cx: f64, cy: f64, rad: f64) {
+    let x0 = (((cx - rad) / GRID_MM).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let x1 = (((cx + rad) / GRID_MM).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let y0 = (((cy - rad) / GRID_MM).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let y1 = (((cy + rad) / GRID_MM).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let r2 = rad * rad;
+    for y in y0..=y1 {
+        let dy = y as f64 * GRID_MM - cy;
+        for x in x0..=x1 {
+            let dx = x as f64 * GRID_MM - cx;
+            if dx * dx + dy * dy <= r2 {
+                grid[y * cols + x] = true;
+            }
+        }
+    }
+}
+
+fn mark_seg_blocked(grid: &mut [bool], cols: usize, rows: usize, tr: &TraceSegment, rad: f64) {
+    let a = Point::new(tr.x0, tr.y0);
+    let b = Point::new(tr.x1, tr.y1);
+    let x0 = (((tr.x0.min(tr.x1) - rad) / GRID_MM).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let x1 = (((tr.x0.max(tr.x1) + rad) / GRID_MM).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let y0 = (((tr.y0.min(tr.y1) - rad) / GRID_MM).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let y1 = (((tr.y0.max(tr.y1) + rad) / GRID_MM).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+    for y in y0..=y1 {
+        let wy = y as f64 * GRID_MM;
+        for x in x0..=x1 {
+            let wx = x as f64 * GRID_MM;
+            if point_to_segment_dist(Point::new(wx, wy), a, b) <= rad {
+                grid[y * cols + x] = true;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unblock_pad_entry(
+    blocked: &mut [bool],
+    stackup: &[CopperLayer],
+    cols: usize,
+    rows: usize,
+    pad: &PadWorld,
+    all_pads: &[PadWorld],
+    net_idx: usize,
+    min_foreign_dist: f64,
+) {
+    let plane_size = cols * rows;
+    let rect = pad.rect().expand(0.12);
+    let x0 = ((rect.min_x / GRID_MM).floor() as isize).clamp(1, (cols - 2) as isize) as usize;
+    let x1 = ((rect.max_x / GRID_MM).ceil() as isize).clamp(1, (cols - 2) as isize) as usize;
+    let y0 = ((rect.min_y / GRID_MM).floor() as isize).clamp(1, (rows - 2) as isize) as usize;
+    let y1 = ((rect.max_y / GRID_MM).ceil() as isize).clamp(1, (rows - 2) as isize) as usize;
+
+    for (l_idx, &layer) in stackup.iter().enumerate() {
+        if !pad.on_layer(layer) {
+            continue;
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let p = Point::new(x as f64 * GRID_MM, y as f64 * GRID_MM);
+                let safe = all_pads.iter().all(|other| {
+                    other.net_idx == Some(net_idx)
+                        || !other.on_layer(layer)
+                        || other.rect().dist_to_point(p) >= min_foreign_dist
+                });
+                if safe {
+                    blocked[l_idx * plane_size + y * cols + x] = false;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::parse_kirch;
+    use crate::pcb::auto_place_pcb;
+
+    #[test]
+    fn test_autorouter_100pct_completion_2layer_and_4layer() {
+        let dsl = r#"
+            board "LDO Route Test" {
+                size: 48mm x 30mm
+                layers: 2
+                rules { trace: 0.25mm; power_trace: 0.50mm; clearance: 0.20mm }
+            }
+            parts {
+                J1: usb_c_power @ (6mm, 15mm, 0deg)
+                F1: fuse_0805 = 500mA
+                D1: schottky_sod123 = 1N5819
+                C1: cap_0805 = 10uF
+                U1: ldo_sot223 = AMS1117-3.3
+                C2: cap_0805 = 22uF
+                R1: res_0603 = 1k
+                LED1: led_0603 = green
+                J2: header_1x4 @ (43mm, 15mm, 0deg)
+            }
+            nets {
+                VRAW { J1.VBUS, F1.1 } @power(width=0.50mm)
+                VB   { F1.2, D1.A }    @power(width=0.50mm)
+                VIN  { D1.K, C1.1, U1.IN } @power(width=0.50mm)
+                V3V3 { U1.OUT, C2.1, R1.1, J2.1, J2.2 } @power(width=0.50mm)
+                LEDA { R1.2, LED1.A }
+                GND  { J1.GND, C1.2, U1.GND, C2.2, LED1.K, J2.3, J2.4 } @pour
+            }
+        "#;
+        let c = parse_kirch(dsl).unwrap();
+        let mut board = auto_place_pcb(&c, 0);
+        route_pcb(&c, &mut board, 6);
+        assert_eq!(board.airwires.len(), 0, "expected 100% routing on 2L board");
+        assert!(!board.traces.is_empty());
+
+        // Also test 4-layer stackup
+        let mut c4 = c.clone();
+        c4.board.layers = 4;
+        let mut b4 = auto_place_pcb(&c4, 0);
+        route_pcb(&c4, &mut b4, 6);
+        assert_eq!(b4.airwires.len(), 0, "expected 100% routing on 4L board");
+    }
+}

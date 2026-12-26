@@ -9,6 +9,7 @@ pub mod math;
 pub mod pcb;
 pub mod plot;
 pub mod png;
+pub mod router;
 pub mod schematic;
 pub mod spice;
 pub mod spice_ac;
