@@ -1,0 +1,573 @@
+//! Hardware health evaluation engine: ERC, exact Euclidean DRC, SPICE power/thermal audit, and `--autofix` loop.
+
+use crate::circuit::Circuit;
+use crate::library::{PartKind, PinElecType};
+use crate::math::{Point, point_to_segment_dist, segment_to_rect_dist, segment_to_segment_dist};
+use crate::pcb::{CopperLayer, PcbBoard, auto_place_pcb};
+use crate::pcb_render::{generate_copper_pours, place_silkscreen_labels};
+use crate::router::route_pcb;
+use crate::spice::{PartPower, run_dc_op};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Diagnostic {
+    pub code: String,
+    pub severity: Severity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EvalReport {
+    pub erc: Vec<Diagnostic>,
+    pub drc: Vec<Diagnostic>,
+    pub thermal: Vec<Diagnostic>,
+    pub part_powers: Vec<PartPower>,
+    pub total_power_w: f64,
+    pub autofix_attempts: usize,
+    pub autofix_applied: Vec<String>,
+}
+
+impl EvalReport {
+    pub fn erc_errors(&self) -> usize {
+        self.erc.iter().filter(|d| d.severity == Severity::Error).count()
+    }
+
+    pub fn drc_errors(&self) -> usize {
+        self.drc.iter().filter(|d| d.severity == Severity::Error).count()
+    }
+
+    pub fn drc_warnings(&self) -> usize {
+        self.drc.iter().filter(|d| d.severity == Severity::Warning).count()
+    }
+}
+
+/// Run Electrical Rule Check (ERC) on a compiled `Circuit`.
+pub fn run_erc(circuit: &Circuit) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+
+    // 1. Floating critical pins on components
+    for (p_idx, part) in circuit.parts.iter().enumerate() {
+        for (pin_idx, pin) in part.spec.pins.iter().enumerate() {
+            if circuit.pin_net(p_idx, pin_idx).is_some() {
+                continue;
+            }
+            match pin.elec_type {
+                PinElecType::PowerIn | PinElecType::Ground => {
+                    // Allow optional OpAmp power pins if user intentionally runs ideal supply macro
+                    if part.spec.kind == PartKind::OpAmp {
+                        continue;
+                    }
+                    diags.push(Diagnostic {
+                        code: "ERC-001".to_string(),
+                        severity: Severity::Error,
+                        message: format!(
+                            "Unconnected power/ground pin {}.{} ({})",
+                            part.designator, pin.name, part.spec.type_name
+                        ),
+                    });
+                }
+                PinElecType::Passive if part.spec.pins.len() == 2 => {
+                    diags.push(Diagnostic {
+                        code: "ERC-002".to_string(),
+                        severity: Severity::Error,
+                        message: format!(
+                            "Floating passive pin {}.{} — component has an open terminal",
+                            part.designator, pin.name
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Net-level checks: power-to-ground shorts, undriven inputs, single-pin dangling nets
+    for net in &circuit.nets {
+        let has_sim_source = circuit
+            .sim
+            .sources
+            .iter()
+            .any(|s| s.pos_net.eq_ignore_ascii_case(&net.name) || s.neg_net.eq_ignore_ascii_case(&net.name));
+
+        let mut has_power_out = false;
+        let mut has_ground = net.is_ground;
+        let mut has_driver = has_sim_source;
+        let mut input_count = 0usize;
+
+        for pr in &net.pins {
+            let et = circuit.parts[pr.part_idx].spec.pins[pr.pin_idx].elec_type;
+            match et {
+                PinElecType::PowerOut => {
+                    has_power_out = true;
+                    has_driver = true;
+                }
+                PinElecType::Ground => {
+                    has_ground = true;
+                    has_driver = true;
+                }
+                PinElecType::Output | PinElecType::BiDir | PinElecType::Passive => {
+                    has_driver = true;
+                }
+                PinElecType::Input | PinElecType::PowerIn => {
+                    input_count += 1;
+                }
+                PinElecType::NoConnect => {}
+            }
+        }
+
+        if has_power_out && has_ground {
+            diags.push(Diagnostic {
+                code: "ERC-003".to_string(),
+                severity: Severity::Error,
+                message: format!(
+                    "Power-to-ground short detected on net '{}': PowerOut pin shorted to Ground",
+                    net.name
+                ),
+            });
+        }
+
+        if input_count > 0 && !has_driver {
+            diags.push(Diagnostic {
+                code: "ERC-004".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "Net '{}' connects {} input/power-in pin(s) with no active driver or source",
+                    net.name, input_count
+                ),
+            });
+        }
+
+        if net.pins.len() == 1 && !has_sim_source && !net.is_ground {
+            let pr = net.pins[0];
+            let p = &circuit.parts[pr.part_idx];
+            let pin = &p.spec.pins[pr.pin_idx];
+            diags.push(Diagnostic {
+                code: "ERC-005".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "Single-pin net '{}' only attaches to {}.{}",
+                    net.name, p.designator, pin.name
+                ),
+            });
+        }
+    }
+
+    // 3. LED without current-limiting resistor check
+    for (p_idx, part) in circuit.parts.iter().enumerate() {
+        if part.spec.kind != PartKind::Led {
+            continue;
+        }
+        let na = circuit.pin_net(p_idx, 0);
+        let nk = circuit.pin_net(p_idx, 1);
+        if let (Some(ia), Some(ik)) = (na, nk) {
+            let anode_is_rail = matches!(circuit.nets[ia].class, crate::circuit::NetClass::Power { .. })
+                || circuit.sim.sources.iter().any(|s| s.pos_net.eq_ignore_ascii_case(&circuit.nets[ia].name));
+            let cathode_is_gnd = circuit.nets[ik].is_ground;
+            if anode_is_rail && cathode_is_gnd {
+                diags.push(Diagnostic {
+                    code: "ERC-006".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "LED {} is wired directly between power rail '{}' and '{}' without a series current-limiting resistor",
+                        part.designator, circuit.nets[ia].name, circuit.nets[ik].name
+                    ),
+                });
+            }
+        }
+    }
+
+    diags
+}
+
+/// Run exact Euclidean Design Rule Check (DRC) on a routed `PcbBoard`.
+pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let rules = &circuit.board.rules;
+    let clr = rules.clearance_mm;
+    let tol = 0.015; // 15 micron numerical tolerance for exact grid tie-ins
+
+    // 1. Unrouted airwires
+    for aw in &board.airwires {
+        let net_name = circuit
+            .nets
+            .get(aw.net_idx)
+            .map(|n| n.name.as_str())
+            .unwrap_or("?");
+        diags.push(Diagnostic {
+            code: "DRC-001".to_string(),
+            severity: Severity::Error,
+            message: format!(
+                "Unrouted airwire on net '{net_name}' between ({:.2},{:.2}) and ({:.2},{:.2})",
+                aw.x0, aw.y0, aw.x1, aw.y1
+            ),
+        });
+    }
+
+    // 2. Minimum trace width & board edge clearance
+    for (ti, tr) in board.traces.iter().enumerate() {
+        if tr.width < rules.trace_mm - 1e-4 {
+            diags.push(Diagnostic {
+                code: "DRC-002".to_string(),
+                severity: Severity::Error,
+                message: format!(
+                    "Trace #{ti} width {:.3}mm is below minimum {:.3}mm",
+                    tr.width, rules.trace_mm
+                ),
+            });
+        }
+        let hw = tr.width * 0.5;
+        let min_edge = rules.edge_clearance_mm - tol;
+        let ex0 = tr.x0.min(tr.x1) - hw;
+        let ey0 = tr.y0.min(tr.y1) - hw;
+        let ex1 = board.width_mm - (tr.x0.max(tr.x1) + hw);
+        let ey1 = board.height_mm - (tr.y0.max(tr.y1) + hw);
+        if ex0 < min_edge || ey0 < min_edge || ex1 < min_edge || ey1 < min_edge {
+            // Skip tiny pad-entry tie-in stubs inside fixed edge connectors (e.g. USB-C at edge)
+            if tr.length() > 0.35 {
+                diags.push(Diagnostic {
+                    code: "DRC-007".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Trace #{ti} on {} violates board edge clearance ({:.2}mm)",
+                        tr.layer.kicad_name(),
+                        rules.edge_clearance_mm
+                    ),
+                });
+            }
+        }
+    }
+
+    // 3. Trace-to-trace clearance (different nets on same layer)
+    for i in 0..board.traces.len() {
+        let a = &board.traces[i];
+        let a0 = Point::new(a.x0, a.y0);
+        let a1 = Point::new(a.x1, a.y1);
+        for b in board.traces.iter().skip(i + 1) {
+            if a.layer != b.layer || a.net_idx == b.net_idx {
+                continue;
+            }
+            let dist = segment_to_segment_dist(a0, a1, Point::new(b.x0, b.y0), Point::new(b.x1, b.y1));
+            let gap = dist - 0.5 * (a.width + b.width);
+            if gap < clr - tol {
+                diags.push(Diagnostic {
+                    code: "DRC-003".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Trace-to-trace clearance {:.3}mm < {:.3}mm on {} between '{}' and '{}'",
+                        gap.max(0.0),
+                        clr,
+                        a.layer.kicad_name(),
+                        circuit.nets[a.net_idx].name,
+                        circuit.nets[b.net_idx].name
+                    ),
+                });
+            }
+        }
+    }
+
+    // 4. Trace-to-pad clearance (different nets on same layer)
+    for tr in &board.traces {
+        let a = Point::new(tr.x0, tr.y0);
+        let b = Point::new(tr.x1, tr.y1);
+        for pad in &board.pads {
+            if pad.net_idx == Some(tr.net_idx) || !pad.on_layer(tr.layer) {
+                continue;
+            }
+            let dist = segment_to_rect_dist(a, b, pad.rect());
+            let gap = dist - tr.width * 0.5;
+            if gap < clr - tol {
+                diags.push(Diagnostic {
+                    code: "DRC-004".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Trace '{}' to pad {}.{} clearance {:.3}mm < {:.3}mm on {}",
+                        circuit.nets[tr.net_idx].name,
+                        circuit.parts[pad.part_idx].designator,
+                        pad.pin_name,
+                        gap.max(0.0),
+                        clr,
+                        tr.layer.kicad_name()
+                    ),
+                });
+            }
+        }
+    }
+
+    // 5. Pad-to-pad clearance across different parts/nets
+    for i in 0..board.pads.len() {
+        let pa = &board.pads[i];
+        let ra = pa.rect();
+        for pb in board.pads.iter().skip(i + 1) {
+            if pa.net_idx.is_some() && pa.net_idx == pb.net_idx {
+                continue;
+            }
+            // Check if they share at least one copper layer (F.Cu or through-hole)
+            let shared = pa.on_layer(CopperLayer::FCu) && pb.on_layer(CopperLayer::FCu)
+                || (pa.is_through_hole() && pb.is_through_hole());
+            if !shared {
+                continue;
+            }
+            let gap = ra.dist_to_rect(pb.rect());
+            if gap < clr - tol {
+                diags.push(Diagnostic {
+                    code: "DRC-005".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Pad-to-pad clearance {:.3}mm < {:.3}mm between {}.{} and {}.{}",
+                        gap,
+                        clr,
+                        circuit.parts[pa.part_idx].designator,
+                        pa.pin_name,
+                        circuit.parts[pb.part_idx].designator,
+                        pb.pin_name
+                    ),
+                });
+            }
+        }
+    }
+
+    // 6. Via clearance against foreign pads, traces, and vias
+    for (vi, v) in board.vias.iter().enumerate() {
+        let vp = Point::new(v.x, v.y);
+        let vr = v.size * 0.5;
+        for pad in &board.pads {
+            if pad.net_idx == Some(v.net_idx) {
+                continue;
+            }
+            let gap = pad.rect().dist_to_point(vp) - vr;
+            if gap < clr - tol {
+                diags.push(Diagnostic {
+                    code: "DRC-006".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Via #{vi} ('{}') to pad {}.{} clearance {:.3}mm < {:.3}mm",
+                        circuit.nets[v.net_idx].name,
+                        circuit.parts[pad.part_idx].designator,
+                        pad.pin_name,
+                        gap.max(0.0),
+                        clr
+                    ),
+                });
+            }
+        }
+        for tr in &board.traces {
+            if tr.net_idx == v.net_idx {
+                continue;
+            }
+            let gap = point_to_segment_dist(vp, Point::new(tr.x0, tr.y0), Point::new(tr.x1, tr.y1))
+                - vr
+                - tr.width * 0.5;
+            if gap < clr - tol {
+                diags.push(Diagnostic {
+                    code: "DRC-006".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Via #{vi} ('{}') to trace '{}' clearance {:.3}mm < {:.3}mm",
+                        circuit.nets[v.net_idx].name,
+                        circuit.nets[tr.net_idx].name,
+                        gap.max(0.0),
+                        clr
+                    ),
+                });
+            }
+        }
+        for v2 in board.vias.iter().skip(vi + 1) {
+            if v2.net_idx == v.net_idx {
+                continue;
+            }
+            let gap = vp.dist(Point::new(v2.x, v2.y)) - vr - v2.size * 0.5;
+            if gap < clr - tol {
+                diags.push(Diagnostic {
+                    code: "DRC-006".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Via-to-via clearance {:.3}mm < {:.3}mm between '{}' and '{}'",
+                        gap.max(0.0),
+                        clr,
+                        circuit.nets[v.net_idx].name,
+                        circuit.nets[v2.net_idx].name
+                    ),
+                });
+            }
+        }
+    }
+
+    // 7. Silkscreen overlapping exposed pads
+    for lbl in &board.silk_labels {
+        let bb = lbl.bbox();
+        for pad in &board.pads {
+            if pad.on_layer(CopperLayer::FCu) && bb.intersects(pad.rect()) {
+                diags.push(Diagnostic {
+                    code: "DRC-008".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Silkscreen label '{}' overlaps pad {}.{}",
+                        lbl.text,
+                        circuit.parts[pad.part_idx].designator,
+                        pad.pin_name
+                    ),
+                });
+            }
+        }
+    }
+
+    diags
+}
+
+/// Evaluate complete hardware health (ERC + DRC + SPICE thermal/power audit), optionally autofixing PCB issues.
+pub fn evaluate_hardware(
+    circuit: &Circuit,
+    board: &mut PcbBoard,
+    autofix: bool,
+) -> EvalReport {
+    let erc = run_erc(circuit);
+    let mut drc = run_drc(circuit, board);
+    let mut autofix_attempts = 0usize;
+    let mut autofix_applied = Vec::new();
+
+    if autofix && drc.iter().any(|d| d.severity == Severity::Error) {
+        // First try silkscreen-only fix if only DRC-008 exists
+        let only_silk = drc.iter().all(|d| d.code == "DRC-008");
+        if only_silk {
+            place_silkscreen_labels(circuit, board);
+            autofix_attempts += 1;
+            autofix_applied.push("Re-placed silkscreen labels away from exposed pads".to_string());
+            drc = run_drc(circuit, board);
+        }
+
+        // Otherwise run multi-seed placement + aggressive rip-up & reroute loop until 0 DRC errors
+        for attempt in 1..=6 {
+            if drc.iter().all(|d| d.severity != Severity::Error) {
+                break;
+            }
+            autofix_attempts += 1;
+            let mut candidate = auto_place_pcb(circuit, attempt as u64 * 17 + 3);
+            route_pcb(circuit, &mut candidate, 8 + attempt * 2);
+            generate_copper_pours(circuit, &mut candidate);
+            place_silkscreen_labels(circuit, &mut candidate);
+            let cand_drc = run_drc(circuit, &candidate);
+
+            let prev_errs = drc.iter().filter(|d| d.severity == Severity::Error).count();
+            let cand_errs = cand_drc.iter().filter(|d| d.severity == Severity::Error).count();
+            if cand_errs < prev_errs
+                || (cand_errs == prev_errs && candidate.total_trace_length_mm() < board.total_trace_length_mm())
+            {
+                *board = candidate;
+                drc = cand_drc;
+                autofix_applied.push(format!(
+                    "Autofix pass #{attempt}: reduced DRC errors from {prev_errs} -> {cand_errs}"
+                ));
+            }
+        }
+    }
+
+    // Power & temperature rise audit from real SPICE DC OP
+    let mut thermal = Vec::new();
+    let mut part_powers = Vec::new();
+    let mut total_power_w = 0.0;
+    if !circuit.sim.sources.is_empty()
+        && let Ok(op) = run_dc_op(circuit)
+    {
+        total_power_w = op.total_power_w;
+        for pp in &op.part_powers {
+            if pp.power_w > pp.max_power_w * 0.85 {
+                thermal.push(Diagnostic {
+                    code: "THM-001".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Part {} dissipates {:.3}W exceeding 85% of rated {:.3}W (ΔT ≈ {:.1}°C)",
+                        pp.designator, pp.power_w, pp.max_power_w, pp.temp_rise_c
+                    ),
+                });
+            } else if pp.temp_rise_c > 65.0 {
+                thermal.push(Diagnostic {
+                    code: "THM-002".to_string(),
+                    severity: Severity::Warning,
+                    message: format!(
+                        "Part {} estimated temperature rise ΔT ≈ {:.1}°C ({:.3}W) — consider thermal vias or larger copper pour",
+                        pp.designator, pp.temp_rise_c, pp.power_w
+                    ),
+                });
+            }
+        }
+        part_powers = op.part_powers;
+    }
+
+    EvalReport {
+        erc,
+        drc,
+        thermal,
+        part_powers,
+        total_power_w,
+        autofix_attempts,
+        autofix_applied,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::parse_kirch;
+
+    #[test]
+    fn test_erc_catches_short_and_missing_led_resistor() {
+        let bad = r#"
+            parts {
+                U1: ldo_sot223 = AMS1117-3.3
+                LED1: led_0603 = red
+            }
+            nets {
+                VIN { U1.IN }
+                GND { U1.GND, U1.OUT, LED1.K }
+                V5  { LED1.A }
+            }
+            sim { supply V5 = dc(5V) }
+        "#;
+        let c = parse_kirch(bad).unwrap();
+        let erc = run_erc(&c);
+        assert!(erc.iter().any(|d| d.code == "ERC-003"), "expected power-to-ground short error");
+        assert!(erc.iter().any(|d| d.code == "ERC-006"), "expected LED missing current resistor error");
+    }
+
+    #[test]
+    fn test_drc_zero_violations_on_clean_board() {
+        let dsl = r#"
+            board "Clean DRC" { size: 46mm x 30mm; layers: 2 }
+            parts {
+                J1: usb_c_power @ (5.5mm, 15mm, 0deg)
+                R1: res_0603 = 1k
+                LED1: led_0603 = green
+                C1: cap_0805 = 10uF
+            }
+            nets {
+                VBUS { J1.VBUS, R1.1, C1.1 } @power(width=0.5mm)
+                LEDA { R1.2, LED1.A }
+                GND  { J1.GND, LED1.K, C1.2 } @pour
+            }
+            sim { supply VBUS = dc(5V); op }
+        "#;
+        let c = parse_kirch(dsl).unwrap();
+        let mut board = auto_place_pcb(&c, 0);
+        route_pcb(&c, &mut board, 6);
+        generate_copper_pours(&c, &mut board);
+        place_silkscreen_labels(&c, &mut board);
+        let eval = evaluate_hardware(&c, &mut board, true);
+        assert_eq!(eval.erc_errors(), 0, "unexpected ERC errors: {:?}", eval.erc);
+        assert_eq!(eval.drc_errors(), 0, "unexpected DRC errors: {:?}", eval.drc);
+        assert!(eval.total_power_w > 0.005);
+    }
+}
