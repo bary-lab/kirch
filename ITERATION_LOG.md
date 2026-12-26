@@ -16,3 +16,9 @@
   - 每个封装均包含真实物理焊盘坐标、钻孔径、丝印体、布局安全包络（Courtyard）、热阻 $R_{\theta JA}$、电气引脚方向（用于 ERC）及引脚别名。
   - 新增单测自动校验全部 38 种封装的任意相邻焊盘边缘安全间距 $\ge 0.24\text{ mm}$。
 - **验证状态**：`cargo test` + `clippy -D warnings` 全绿。
+
+## `v0.3.0` — 紧凑 `.kirch` DSL 词法/语法分析器与强类型网表编译器
+- **变更内容**：
+  - 新增 `src/circuit.rs` 强类型电路 IR（BoardSpec、DesignRules、PartInstance、NetClass 含信号/电源/差分对/铺铜、Waveform 含 DC/AC/Sin/TwoTone/Pulse/Step、SimSpec 含 OP/DC/AC/Tran/Assert）。
+  - 新增 `src/dsl.rs` 手写递归下降 `.kirch` 词法与语法编译器，支持行/列精准错误定位、元件引脚别名解析、引脚冲突短路检测与同名网络合并。
+- **验证状态**：`cargo test` + `clippy -D warnings` 全绿。

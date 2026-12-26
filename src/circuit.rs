@@ -1,0 +1,326 @@
+//! Strongly-typed circuit intermediate representation (IR) shared across simulation, layout, routing, and export.
+
+use std::collections::BTreeMap;
+
+use crate::library::ComponentSpec;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskColor {
+    Green,
+    Black,
+    Blue,
+    Red,
+    White,
+}
+
+impl MaskColor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::Black => "black",
+            Self::Blue => "blue",
+            Self::Red => "red",
+            Self::White => "white",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DesignRules {
+    pub trace_mm: f64,
+    pub power_trace_mm: f64,
+    pub diff_width_mm: f64,
+    pub diff_gap_mm: f64,
+    pub clearance_mm: f64,
+    pub via_drill_mm: f64,
+    pub via_size_mm: f64,
+    pub edge_clearance_mm: f64,
+}
+
+impl Default for DesignRules {
+    fn default() -> Self {
+        Self {
+            trace_mm: 0.25,
+            power_trace_mm: 0.55,
+            diff_width_mm: 0.25,
+            diff_gap_mm: 0.20,
+            clearance_mm: 0.20,
+            via_drill_mm: 0.30,
+            via_size_mm: 0.60,
+            edge_clearance_mm: 0.50,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BoardSpec {
+    pub name: String,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub layers: u8,
+    pub mask: MaskColor,
+    pub rules: DesignRules,
+}
+
+impl Default for BoardSpec {
+    fn default() -> Self {
+        Self {
+            name: "Untitled Board".to_string(),
+            width_mm: 50.0,
+            height_mm: 35.0,
+            layers: 2,
+            mask: MaskColor::Green,
+            rules: DesignRules::default(),
+        }
+    }
+}
+
+/// Concrete component instance placed on the schematic and board.
+#[derive(Debug, Clone)]
+pub struct PartInstance {
+    pub designator: String,
+    pub spec: ComponentSpec,
+    /// Human-readable value or part number (e.g., "10k", "100nF", "AMS1117-3.3").
+    pub value_str: String,
+    /// Parsed SI primary numeric value when applicable (Ohms, Farads, Henries, Amps, etc.).
+    pub numeric_value: Option<f64>,
+    /// Extra device physical parameters (e.g. `vout`, `vdrop`, `vf`, `gbw`, `beta`, `vth`).
+    pub params: BTreeMap<String, f64>,
+    /// Optional fixed PCB placement `(x_mm, y_mm, rot_deg)`.
+    pub fixed_placement: Option<(f64, f64, f64)>,
+}
+
+impl PartInstance {
+    pub fn param(&self, key: &str) -> Option<f64> {
+        self.params.get(&key.to_ascii_lowercase()).copied()
+    }
+}
+
+/// Electrical net class carrying physical routing constraints.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NetClass {
+    Signal,
+    Power { width_mm: f64 },
+    DiffPair { pair: String, width_mm: f64, gap_mm: f64 },
+}
+
+/// A single pin connection in a net `(part_index, pin_index)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PinRef {
+    pub part_idx: usize,
+    pub pin_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Net {
+    pub name: String,
+    pub pins: Vec<PinRef>,
+    pub class: NetClass,
+    pub is_pour: bool,
+    pub is_ground: bool,
+}
+
+impl Net {
+    pub fn trace_width(&self, rules: &DesignRules) -> f64 {
+        match &self.class {
+            NetClass::Signal => rules.trace_mm,
+            NetClass::Power { width_mm } => *width_mm,
+            NetClass::DiffPair { width_mm, .. } => *width_mm,
+        }
+    }
+}
+
+/// Excitation waveform for an independent voltage or current source.
+#[derive(Debug, Clone)]
+pub enum Waveform {
+    Dc(f64),
+    Ac { dc: f64, mag: f64, phase_deg: f64 },
+    Sin { offset: f64, amp: f64, freq_hz: f64, phase_deg: f64 },
+    TwoTone { offset: f64, amp1: f64, f1_hz: f64, amp2: f64, f2_hz: f64 },
+    Pulse {
+        v1: f64,
+        v2: f64,
+        delay_s: f64,
+        rise_s: f64,
+        fall_s: f64,
+        width_s: f64,
+        period_s: f64,
+    },
+    Step { v1: f64, v2: f64, t_step_s: f64, rise_s: f64 },
+}
+
+impl Waveform {
+    pub fn dc_value(&self) -> f64 {
+        match self {
+            Self::Dc(v) => *v,
+            Self::Ac { dc, .. } => *dc,
+            Self::Sin { offset, .. } => *offset,
+            Self::TwoTone { offset, .. } => *offset,
+            Self::Pulse { v1, .. } => *v1,
+            Self::Step { v1, .. } => *v1,
+        }
+    }
+
+    pub fn ac_phasor(&self) -> (f64, f64) {
+        match self {
+            Self::Ac { mag, phase_deg, .. } => (*mag, *phase_deg),
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// Evaluate instantaneous waveform value at time `t` (seconds).
+    pub fn eval_at(&self, t: f64) -> f64 {
+        match *self {
+            Self::Dc(v) => v,
+            Self::Ac { dc, .. } => dc,
+            Self::Sin {
+                offset,
+                amp,
+                freq_hz,
+                phase_deg,
+            } => offset + amp * (2.0 * std::f64::consts::PI * freq_hz * t + phase_deg.to_radians()).sin(),
+            Self::TwoTone {
+                offset,
+                amp1,
+                f1_hz,
+                amp2,
+                f2_hz,
+            } => {
+                let tau = 2.0 * std::f64::consts::PI;
+                offset + amp1 * (tau * f1_hz * t).sin() + amp2 * (tau * f2_hz * t).sin()
+            }
+            Self::Step {
+                v1,
+                v2,
+                t_step_s,
+                rise_s,
+            } => {
+                if t <= t_step_s {
+                    v1
+                } else if rise_s > 0.0 && t < t_step_s + rise_s {
+                    v1 + (v2 - v1) * ((t - t_step_s) / rise_s)
+                } else {
+                    v2
+                }
+            }
+            Self::Pulse {
+                v1,
+                v2,
+                delay_s,
+                rise_s,
+                fall_s,
+                width_s,
+                period_s,
+            } => {
+                if t < delay_s {
+                    return v1;
+                }
+                let dt = if period_s > 0.0 {
+                    (t - delay_s) % period_s
+                } else {
+                    t - delay_s
+                };
+                if dt < rise_s && rise_s > 0.0 {
+                    v1 + (v2 - v1) * (dt / rise_s)
+                } else if dt < rise_s + width_s {
+                    v2
+                } else if dt < rise_s + width_s + fall_s && fall_s > 0.0 {
+                    v2 + (v1 - v2) * ((dt - rise_s - width_s) / fall_s)
+                } else {
+                    v1
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    Voltage,
+    Current,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceSpec {
+    pub name: String,
+    pub kind: SourceKind,
+    pub pos_net: String,
+    pub neg_net: String,
+    pub waveform: Waveform,
+}
+
+#[derive(Debug, Clone)]
+pub enum AnalysisSpec {
+    Op,
+    DcSweep {
+        source_name: String,
+        start: f64,
+        stop: f64,
+        step: f64,
+        probes: Vec<String>,
+    },
+    Ac {
+        f_start: f64,
+        f_stop: f64,
+        points: usize,
+        input_source: String,
+        output_net: String,
+    },
+    Transient {
+        t_start: f64,
+        t_stop: f64,
+        t_step: f64,
+        uic: bool,
+        probes: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum SimAssertion {
+    OpVoltageRange { net: String, min_v: f64, max_v: f64 },
+    AcCutoffRange { net: String, min_hz: f64, max_hz: f64 },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SimSpec {
+    pub sources: Vec<SourceSpec>,
+    pub analyses: Vec<AnalysisSpec>,
+    pub assertions: Vec<SimAssertion>,
+}
+
+/// Complete compiled hardware circuit ready for simulation, rendering, layout, routing, and export.
+#[derive(Debug, Clone)]
+pub struct Circuit {
+    pub board: BoardSpec,
+    pub parts: Vec<PartInstance>,
+    pub nets: Vec<Net>,
+    pub sim: SimSpec,
+}
+
+impl Circuit {
+    pub fn find_net(&self, name: &str) -> Option<(usize, &Net)> {
+        self.nets
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn find_part(&self, designator: &str) -> Option<(usize, &PartInstance)> {
+        self.parts
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.designator.eq_ignore_ascii_case(designator))
+    }
+
+    /// Look up which net index a given `(part_idx, pin_idx)` belongs to, if connected.
+    pub fn pin_net(&self, part_idx: usize, pin_idx: usize) -> Option<usize> {
+        self.nets
+            .iter()
+            .position(|net| net.pins.contains(&PinRef { part_idx, pin_idx }))
+    }
+
+    /// Return the index of the ground net (named GND/VSS/AGND/DGND/0), if present.
+    pub fn ground_net_idx(&self) -> Option<usize> {
+        self.nets.iter().position(|n| n.is_ground)
+    }
+}

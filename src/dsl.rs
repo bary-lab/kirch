@@ -1,0 +1,1108 @@
+//! Compact declarative `.kirch` hardware DSL parser and strongly-typed netlist compiler.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::circuit::{
+    AnalysisSpec, BoardSpec, Circuit, DesignRules, MaskColor, Net, NetClass, PartInstance, PinRef,
+    SimAssertion, SimSpec, SourceKind, SourceSpec, Waveform,
+};
+use crate::library::lookup_component;
+use crate::math::parse_eng_value;
+
+#[derive(Debug, Clone, PartialEq)]
+enum TokKind {
+    Ident(String),
+    Str(String),
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    Colon,
+    Comma,
+    Semi,
+    Eq,
+    At,
+    Dot,
+    DotDot,
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+struct Token {
+    kind: TokKind,
+    line: usize,
+    col: usize,
+}
+
+fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+    let mut tokens = Vec::new();
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+
+    while i < n {
+        let b = bytes[i];
+        // Whitespace
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if b == b'\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        // Comments: // or #
+        if b == b'#' || (b == b'/' && i + 1 < n && bytes[i + 1] == b'/') {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment /* ... */
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            col += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
+
+        let start_col = col;
+        match b {
+            b'{' => {
+                tokens.push(Token { kind: TokKind::LBrace, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
+            b'}' => {
+                tokens.push(Token { kind: TokKind::RBrace, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
+            b'(' => {
+                tokens.push(Token { kind: TokKind::LParen, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
+            b')' => {
+                tokens.push(Token { kind: TokKind::RParen, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
+            b':' => {
+                tokens.push(Token { kind: TokKind::Colon, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
+            b',' => {
+                tokens.push(Token { kind: TokKind::Comma, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
+            b';' => {
+                tokens.push(Token { kind: TokKind::Semi, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
+            b'=' => {
+                tokens.push(Token { kind: TokKind::Eq, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
+            b'@' => {
+                tokens.push(Token { kind: TokKind::At, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
+            b'.' if i + 1 < n && bytes[i + 1] == b'.' => {
+                tokens.push(Token { kind: TokKind::DotDot, line, col: start_col });
+                i += 2;
+                col += 2;
+            }
+            b'.' => {
+                tokens.push(Token { kind: TokKind::Dot, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
+            b'"' => {
+                i += 1;
+                col += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < n {
+                    let ch = src[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                    col += 1;
+                    if ch == '"' {
+                        closed = true;
+                        break;
+                    } else if ch == '\\' && i < n {
+                        let esc = src[i..].chars().next().unwrap();
+                        i += esc.len_utf8();
+                        col += 1;
+                        match esc {
+                            'n' => s.push('\n'),
+                            't' => s.push('\t'),
+                            '"' => s.push('"'),
+                            '\\' => s.push('\\'),
+                            other => s.push(other),
+                        }
+                    } else {
+                        s.push(ch);
+                    }
+                }
+                if !closed {
+                    return Err(format!("line {line}:{start_col}: unterminated string literal"));
+                }
+                tokens.push(Token { kind: TokKind::Str(s), line, col: start_col });
+            }
+            _ => {
+                // Atom: identifier, number-with-unit (e.g. "4.7uF", "-3.3V", "AMS1117-3.3", "IN+", "IN-")
+                let start = i;
+                while i < n {
+                    let ch = src[i..].chars().next().unwrap();
+                    if ch.is_whitespace()
+                        || matches!(ch, '{' | '}' | '(' | ')' | ':' | ',' | ';' | '=' | '@' | '"' | '#')
+                    {
+                        break;
+                    }
+                    // Break before `..` range operator
+                    if ch == '.' && i + 1 < n && bytes[i + 1] == b'.' {
+                        break;
+                    }
+                    // Break before `//` or `/*` comment
+                    if ch == '/' && i + 1 < n && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+                        break;
+                    }
+                    // Allow `.` inside numbers like `3.3V` or part values like `AMS1117-3.3`,
+                    // EXCEPT when preceded by an identifier and followed by a pin name (like `R1.1` or `U1.OUT`).
+                    if ch == '.' {
+                        let prefix = &src[start..i];
+                        let is_num_prefix = !prefix.is_empty()
+                            && prefix
+                                .bytes()
+                                .all(|c| c.is_ascii_digit() || c == b'-' || c == b'+');
+                        let next_is_digit = i + 1 < n && bytes[i + 1].is_ascii_digit();
+                        // Also allow dot inside part numbers like `AMS1117-3.3` where char before '.' is digit and after is digit
+                        let prev_is_digit = i > start && bytes[i - 1].is_ascii_digit();
+                        let has_dash = prefix.contains('-');
+                        if !(is_num_prefix && next_is_digit) && !(has_dash && prev_is_digit && next_is_digit) {
+                            break;
+                        }
+                    }
+                    i += ch.len_utf8();
+                    col += 1;
+                }
+                if i == start {
+                    return Err(format!("line {line}:{start_col}: unexpected character '{}'", src[i..].chars().next().unwrap()));
+                }
+                let word = src[start..i].to_string();
+                tokens.push(Token { kind: TokKind::Ident(word), line, col: start_col });
+            }
+        }
+    }
+
+    tokens.push(Token { kind: TokKind::Eof, line, col });
+    Ok(tokens)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> &Token {
+        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn peek_offset(&self, off: usize) -> &Token {
+        &self.tokens[(self.pos + off).min(self.tokens.len() - 1)]
+    }
+
+    fn bump(&mut self) -> Token {
+        let tok = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn skip_semis(&mut self) {
+        while matches!(self.peek().kind, TokKind::Semi) {
+            self.bump();
+        }
+    }
+
+    fn expect(&mut self, expected: &TokKind) -> Result<Token, String> {
+        let tok = self.peek().clone();
+        if &tok.kind == expected {
+            self.bump();
+            Ok(tok)
+        } else {
+            Err(format!(
+                "line {}:{}: expected {:?}, found {:?}",
+                tok.line, tok.col, expected, tok.kind
+            ))
+        }
+    }
+
+    fn expect_atom(&mut self) -> Result<(String, usize, usize), String> {
+        let tok = self.bump();
+        match tok.kind {
+            TokKind::Ident(s) | TokKind::Str(s) => Ok((s, tok.line, tok.col)),
+            other => Err(format!(
+                "line {}:{}: expected identifier or string, found {:?}",
+                tok.line, tok.col, other
+            )),
+        }
+    }
+
+    fn expect_eng(&mut self) -> Result<f64, String> {
+        let (raw, line, col) = self.expect_atom()?;
+        parse_eng_value(&raw).map_err(|e| format!("line {line}:{col}: {e}"))
+    }
+
+    fn parse_circuit(&mut self) -> Result<Circuit, String> {
+        let mut board = BoardSpec::default();
+        let mut parts: Vec<PartInstance> = Vec::new();
+        let mut part_index: HashMap<String, usize> = HashMap::new();
+        let mut raw_nets: Vec<RawNet> = Vec::new();
+        let mut sim = SimSpec::default();
+
+        self.skip_semis();
+        while !matches!(self.peek().kind, TokKind::Eof) {
+            let (kw, line, col) = self.expect_atom()?;
+            match kw.to_ascii_lowercase().as_str() {
+                "board" => self.parse_board(&mut board)?,
+                "parts" => self.parse_parts(&mut parts, &mut part_index)?,
+                "nets" => self.parse_nets(&mut raw_nets)?,
+                "sim" => self.parse_sim(&mut sim)?,
+                other => {
+                    return Err(format!(
+                        "line {line}:{col}: unknown top-level section '{other}' (expected board, parts, nets, sim)"
+                    ));
+                }
+            }
+            self.skip_semis();
+        }
+
+        if parts.is_empty() {
+            return Err("circuit defines no parts".to_string());
+        }
+
+        // Resolve strongly-typed nets and validate all part.pin references
+        let mut nets: Vec<Net> = Vec::new();
+        let mut net_map: HashMap<String, usize> = HashMap::new();
+        let mut pin_owner: HashMap<PinRef, String> = HashMap::new();
+
+        for rn in raw_nets {
+            let is_ground = is_ground_net_name(&rn.name);
+            let net_idx = if let Some(&existing) = net_map.get(&rn.name) {
+                if rn.is_pour {
+                    nets[existing].is_pour = true;
+                }
+                if rn.class != NetClass::Signal {
+                    nets[existing].class = rn.class.clone();
+                }
+                existing
+            } else {
+                let idx = nets.len();
+                net_map.insert(rn.name.clone(), idx);
+                nets.push(Net {
+                    name: rn.name.clone(),
+                    pins: Vec::new(),
+                    class: rn.class.clone(),
+                    is_pour: rn.is_pour || is_ground,
+                    is_ground,
+                });
+                idx
+            };
+
+            for (part_des, pin_name, line, col) in rn.pin_refs {
+                let Some(&p_idx) = part_index.get(&part_des.to_ascii_uppercase()) else {
+                    return Err(format!(
+                        "line {line}:{col}: net '{}' references unknown part '{part_des}'",
+                        rn.name
+                    ));
+                };
+                let part = &parts[p_idx];
+                let Some((pin_idx, _)) = part.spec.find_pin(&pin_name) else {
+                    let valid: Vec<String> = part
+                        .spec
+                        .pins
+                        .iter()
+                        .map(|p| format!("{}({})", p.name, p.number))
+                        .collect();
+                    return Err(format!(
+                        "line {line}:{col}: part '{}' ({}) has no pin '{}'; valid pins: {}",
+                        part.designator,
+                        part.spec.type_name,
+                        pin_name,
+                        valid.join(", ")
+                    ));
+                };
+                let pref = PinRef { part_idx: p_idx, pin_idx };
+                if let Some(prev_net) = pin_owner.get(&pref) {
+                    if !prev_net.eq_ignore_ascii_case(&rn.name) {
+                        return Err(format!(
+                            "line {line}:{col}: pin '{}.{}' is connected to both net '{}' and net '{}'",
+                            part.designator, pin_name, prev_net, rn.name
+                        ));
+                    }
+                    continue;
+                }
+                pin_owner.insert(pref, rn.name.clone());
+                nets[net_idx].pins.push(pref);
+            }
+        }
+
+        // Ensure GND net exists if referenced by sim sources
+        for src in &sim.sources {
+            for net_name in [&src.pos_net, &src.neg_net] {
+                if !nets.iter().any(|n| n.name.eq_ignore_ascii_case(net_name)) {
+                    if is_ground_net_name(net_name) {
+                        nets.push(Net {
+                            name: net_name.clone(),
+                            pins: Vec::new(),
+                            class: NetClass::Signal,
+                            is_pour: true,
+                            is_ground: true,
+                        });
+                    } else {
+                        return Err(format!(
+                            "simulation source '{}' references undefined net '{}'",
+                            src.name, net_name
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(Circuit {
+            board,
+            parts,
+            nets,
+            sim,
+        })
+    }
+
+    fn parse_board(&mut self, board: &mut BoardSpec) -> Result<(), String> {
+        if let TokKind::Str(name) = self.peek().kind.clone() {
+            self.bump();
+            board.name = name;
+        } else if let TokKind::Ident(name) = self.peek().kind.clone()
+            && !matches!(self.peek_offset(1).kind, TokKind::Colon)
+        {
+            self.bump();
+            board.name = name;
+        }
+        self.expect(&TokKind::LBrace)?;
+        self.skip_semis();
+        while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
+            let (key, line, col) = self.expect_atom()?;
+            match key.to_ascii_lowercase().as_str() {
+                "name" => {
+                    self.expect(&TokKind::Colon)?;
+                    let (v, _, _) = self.expect_atom()?;
+                    board.name = v;
+                }
+                "size" => {
+                    self.expect(&TokKind::Colon)?;
+                    let w = self.expect_eng()?;
+                    let (sep, sline, scol) = self.expect_atom()?;
+                    if !sep.eq_ignore_ascii_case("x") {
+                        return Err(format!("line {sline}:{scol}: expected 'x' in board size"));
+                    }
+                    let h = self.expect_eng()?;
+                    if w <= 5.0 || h <= 5.0 {
+                        return Err(format!("line {line}:{col}: board size {w}x{h}mm is too small"));
+                    }
+                    board.width_mm = w;
+                    board.height_mm = h;
+                }
+                "layers" => {
+                    self.expect(&TokKind::Colon)?;
+                    let v = self.expect_eng()? as u8;
+                    if v != 2 && v != 4 {
+                        return Err(format!("line {line}:{col}: supported layer counts are 2 or 4 (got {v})"));
+                    }
+                    board.layers = v;
+                }
+                "mask" => {
+                    self.expect(&TokKind::Colon)?;
+                    let (v, vline, vcol) = self.expect_atom()?;
+                    board.mask = match v.to_ascii_lowercase().as_str() {
+                        "green" => MaskColor::Green,
+                        "black" => MaskColor::Black,
+                        "blue" => MaskColor::Blue,
+                        "red" => MaskColor::Red,
+                        "white" => MaskColor::White,
+                        other => return Err(format!("line {vline}:{vcol}: unknown mask color '{other}'")),
+                    };
+                }
+                "rules" => {
+                    self.parse_rules(&mut board.rules)?;
+                }
+                other => {
+                    return Err(format!("line {line}:{col}: unknown board property '{other}'"));
+                }
+            }
+            self.skip_semis();
+        }
+        self.expect(&TokKind::RBrace)?;
+        Ok(())
+    }
+
+    fn parse_rules(&mut self, rules: &mut DesignRules) -> Result<(), String> {
+        self.expect(&TokKind::LBrace)?;
+        self.skip_semis();
+        while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
+            let (key, line, col) = self.expect_atom()?;
+            self.expect(&TokKind::Colon)?;
+            let val = self.expect_eng()?;
+            match key.to_ascii_lowercase().as_str() {
+                "trace" | "trace_width" => rules.trace_mm = val,
+                "power_trace" | "power_width" => rules.power_trace_mm = val,
+                "diff_width" => rules.diff_width_mm = val,
+                "diff_gap" => rules.diff_gap_mm = val,
+                "clearance" => rules.clearance_mm = val,
+                "via_drill" => rules.via_drill_mm = val,
+                "via_size" | "via_diameter" => rules.via_size_mm = val,
+                "edge_clearance" => rules.edge_clearance_mm = val,
+                other => return Err(format!("line {line}:{col}: unknown design rule '{other}'")),
+            }
+            self.skip_semis();
+        }
+        self.expect(&TokKind::RBrace)?;
+        Ok(())
+    }
+
+    fn parse_parts(
+        &mut self,
+        parts: &mut Vec<PartInstance>,
+        part_index: &mut HashMap<String, usize>,
+    ) -> Result<(), String> {
+        self.expect(&TokKind::LBrace)?;
+        self.skip_semis();
+        while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
+            let (designator, line, col) = self.expect_atom()?;
+            self.expect(&TokKind::Colon)?;
+            let (part_type, tline, tcol) = self.expect_atom()?;
+            let Some(spec) = lookup_component(&part_type) else {
+                return Err(format!(
+                    "line {tline}:{tcol}: unknown component type '{part_type}'"
+                ));
+            };
+
+            let key_upper = designator.to_ascii_uppercase();
+            if part_index.contains_key(&key_upper) {
+                return Err(format!("line {line}:{col}: duplicate part designator '{designator}'"));
+            }
+
+            let mut value_str = spec.type_name.clone();
+            let mut numeric_value: Option<f64> = None;
+            let mut params = BTreeMap::new();
+            let mut fixed_placement: Option<(f64, f64, f64)> = None;
+
+            if matches!(self.peek().kind, TokKind::Eq) {
+                self.bump();
+                let (val_tok, _, _) = self.expect_atom()?;
+                if let Ok(v) = parse_eng_value(&val_tok) {
+                    numeric_value = Some(v);
+                }
+                value_str = val_tok;
+            }
+
+            // Optional `(k=v, ...)` and `@ (x, y, rot)` in any order
+            loop {
+                if matches!(self.peek().kind, TokKind::LParen) {
+                    self.bump();
+                    while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
+                        let (pk, _, _) = self.expect_atom()?;
+                        self.expect(&TokKind::Eq)?;
+                        let pv = self.expect_eng()?;
+                        params.insert(pk.to_ascii_lowercase(), pv);
+                        if matches!(self.peek().kind, TokKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokKind::RParen)?;
+                } else if matches!(self.peek().kind, TokKind::At) {
+                    self.bump();
+                    self.expect(&TokKind::LParen)?;
+                    let x = self.expect_eng()?;
+                    self.expect(&TokKind::Comma)?;
+                    let y = self.expect_eng()?;
+                    let rot = if matches!(self.peek().kind, TokKind::Comma) {
+                        self.bump();
+                        self.expect_eng()?
+                    } else {
+                        0.0
+                    };
+                    self.expect(&TokKind::RParen)?;
+                    fixed_placement = Some((x, y, rot));
+                } else {
+                    break;
+                }
+            }
+
+            let idx = parts.len();
+            part_index.insert(key_upper, idx);
+            parts.push(PartInstance {
+                designator,
+                spec,
+                value_str,
+                numeric_value,
+                params,
+                fixed_placement,
+            });
+            self.skip_semis();
+        }
+        self.expect(&TokKind::RBrace)?;
+        Ok(())
+    }
+
+    fn parse_nets(&mut self, raw_nets: &mut Vec<RawNet>) -> Result<(), String> {
+        self.expect(&TokKind::LBrace)?;
+        self.skip_semis();
+        while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
+            let (name, _, _) = self.expect_atom()?;
+            self.expect(&TokKind::LBrace)?;
+            let mut pin_refs = Vec::new();
+            while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
+                let (part_des, line, col) = self.expect_atom()?;
+                self.expect(&TokKind::Dot)?;
+                let (pin_name, _, _) = self.expect_atom()?;
+                pin_refs.push((part_des, pin_name, line, col));
+                if matches!(self.peek().kind, TokKind::Comma | TokKind::Semi) {
+                    self.bump();
+                }
+            }
+            self.expect(&TokKind::RBrace)?;
+
+            let mut class = NetClass::Signal;
+            let mut is_pour = false;
+
+            while matches!(self.peek().kind, TokKind::At) {
+                self.bump();
+                let (attr, line, col) = self.expect_atom()?;
+                match attr.to_ascii_lowercase().as_str() {
+                    "pour" | "plane" | "gnd" => {
+                        is_pour = true;
+                    }
+                    "power" | "pwr" => {
+                        let mut width = 0.55;
+                        if matches!(self.peek().kind, TokKind::LParen) {
+                            let kv = self.parse_kv_parens()?;
+                            if let Some(w) = kv.get("width").and_then(|s| parse_eng_value(s).ok()) {
+                                width = w;
+                            }
+                        }
+                        class = NetClass::Power { width_mm: width };
+                    }
+                    "diff" | "diffpair" => {
+                        let mut pair = name.clone();
+                        let mut width = 0.25;
+                        let mut gap = 0.20;
+                        if matches!(self.peek().kind, TokKind::LParen) {
+                            let kv = self.parse_kv_parens()?;
+                            if let Some(p) = kv.get("pair") {
+                                pair = p.clone();
+                            }
+                            if let Some(w) = kv.get("width").and_then(|s| parse_eng_value(s).ok()) {
+                                width = w;
+                            }
+                            if let Some(g) = kv.get("gap").and_then(|s| parse_eng_value(s).ok()) {
+                                gap = g;
+                            }
+                        }
+                        class = NetClass::DiffPair {
+                            pair,
+                            width_mm: width,
+                            gap_mm: gap,
+                        };
+                    }
+                    other => {
+                        return Err(format!("line {line}:{col}: unknown net attribute '@{other}'"));
+                    }
+                }
+            }
+
+            raw_nets.push(RawNet {
+                name,
+                pin_refs,
+                class,
+                is_pour,
+            });
+            self.skip_semis();
+        }
+        self.expect(&TokKind::RBrace)?;
+        Ok(())
+    }
+
+    fn parse_kv_parens(&mut self) -> Result<BTreeMap<String, String>, String> {
+        let mut map = BTreeMap::new();
+        self.expect(&TokKind::LParen)?;
+        while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
+            let (k, _, _) = self.expect_atom()?;
+            self.expect(&TokKind::Eq)?;
+            let (v, _, _) = self.expect_atom()?;
+            map.insert(k.to_ascii_lowercase(), v);
+            if matches!(self.peek().kind, TokKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokKind::RParen)?;
+        Ok(map)
+    }
+
+    fn parse_sim(&mut self, sim: &mut SimSpec) -> Result<(), String> {
+        self.expect(&TokKind::LBrace)?;
+        self.skip_semis();
+        while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
+            let (kw, line, col) = self.expect_atom()?;
+            match kw.to_ascii_lowercase().as_str() {
+                "supply" | "vsource" => {
+                    // supply NET = waveform(...)  OR  vsource NAME(POS, NEG) = waveform(...)
+                    let (first, _, _) = self.expect_atom()?;
+                    let (name, pos_net, neg_net) = if matches!(self.peek().kind, TokKind::LParen) {
+                        self.bump();
+                        let (p, _, _) = self.expect_atom()?;
+                        self.expect(&TokKind::Comma)?;
+                        let (n, _, _) = self.expect_atom()?;
+                        self.expect(&TokKind::RParen)?;
+                        (first, p, n)
+                    } else {
+                        (format!("V_{first}"), first, "GND".to_string())
+                    };
+                    self.expect(&TokKind::Eq)?;
+                    let waveform = self.parse_waveform()?;
+                    sim.sources.push(SourceSpec {
+                        name,
+                        kind: SourceKind::Voltage,
+                        pos_net,
+                        neg_net,
+                        waveform,
+                    });
+                }
+                "isource" => {
+                    let (name, _, _) = self.expect_atom()?;
+                    self.expect(&TokKind::LParen)?;
+                    let (p, _, _) = self.expect_atom()?;
+                    self.expect(&TokKind::Comma)?;
+                    let (n, _, _) = self.expect_atom()?;
+                    self.expect(&TokKind::RParen)?;
+                    self.expect(&TokKind::Eq)?;
+                    let waveform = self.parse_waveform()?;
+                    sim.sources.push(SourceSpec {
+                        name,
+                        kind: SourceKind::Current,
+                        pos_net: p,
+                        neg_net: n,
+                        waveform,
+                    });
+                }
+                "op" => {
+                    sim.analyses.push(AnalysisSpec::Op);
+                }
+                "dc" => {
+                    let (src_name, _, _) = self.expect_atom()?;
+                    let start = self.expect_eng()?;
+                    self.expect(&TokKind::DotDot)?;
+                    let stop = self.expect_eng()?;
+                    let mut step = (stop - start).abs() / 50.0;
+                    let mut probes = Vec::new();
+                    loop {
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
+                            match next_kw.to_ascii_lowercase().as_str() {
+                                "step" => {
+                                    self.bump();
+                                    step = self.expect_eng()?;
+                                    continue;
+                                }
+                                "probe" => {
+                                    self.bump();
+                                    probes = self.parse_name_list_parens()?;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    sim.analyses.push(AnalysisSpec::DcSweep {
+                        source_name: src_name,
+                        start,
+                        stop,
+                        step: step.max(1e-6),
+                        probes,
+                    });
+                }
+                "ac" => {
+                    let f_start = self.expect_eng()?;
+                    self.expect(&TokKind::DotDot)?;
+                    let f_stop = self.expect_eng()?;
+                    let mut points = 120usize;
+                    let mut input_source = String::new();
+                    let mut output_net = String::new();
+                    loop {
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
+                            match next_kw.to_ascii_lowercase().as_str() {
+                                "pts" | "points" => {
+                                    self.bump();
+                                    points = self.expect_eng()? as usize;
+                                    continue;
+                                }
+                                "input" | "in" => {
+                                    self.bump();
+                                    let list = self.parse_name_list_parens()?;
+                                    if let Some(s) = list.first() {
+                                        input_source = s.clone();
+                                    }
+                                    continue;
+                                }
+                                "output" | "out" | "probe" => {
+                                    self.bump();
+                                    let list = self.parse_name_list_parens()?;
+                                    if let Some(s) = list.first() {
+                                        output_net = s.clone();
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    if input_source.is_empty()
+                        && let Some(first_src) = sim.sources.first()
+                    {
+                        input_source = first_src.name.clone();
+                    }
+                    sim.analyses.push(AnalysisSpec::Ac {
+                        f_start,
+                        f_stop,
+                        points: points.clamp(10, 2000),
+                        input_source,
+                        output_net,
+                    });
+                }
+                "tran" => {
+                    let t_start = self.expect_eng()?;
+                    self.expect(&TokKind::DotDot)?;
+                    let t_stop = self.expect_eng()?;
+                    let mut t_step = (t_stop - t_start) / 200.0;
+                    let mut uic = false;
+                    let mut probes = Vec::new();
+                    loop {
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
+                            match next_kw.to_ascii_lowercase().as_str() {
+                                "step" => {
+                                    self.bump();
+                                    t_step = self.expect_eng()?;
+                                    continue;
+                                }
+                                "uic" => {
+                                    self.bump();
+                                    uic = true;
+                                    continue;
+                                }
+                                "probe" => {
+                                    self.bump();
+                                    probes = self.parse_name_list_parens()?;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    sim.analyses.push(AnalysisSpec::Transient {
+                        t_start,
+                        t_stop,
+                        t_step: t_step.max(1e-12),
+                        uic,
+                        probes,
+                    });
+                }
+                "assert" => {
+                    let (mode, mline, mcol) = self.expect_atom()?;
+                    match mode.to_ascii_lowercase().as_str() {
+                        "op" => {
+                            let (fn_name, _, _) = self.expect_atom()?;
+                            if !fn_name.eq_ignore_ascii_case("v") {
+                                return Err(format!("line {mline}:{mcol}: expected V(net) in assert op"));
+                            }
+                            let nets = self.parse_name_list_parens()?;
+                            let net = nets
+                                .first()
+                                .ok_or_else(|| format!("line {mline}:{mcol}: missing net name"))?
+                                .clone();
+                            let (in_kw, _, _) = self.expect_atom()?;
+                            if !in_kw.eq_ignore_ascii_case("in") {
+                                return Err(format!("line {mline}:{mcol}: expected 'in' range in assert"));
+                            }
+                            let min_v = self.expect_eng()?;
+                            self.expect(&TokKind::DotDot)?;
+                            let max_v = self.expect_eng()?;
+                            sim.assertions
+                                .push(SimAssertion::OpVoltageRange { net, min_v, max_v });
+                        }
+                        "ac" => {
+                            let (fn_name, _, _) = self.expect_atom()?;
+                            if !fn_name.eq_ignore_ascii_case("fc") {
+                                return Err(format!("line {mline}:{mcol}: expected fc(net) in assert ac"));
+                            }
+                            let nets = self.parse_name_list_parens()?;
+                            let net = nets
+                                .first()
+                                .ok_or_else(|| format!("line {mline}:{mcol}: missing net name"))?
+                                .clone();
+                            let (in_kw, _, _) = self.expect_atom()?;
+                            if !in_kw.eq_ignore_ascii_case("in") {
+                                return Err(format!("line {mline}:{mcol}: expected 'in' range in assert"));
+                            }
+                            let min_hz = self.expect_eng()?;
+                            self.expect(&TokKind::DotDot)?;
+                            let max_hz = self.expect_eng()?;
+                            sim.assertions
+                                .push(SimAssertion::AcCutoffRange { net, min_hz, max_hz });
+                        }
+                        other => {
+                            return Err(format!("line {mline}:{mcol}: unknown assert mode '{other}'"));
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!("line {line}:{col}: unknown sim directive '{other}'"));
+                }
+            }
+            self.skip_semis();
+        }
+        self.expect(&TokKind::RBrace)?;
+        Ok(())
+    }
+
+    fn parse_name_list_parens(&mut self) -> Result<Vec<String>, String> {
+        self.expect(&TokKind::LParen)?;
+        let mut out = Vec::new();
+        while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
+            let (name, _, _) = self.expect_atom()?;
+            out.push(name);
+            if matches!(self.peek().kind, TokKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokKind::RParen)?;
+        Ok(out)
+    }
+
+    fn parse_waveform(&mut self) -> Result<Waveform, String> {
+        let (kind, line, col) = self.expect_atom()?;
+        match kind.to_ascii_lowercase().as_str() {
+            "dc" => {
+                self.expect(&TokKind::LParen)?;
+                let v = self.expect_eng()?;
+                self.expect(&TokKind::RParen)?;
+                Ok(Waveform::Dc(v))
+            }
+            "ac" => {
+                let mut dc = 0.0;
+                let mut mag = 1.0;
+                let mut phase_deg = 0.0;
+                self.expect(&TokKind::LParen)?;
+                let mut positional = 0usize;
+                while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
+                    if matches!(self.peek_offset(1).kind, TokKind::Eq) {
+                        let (k, _, _) = self.expect_atom()?;
+                        self.expect(&TokKind::Eq)?;
+                        let v = self.expect_eng()?;
+                        match k.to_ascii_lowercase().as_str() {
+                            "dc" | "offset" => dc = v,
+                            "mag" | "amp" => mag = v,
+                            "phase" => phase_deg = v,
+                            _ => {}
+                        }
+                    } else {
+                        let v = self.expect_eng()?;
+                        match positional {
+                            0 => mag = v,
+                            1 => phase_deg = v,
+                            2 => dc = v,
+                            _ => {}
+                        }
+                        positional += 1;
+                    }
+                    if matches!(self.peek().kind, TokKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokKind::RParen)?;
+                Ok(Waveform::Ac { dc, mag, phase_deg })
+            }
+            "sin" => {
+                let kv = self.parse_kv_parens()?;
+                let offset = kv.get("offset").or(kv.get("dc")).and_then(|s| parse_eng_value(s).ok()).unwrap_or(0.0);
+                let amp = kv.get("amp").and_then(|s| parse_eng_value(s).ok()).unwrap_or(1.0);
+                let freq_hz = kv.get("freq").or(kv.get("f")).and_then(|s| parse_eng_value(s).ok()).unwrap_or(1000.0);
+                let phase_deg = kv.get("phase").and_then(|s| parse_eng_value(s).ok()).unwrap_or(0.0);
+                Ok(Waveform::Sin { offset, amp, freq_hz, phase_deg })
+            }
+            "twotone" | "sin_sum" => {
+                let kv = self.parse_kv_parens()?;
+                let offset = kv.get("offset").or(kv.get("dc")).and_then(|s| parse_eng_value(s).ok()).unwrap_or(0.0);
+                let amp1 = kv.get("amp1").and_then(|s| parse_eng_value(s).ok()).unwrap_or(1.0);
+                let f1_hz = kv.get("f1").and_then(|s| parse_eng_value(s).ok()).unwrap_or(400.0);
+                let amp2 = kv.get("amp2").and_then(|s| parse_eng_value(s).ok()).unwrap_or(0.5);
+                let f2_hz = kv.get("f2").and_then(|s| parse_eng_value(s).ok()).unwrap_or(15_000.0);
+                Ok(Waveform::TwoTone { offset, amp1, f1_hz, amp2, f2_hz })
+            }
+            "step" => {
+                let kv = self.parse_kv_parens()?;
+                let v1 = kv.get("v1").and_then(|s| parse_eng_value(s).ok()).unwrap_or(0.0);
+                let v2 = kv.get("v2").and_then(|s| parse_eng_value(s).ok()).unwrap_or(5.0);
+                let t_step_s = kv.get("at").or(kv.get("delay")).and_then(|s| parse_eng_value(s).ok()).unwrap_or(0.0);
+                let rise_s = kv.get("rise").and_then(|s| parse_eng_value(s).ok()).unwrap_or(1e-6);
+                Ok(Waveform::Step { v1, v2, t_step_s, rise_s })
+            }
+            "pulse" => {
+                let kv = self.parse_kv_parens()?;
+                let v1 = kv.get("v1").and_then(|s| parse_eng_value(s).ok()).unwrap_or(0.0);
+                let v2 = kv.get("v2").and_then(|s| parse_eng_value(s).ok()).unwrap_or(5.0);
+                let delay_s = kv.get("delay").and_then(|s| parse_eng_value(s).ok()).unwrap_or(0.0);
+                let rise_s = kv.get("rise").and_then(|s| parse_eng_value(s).ok()).unwrap_or(1e-6);
+                let fall_s = kv.get("fall").and_then(|s| parse_eng_value(s).ok()).unwrap_or(1e-6);
+                let width_s = kv.get("width").and_then(|s| parse_eng_value(s).ok()).unwrap_or(0.5e-3);
+                let period_s = kv.get("period").and_then(|s| parse_eng_value(s).ok()).unwrap_or(1.0e-3);
+                Ok(Waveform::Pulse {
+                    v1,
+                    v2,
+                    delay_s,
+                    rise_s,
+                    fall_s,
+                    width_s,
+                    period_s,
+                })
+            }
+            other => {
+                // Allow bare numeric DC shortcut e.g. `supply VIN = 5V`
+                if let Ok(v) = parse_eng_value(other) {
+                    Ok(Waveform::Dc(v))
+                } else {
+                    Err(format!("line {line}:{col}: unknown waveform '{other}'"))
+                }
+            }
+        }
+    }
+}
+
+struct RawNet {
+    name: String,
+    pin_refs: Vec<(String, String, usize, usize)>,
+    class: NetClass,
+    is_pour: bool,
+}
+
+pub fn is_ground_net_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "GND" | "VSS" | "AGND" | "DGND" | "0"
+    )
+}
+
+/// Compile `.kirch` DSL source text into a strongly-typed `Circuit` IR.
+pub fn parse_kirch(src: &str) -> Result<Circuit, String> {
+    let tokens = tokenize(src)?;
+    let mut parser = Parser::new(tokens);
+    parser.parse_circuit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_rc_filter_dsl() {
+        let dsl = r#"
+            board "RC Lowpass" {
+                size: 40mm x 25mm
+                layers: 2
+                mask: green
+                rules {
+                    trace: 0.25mm
+                    clearance: 0.2mm
+                }
+            }
+            parts {
+                R1: res_0603 = 1k
+                C1: cap_0603 = 100nF
+            }
+            nets {
+                VIN  { R1.1 }
+                VOUT { R1.2, C1.1 }
+                GND  { C1.2 } @pour
+            }
+            sim {
+                supply VIN = ac(1V)
+                ac 10Hz..1MHz pts 100 input(V_VIN) output(VOUT)
+                assert ac fc(VOUT) in 1580Hz..1605Hz
+            }
+        "#;
+        let c = parse_kirch(dsl).unwrap();
+        assert_eq!(c.board.name, "RC Lowpass");
+        assert_eq!(c.parts.len(), 2);
+        assert!((c.parts[0].numeric_value.unwrap() - 1000.0).abs() < 1e-9);
+        assert!((c.parts[1].numeric_value.unwrap() - 1e-7).abs() < 1e-16);
+        assert_eq!(c.nets.len(), 3);
+        assert!(c.find_net("GND").unwrap().1.is_ground);
+        assert_eq!(c.sim.sources.len(), 1);
+        assert_eq!(c.sim.analyses.len(), 1);
+        assert_eq!(c.sim.assertions.len(), 1);
+    }
+
+    #[test]
+    fn test_rejects_shorted_pin_and_unknown_pin() {
+        let bad_short = r#"
+            parts { R1: res_0603 = 1k }
+            nets {
+                A { R1.1 }
+                B { R1.1 }
+            }
+        "#;
+        assert!(parse_kirch(bad_short).is_err());
+
+        let bad_pin = r#"
+            parts { R1: res_0603 = 1k }
+            nets {
+                A { R1.NOPE }
+            }
+        "#;
+        assert!(parse_kirch(bad_pin).is_err());
+    }
+}

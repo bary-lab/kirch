@@ -1,5 +1,7 @@
 //! `kirch` — AI-Native Closed-Loop Hardware EDA Engine in Pure Rust.
 
+pub mod circuit;
+pub mod dsl;
 pub mod json;
 pub mod library;
 pub mod math;
