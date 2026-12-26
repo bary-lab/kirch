@@ -8,6 +8,7 @@ pub mod library;
 pub mod math;
 pub mod plot;
 pub mod png;
+pub mod schematic;
 pub mod spice;
 pub mod spice_ac;
 pub mod spice_tran;
