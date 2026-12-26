@@ -1,0 +1,22 @@
+[package]
+name = "kirch"
+version = "0.1.0"
+edition = "2024"
+description = "AI-native closed-loop hardware EDA engine in pure Rust: declarative schematic, MNA SPICE simulation, auto PCB layout/routing/pour, ERC/DRC autofix, and Gerber/Excellon/KiCad export."
+license = "MIT"
+
+[dependencies]
+# Zero external dependencies — 100% pure Rust std for ultra-compact binary (<< 3.0 MB)
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[profile.release-lite]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
