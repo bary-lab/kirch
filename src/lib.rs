@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! `kirch` — AI-Native Closed-Loop Hardware EDA Engine in Pure Rust.
 
 pub mod canvas;
@@ -23,3 +24,4 @@ pub mod si;
 pub mod spice;
 pub mod spice_ac;
 pub mod spice_tran;
+pub mod zip;

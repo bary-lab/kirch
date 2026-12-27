@@ -1,6 +1,6 @@
 # `kirch` — AI-Native Closed-Loop Hardware EDA Engine in Pure Rust
 
-> **One `768 KB` zero-dependency pure-Rust binary** taking declarative hierarchical circuits (`subckt` + native KiCad `.kicad_mod` footprints) all the way from **schematic → real MNA SPICE simulation (DC/AC/Transient/Temp/Monte Carlo/Noise PSD) → multi-layer 45° PCB auto-layout, trombone length-matching, keepouts & teardrops → IPC-2141 / Hammerstad-Jensen Signal Integrity → GND copper pour → ERC/DRC autofix → fab-ready Gerber/Excellon/BOM/CPL, native KiCad projects, binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
+> **One `784 KB` zero-dependency `#![forbid(unsafe_code)]` pure-Rust binary** taking declarative hierarchical circuits (`subckt` + 42 built-in parts incl. BGA-16/QFN-32 + native KiCad `.kicad_mod` footprints) all the way from **schematic → real MNA SPICE simulation (DC/AC/Transient/Temp/Monte Carlo/Noise PSD/FFT THD+SFDR+ENOB) → multi-layer 45° PCB auto-layout, BGA dog-bone via fanout, trombone length-matching, keepouts & teardrops → IPC-2141 / Hammerstad-Jensen Signal Integrity → GND copper pour → ERC/DRC autofix → 1-click JLCPCB/PCBWay `fab_gerber.zip`, Gerber/Excellon/BOM/CPL, native KiCad projects, binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
 
 [简体中文文档 (README_CN.md)](README_CN.md) · [Competitor Analysis](COMPETITOR_ANALYSIS.md) · [Benchmark Report](BENCHMARK_REPORT.md) · [Iteration Log](ITERATION_LOG.md)
 
@@ -24,17 +24,17 @@
 
 ## Why `kirch`?
 
-Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 768 KB Rust binary** with **zero external crates, zero `unsafe`, and zero runtime dependencies**:
+Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 784 KB Rust binary** with **zero external crates, compiler-enforced `#![forbid(unsafe_code)]`, zero production `.unwrap()/.expect()`, and zero runtime dependencies**:
 
-| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.2.0)** |
+| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.3.0)** |
 | :--- | :--- | :--- | :--- |
-| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **768 KB (`release-lite`), 0 dependencies, 0 `unsafe`** |
-| **Circuit DSL & Library** | GUI / verbose netlists | Python / TSX boilerplate | **Hierarchical `subckt` `.kirch` DSL + 40 built-in parts + native KiCad `.kicad_mod` importer** |
-| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA (DC OP/Sweep, AC Bode, Transient, Temp `-40..85°C`, Monte Carlo, `.noise` PSD)** |
-| **High-Speed SI & PCB** | Manual / external tools | External handoff or partial | **IPC-2141 / Hammerstad-Jensen `Z0`/`Zdiff` + Trombone Meanders + Keepouts + Teardrops** |
+| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **784 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, 0 prod panics** |
+| **Circuit DSL & Library** | GUI / verbose netlists | Python / TSX boilerplate | **Hierarchical `subckt` DSL + 42 parts (incl. BGA-16/QFN-32) + native `.kicad_mod`** |
+| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA (DC/AC/Tran/Temp/Monte Carlo/`.noise` PSD/FFT `THD`+`SFDR`+`ENOB`)** |
+| **High-Speed SI & PCB** | Manual / external tools | External handoff or partial | **IPC-2141 `Z0`/`Zdiff` + BGA Dog-Bone Fanout + Trombone Meanders + Keepouts + Teardrops** |
 | **Visual & 3D Interop** | GUI screenshots / STEP | Browser / headless Chrome | **Zero-dep SDF PNG/SVG + Pure-Rust glTF 2.0 `.glb` + Single-File HTML5 Inspector (`--html`)** |
 | **AI Closed Loop** | Manual | Partial | **`eval --autofix` (ERC/DRC/Thermal/SI) + Slim 5-tool MCP stdio server** |
-| **Manufacturing Output** | KiCad / Gerber | Via KiCad or custom | **RS-274X Gerber (with teardrops) + Excellon `.drl` + BOM/CPL + KiCad 7/8/9 + `.glb`** |
+| **Manufacturing Output** | KiCad / Gerber | Via KiCad or custom | **1-Click `fab_gerber.zip` (`--fab-zip`) + RS-274X Gerber + Excellon + BOM/CPL + KiCad + `.glb`** |
 
 ---
 
@@ -71,7 +71,7 @@ Existing EDA toolchains force AI agents and engineers into fragmented multi-giga
 
 ## Quick Start
 
-### Build Ultra-Compact Single Binary (`768 KB`)
+### Build Ultra-Compact Single Binary (`784 KB`)
 
 ```bash
 cargo build --profile release-lite
@@ -97,14 +97,14 @@ ls -lh target/release-lite/kirch
 ### Other CLI Commands
 
 ```bash
-kirch build  examples/02_sallen_key_lpf.kirch -o out/02 --autofix --html
+kirch build  examples/02_sallen_key_lpf.kirch -o out/02 --autofix --html --fab-zip
 kirch sim    examples/02_sallen_key_lpf.kirch -o out/sim --json
 kirch route  examples/01_usbc_ldo.kirch -o out/route
 kirch eval   examples/04_esp32_4layer_iot.kirch --autofix --json
-kirch export examples/03_rp2040_i2c_devboard.kirch -o out/fab --autofix
+kirch export examples/03_rp2040_i2c_devboard.kirch -o out/fab --autofix --fab-zip
 kirch import-footprint path/to/part.kicad_mod --json
 kirch bench                               # Full benchmark suite + binary size + GLB/Gerber check
-kirch parts                               # List all 40 built-in IPC-7351 components
+kirch parts                               # List all 42 built-in IPC-7351 components (incl. BGA-16/QFN-32)
 kirch mcp                                 # Start Slim 5-tool MCP JSON-RPC 2.0 server
 ```
 
@@ -156,16 +156,16 @@ sim {
 
 ---
 
-## Verified Benchmark Highlights (`release`, 1.30 MB / `release-lite`, 767.8 KB)
+## Verified Benchmark Highlights (`release`, 1.33 MB / `release-lite`, 784.0 KB)
 
 | Showcase Board | Stackup | SPICE Sim | Layout + Route | Total Build | Routing | ERC / DRC | Gerber & 3D GLB |
 | :--- | :---: | ---: | ---: | ---: | :---: | :---: | :---: |
-| USB-C 5V→3.3V LDO | 2L Green | 0.55 ms | 12.37 ms | 332 ms | 100.0% (4 vias) | 0 / 0 | 6/6 + GLB OK |
-| Sallen-Key 1kHz LPF (AC+Noise+Tran) | 2L Black | 2.78 ms | 12.50 ms | 398 ms | 100.0% (7 vias) | 0 / 0 | 6/6 + GLB OK |
-| RP2040 I2C DevBoard | 2L Green | 0.53 ms | 48.94 ms | 373 ms | 100.0% (21 vias) | 0 / 0 | 6/6 + GLB OK |
-| ESP32-C3 IoT Node | 4L Blue | 0.67 ms | 38.66 ms | 352 ms | 100.0% (19 vias) | 0 / 0 | 8/8 + GLB OK |
+| USB-C 5V→3.3V LDO | 2L Green | 1.73 ms | 29.49 ms | 337 ms | 100.0% (4 vias) | 0 / 0 | 6/6 + GLB OK |
+| Sallen-Key 1kHz LPF (AC+Noise+Tran) | 2L Black | 2.17 ms | 11.55 ms | 349 ms | 100.0% (7 vias) | 0 / 0 | 6/6 + GLB OK |
+| RP2040 I2C DevBoard | 2L Green | 0.47 ms | 43.63 ms | 325 ms | 100.0% (21 vias) | 0 / 0 | 6/6 + GLB OK |
+| ESP32-C3 IoT Node | 4L Blue | 0.63 ms | 35.35 ms | 297 ms | 100.0% (19 vias) | 0 / 0 | 8/8 + GLB OK |
 
-All **52** unit, analytical SPICE physics (including Johnson-Nyquist & $kT/C$ `.noise`), hierarchical `subckt`, native `.kicad_mod`, HTML5 viewer, high-speed SI/keepout/teardrop/3D-GLB, fuzz/hardening, E2E hardware, and subprocess MCP tests pass across Linux, macOS, and Windows CI with `RUSTFLAGS="-D warnings"` and `cargo clippy --all-targets -- -D warnings`.
+All **57** unit, analytical SPICE physics (`.noise` + Radix-2 FFT `THD`/`SFDR`/`ENOB`), hierarchical `subckt`, native `.kicad_mod`, HTML5 viewer, pure-Rust PKZIP `--fab-zip`, BGA-16 dog-bone fanout + QFN-32, high-speed SI/keepout/teardrop/3D-GLB, fuzz/hardening, E2E hardware, and subprocess MCP tests pass across Linux, macOS, and Windows CI with `#![forbid(unsafe_code)]`, `RUSTFLAGS="-D warnings"`, and `cargo clippy --all-targets -- -D warnings`.
 
 ## License
 

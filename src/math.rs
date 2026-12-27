@@ -613,6 +613,47 @@ pub fn solve_linear_complex(n: usize, a: &[Complex64], b: &[Complex64]) -> Resul
     Ok(x)
 }
 
+/// In-place iterative Radix-2 Cooley-Tukey Fast Fourier Transform (length must be a power of 2).
+pub fn fft_radix2(buf: &mut [Complex64]) {
+    let n = buf.len();
+    if n <= 1 || !n.is_power_of_two() {
+        return;
+    }
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+    // Butterfly stages
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let ang = -std::f64::consts::TAU / (len as f64);
+        let wlen = Complex64::new(ang.cos(), ang.sin());
+        let mut start = 0usize;
+        while start < n {
+            let mut w = Complex64::ONE;
+            for k in 0..half {
+                let u = buf[start + k];
+                let v = buf[start + k + half] * w;
+                buf[start + k] = u + v;
+                buf[start + k + half] = u - v;
+                w = w * wlen;
+            }
+            start += len;
+        }
+        len <<= 1;
+    }
+}
+
 impl fmt::Display for Point {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "({:.3}mm, {:.3}mm)", self.x, self.y)

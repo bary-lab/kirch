@@ -1,4 +1,5 @@
-//! `kirch` CLI entrypoint: build, sim, route, eval (--autofix), export, parts, and mcp.
+#![forbid(unsafe_code)]
+//! `kirch` CLI entrypoint: build, sim, route, eval (--autofix), export (--fab-zip), import-footprint, parts, and mcp.
 
 use std::env;
 use std::fs;
@@ -8,7 +9,8 @@ use std::process;
 use kirch::check::evaluate_hardware;
 use kirch::dsl::parse_kirch_with_base_dir;
 use kirch::export::{
-    export_all_manufacturing, validate_excellon_syntax, validate_gerber_syntax, validate_sexpr_balanced,
+    export_all_manufacturing, export_fab_gerber_zip, validate_excellon_syntax, validate_gerber_syntax,
+    validate_sexpr_balanced,
 };
 use kirch::export_3d::validate_glb_syntax;
 use kirch::json::Json;
@@ -18,8 +20,8 @@ use kirch::math::format_eng;
 use kirch::mcp::run_mcp_stdio;
 use kirch::pcb::auto_place_pcb;
 use kirch::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
-use kirch::pipeline::{diag_to_json, outcome_to_json, run_full_build, run_full_build_ex, si_to_json, sim_to_json};
-use kirch::plot::{render_bode_png, render_dc_sweep_png, render_noise_png, render_transient_png};
+use kirch::pipeline::{diag_to_json, outcome_to_json, run_full_build, run_full_build_opts, si_to_json, sim_to_json};
+use kirch::plot::{render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_transient_png};
 use kirch::router::route_pcb;
 use kirch::schematic::layout_schematic;
 use kirch::spice::run_all_simulations;
@@ -29,16 +31,16 @@ fn print_usage() {
         "kirch v{} — Pure-Rust AI-Native Closed-Loop Hardware EDA Engine
 
 USAGE:
-  kirch build  <file.kirch> [-o <dir>] [--autofix] [--html] [--json]   Full closed-loop build (Sch + SPICE + PCB + Eval + Gerber/KiCad/GLB)
-  kirch sim    <file.kirch> [-o <dir>] [--json]                        Run MNA SPICE simulation (DC/AC/Tran/Temp/MC/Noise) & render plots
-  kirch route  <file.kirch> [-o <dir>] [--json]                        Auto-place, route, pour GND, silkscreen & render PCB PNGs
-  kirch eval   <file.kirch> [-o <dir>] [--autofix] [--json]            Run ERC + DRC + Thermal + SI audit (optional --autofix)
-  kirch export <file.kirch> [-o <dir>] [--autofix]                     Export RS-274X Gerber, Excellon .drl, BOM/CPL, KiCad, 3D GLB
-  kirch import-footprint <file.kicad_mod> [--json]                     Parse & inspect a native KiCad v6/v7/v8/v9 .kicad_mod footprint
-  kirch mcp                                                            Start Slim 5-tool MCP JSON-RPC 2.0 stdio server
-  kirch bench  <file1.kirch> [file2.kirch ...]                         Benchmark simulation, routing, Gerber/GLB compliance & binary size
-  kirch parts                                                          List built-in standard components and IPC-7351 footprints
-  kirch --version                                                      Print version",
+  kirch build  <file.kirch> [-o <dir>] [--autofix] [--html] [--fab-zip] [--json]  Full closed-loop build
+  kirch sim    <file.kirch> [-o <dir>] [--json]                                   MNA SPICE (DC/AC/Tran/Temp/MC/Noise/FFT)
+  kirch route  <file.kirch> [-o <dir>] [--json]                                   Auto-place, route, BGA fanout, pour & render PCB
+  kirch eval   <file.kirch> [-o <dir>] [--autofix] [--json]                       ERC + DRC + Thermal + SI audit
+  kirch export <file.kirch> [-o <dir>] [--autofix] [--fab-zip]                    Export Gerber/Excellon/BOM/CPL/KiCad/GLB (+ZIP)
+  kirch import-footprint <file.kicad_mod> [--json]                                Parse native KiCad v6-v9 .kicad_mod footprint
+  kirch mcp                                                                       Start Slim 5-tool MCP JSON-RPC 2.0 server
+  kirch bench  <file1.kirch> [file2.kirch ...]                                    Benchmark sim, routing, Gerber/GLB & binary size
+  kirch parts                                                                     List all 42 built-in IPC-7351 components
+  kirch --version                                                                 Print version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -48,6 +50,7 @@ struct CliOpts {
     out_dir: PathBuf,
     autofix: bool,
     html: bool,
+    fab_zip: bool,
     json: bool,
 }
 
@@ -56,6 +59,7 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
     let mut out_dir: Option<PathBuf> = None;
     let mut autofix = default_autofix;
     let mut html = false;
+    let mut fab_zip = false;
     let mut json = false;
 
     let mut i = 0;
@@ -71,6 +75,7 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
             "--autofix" => autofix = true,
             "--no-autofix" => autofix = false,
             "--html" => html = true,
+            "--fab-zip" => fab_zip = true,
             "--json" => json = true,
             other if !other.starts_with('-') => {
                 file = Some(PathBuf::from(other));
@@ -93,6 +98,7 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
         out_dir,
         autofix,
         html,
+        fab_zip,
         json,
     })
 }
@@ -239,7 +245,14 @@ fn run() -> Result<(), String> {
             let opts = parse_opts(&args[2..], true)?;
             let src = fs::read_to_string(&opts.file)
                 .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let out = run_full_build_ex(&src, opts.file.parent(), &opts.out_dir, opts.autofix, opts.html)?;
+            let out = run_full_build_opts(
+                &src,
+                opts.file.parent(),
+                &opts.out_dir,
+                opts.autofix,
+                opts.html,
+                opts.fab_zip,
+            )?;
             if opts.json {
                 println!("{}", outcome_to_json(&out).to_pretty_string());
             } else {
@@ -290,6 +303,17 @@ fn run() -> Result<(), String> {
                     println!(
                         "SPICE Noise ({}): total = {:.3} uVrms | SNR = {:.1} dB | peak = {:.2} nV/rtHz",
                         ns.output_net, ns.total_rms_uv, ns.snr_db, ns.peak_spot_nv_rt_hz
+                    );
+                }
+                for ff in &out.sim.fft {
+                    println!(
+                        "SPICE FFT ({}): f0={} | THD={:.3}% ({:.1}dB) | SFDR={:.1}dB | ENOB={:.1}bit",
+                        ff.net_name,
+                        format_eng(ff.fundamental_hz, "Hz"),
+                        ff.thd_pct,
+                        ff.thd_db,
+                        ff.sfdr_db,
+                        ff.enob_bits
                     );
                 }
                 for a in &out.sim.assertions {
@@ -397,6 +421,14 @@ fn run() -> Result<(), String> {
                 });
                 render_noise_png(&circuit.board.name, ns, &p)?;
             }
+            for (i, ff) in rep.fft.iter().enumerate() {
+                let p = opts.out_dir.join(if i == 0 {
+                    "fft_spectrum.png".to_string()
+                } else {
+                    format!("fft_spectrum_{}.png", i + 1)
+                });
+                render_fft_png(&circuit.board.name, ff, &p)?;
+            }
             if opts.json {
                 println!("{}", sim_to_json(&rep).to_pretty_string());
             } else {
@@ -485,8 +517,14 @@ fn run() -> Result<(), String> {
             place_silkscreen_labels(&circuit, &mut board);
             let ev = evaluate_hardware(&circuit, &mut board, opts.autofix);
             let manifest = export_all_manufacturing(&circuit, &sch, &board, &opts.out_dir)?;
+            let zip_note = if opts.fab_zip {
+                let zp = export_fab_gerber_zip(&manifest)?;
+                format!(" + {}", zp.display())
+            } else {
+                String::new()
+            };
             println!(
-                "Exported {} Gerbers + Excellon + BOM/CPL + KiCad + 3D GLB (DRC errors={}) -> {}",
+                "Exported {} Gerbers + Excellon + BOM/CPL + KiCad + 3D GLB{zip_note} (DRC errors={}) -> {}",
                 manifest.gerber_files.len(),
                 ev.drc_errors(),
                 opts.out_dir.display()

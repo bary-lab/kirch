@@ -287,6 +287,28 @@ pub struct NoiseResult {
     pub top_contributors: Vec<(String, f64)>,
 }
 
+#[derive(Debug, Clone)]
+pub struct FftResult {
+    pub net_name: String,
+    pub sample_rate_hz: f64,
+    pub fft_points: usize,
+    pub freqs_hz: Vec<f64>,
+    /// Single-sided amplitude spectrum in dBV (`20*log10(V_peak)`).
+    pub mag_dbv: Vec<f64>,
+    pub fundamental_hz: f64,
+    pub fundamental_v_peak: f64,
+    /// Total Harmonic Distortion in percent (e.g., `10.0` = 10%).
+    pub thd_pct: f64,
+    /// Total Harmonic Distortion in dBc (`20*log10(THD)`).
+    pub thd_db: f64,
+    /// Spurious-Free Dynamic Range in dBc.
+    pub sfdr_db: f64,
+    /// Signal-to-Noise-and-Distortion ratio in dB.
+    pub sinad_db: f64,
+    /// Effective Number of Bits (`(SINAD - 1.76) / 6.02`).
+    pub enob_bits: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -296,6 +318,7 @@ pub struct SimReport {
     pub temp_sweeps: Vec<TempSweepResult>,
     pub monte_carlo: Vec<MonteCarloResult>,
     pub noise: Vec<NoiseResult>,
+    pub fft: Vec<FftResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -1499,6 +1522,20 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 )?;
                 report.noise.push(res);
             }
+            AnalysisSpec::Fft { probes, points } => {
+                let Some(tr) = report.transients.first() else {
+                    return Err("fft analysis requires a preceding 'tran' simulation".to_string());
+                };
+                let target_nets: Vec<String> = if probes.is_empty() {
+                    tr.traces.keys().cloned().collect()
+                } else {
+                    probes.clone()
+                };
+                for net_name in target_nets {
+                    let fft_res = crate::spice_tran::compute_transient_fft(tr, &net_name, *points)?;
+                    report.fft.push(fft_res);
+                }
+            }
         }
     }
 
@@ -1547,6 +1584,34 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 let passed = actual.is_finite() && actual >= *min_v && actual <= *max_v;
                 report.assertions.push(AssertionOutcome {
                     description: format!("noise rms({net}) in [{min_v}V..{max_v}V]"),
+                    passed,
+                    actual,
+                });
+            }
+            SimAssertion::FftThdMax { net, max_thd_pct } => {
+                let actual = report
+                    .fft
+                    .iter()
+                    .find(|f| f.net_name.eq_ignore_ascii_case(net))
+                    .map(|f| f.thd_pct)
+                    .unwrap_or(f64::NAN);
+                let passed = actual.is_finite() && actual <= *max_thd_pct;
+                report.assertions.push(AssertionOutcome {
+                    description: format!("fft thd({net}) < {max_thd_pct:.3}%"),
+                    passed,
+                    actual,
+                });
+            }
+            SimAssertion::FftThdRange { net, min_thd_pct, max_thd_pct } => {
+                let actual = report
+                    .fft
+                    .iter()
+                    .find(|f| f.net_name.eq_ignore_ascii_case(net))
+                    .map(|f| f.thd_pct)
+                    .unwrap_or(f64::NAN);
+                let passed = actual.is_finite() && actual >= *min_thd_pct && actual <= *max_thd_pct;
+                report.assertions.push(AssertionOutcome {
+                    description: format!("fft thd({net}) in [{min_thd_pct:.3}%..{max_thd_pct:.3}%]"),
                     passed,
                     actual,
                 });
@@ -1733,7 +1798,9 @@ fn run_monte_carlo(
                 SimAssertion::AcCutoffRange { min_hz, max_hz, .. } => {
                     run_ac_fc.is_some_and(|f| f >= *min_hz && f <= *max_hz)
                 }
-                SimAssertion::NoiseRmsRange { .. } => true,
+                SimAssertion::NoiseRmsRange { .. }
+                | SimAssertion::FftThdMax { .. }
+                | SimAssertion::FftThdRange { .. } => true,
             };
             if ok {
                 assertions_passed += 1;

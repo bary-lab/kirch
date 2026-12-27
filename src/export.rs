@@ -12,6 +12,7 @@ use crate::library::{PadShape, PartKind};
 use crate::math::Point;
 use crate::pcb::{CopperLayer, CopperPour, PcbBoard};
 use crate::schematic::SchematicLayout;
+use crate::zip::write_files_to_zip;
 
 #[derive(Debug, Clone)]
 pub struct ExportManifest {
@@ -210,6 +211,15 @@ pub fn export_all_manufacturing(
         kicad_pro,
         model_3d_glb,
     })
+}
+
+/// Package all RS-274X Gerber layers + Excellon `.drl` into a 1-click JLCPCB/PCBWay `fab_gerber.zip`.
+pub fn export_fab_gerber_zip(manifest: &ExportManifest) -> Result<PathBuf, String> {
+    let mut files: Vec<&Path> = manifest.gerber_files.iter().map(PathBuf::as_path).collect();
+    files.push(manifest.drill_file.as_path());
+    let zip_path = manifest.out_dir.join("fab_gerber.zip");
+    write_files_to_zip(&files, &zip_path)?;
+    Ok(zip_path)
 }
 
 fn generate_copper_gerber(

@@ -652,6 +652,8 @@ pub fn lookup_component(raw_type: &str) -> Option<ComponentSpec> {
                 ("16", "IO10", &["CS"], PinElecType::BiDir, SchSide::Right),
             ],
         ),
+        "bga_16" | "bga16" | "bga_4x4" => build_bga_16(),
+        "qfn_32" | "qfn32" => build_qfn_32(),
         "stm32_lqfp32" | "stm32" => build_mcu_module(
             "stm32_lqfp32",
             "STM32_Module_16Pin_P2.0mm",
@@ -878,6 +880,139 @@ fn build_header_2xn(type_name: &str, rows: usize) -> ComponentSpec {
     }
 }
 
+/// 4x4 BGA-16 fine-pitch package (1.27mm ball pitch, 0.55mm balls, supports automatic dog-bone via fanout).
+fn build_bga_16() -> ComponentSpec {
+    let pitch = 1.27;
+    let rows = ['A', 'B', 'C', 'D'];
+    let mut pins = Vec::with_capacity(16);
+    for (ri, &row_ch) in rows.iter().enumerate() {
+        let py = (ri as f64 - 1.5) * pitch;
+        for ci in 0..4usize {
+            let px = (ci as f64 - 1.5) * pitch;
+            let num = ri * 4 + ci + 1;
+            let ball_name = format!("{row_ch}{}", ci + 1);
+            let sch_side = if ci < 2 { SchSide::Left } else { SchSide::Right };
+            let elec_type = if ball_name == "B2" || ball_name == "C3" {
+                PinElecType::Ground
+            } else if ball_name == "B3" {
+                PinElecType::PowerIn
+            } else {
+                PinElecType::BiDir
+            };
+            pins.push(PinDef {
+                number: ball_name.clone(),
+                name: ball_name.clone(),
+                aliases: vec![num.to_string(), format!("P{num}")],
+                elec_type,
+                pad_x: px,
+                pad_y: py,
+                pad_w: 0.55,
+                pad_h: 0.55,
+                pad_shape: PadShape::Circle,
+                drill: None,
+                sch_side,
+            });
+        }
+    }
+    ComponentSpec {
+        type_name: "bga_16".to_string(),
+        kind: PartKind::Mcu,
+        footprint_name: "BGA-16_4x4_5.5x5.5mm_P1.27mm".to_string(),
+        symbol: SymbolStyle::IcBox,
+        body_w: 5.5,
+        body_h: 5.5,
+        courtyard_w: 6.5,
+        courtyard_h: 6.5,
+        rtheta_ja: 48.0,
+        max_power_w: 1.5,
+        pins,
+    }
+}
+
+/// 32-pin QFN-32 package (8x8mm, 0.80mm pitch, 8 pads per side).
+fn build_qfn_32() -> ComponentSpec {
+    let pitch = 0.80;
+    let offset = 4.00;
+    let mut pins = Vec::with_capacity(32);
+    for i in 0..8usize {
+        let n = i + 1;
+        pins.push(PinDef {
+            number: n.to_string(),
+            name: format!("P{n}"),
+            aliases: vec![n.to_string()],
+            elec_type: if n == 1 { PinElecType::PowerIn } else { PinElecType::BiDir },
+            pad_x: -offset,
+            pad_y: (i as f64 - 3.5) * pitch,
+            pad_w: 0.85,
+            pad_h: 0.42,
+            pad_shape: PadShape::RoundRect,
+            drill: None,
+            sch_side: SchSide::Left,
+        });
+    }
+    for i in 0..8usize {
+        let n = 9 + i;
+        pins.push(PinDef {
+            number: n.to_string(),
+            name: format!("P{n}"),
+            aliases: vec![n.to_string()],
+            elec_type: if n == 16 { PinElecType::Ground } else { PinElecType::BiDir },
+            pad_x: (i as f64 - 3.5) * pitch,
+            pad_y: offset,
+            pad_w: 0.42,
+            pad_h: 0.85,
+            pad_shape: PadShape::RoundRect,
+            drill: None,
+            sch_side: SchSide::Bottom,
+        });
+    }
+    for i in 0..8usize {
+        let n = 17 + i;
+        pins.push(PinDef {
+            number: n.to_string(),
+            name: format!("P{n}"),
+            aliases: vec![n.to_string()],
+            elec_type: PinElecType::BiDir,
+            pad_x: offset,
+            pad_y: (3.5 - i as f64) * pitch,
+            pad_w: 0.85,
+            pad_h: 0.42,
+            pad_shape: PadShape::RoundRect,
+            drill: None,
+            sch_side: SchSide::Right,
+        });
+    }
+    for i in 0..8usize {
+        let n = 25 + i;
+        pins.push(PinDef {
+            number: n.to_string(),
+            name: format!("P{n}"),
+            aliases: vec![n.to_string()],
+            elec_type: PinElecType::BiDir,
+            pad_x: (3.5 - i as f64) * pitch,
+            pad_y: -offset,
+            pad_w: 0.42,
+            pad_h: 0.85,
+            pad_shape: PadShape::RoundRect,
+            drill: None,
+            sch_side: SchSide::Top,
+        });
+    }
+    ComponentSpec {
+        type_name: "qfn_32".to_string(),
+        kind: PartKind::Mcu,
+        footprint_name: "QFN-32_8x8mm_P0.80mm".to_string(),
+        symbol: SymbolStyle::IcBox,
+        body_w: 8.0,
+        body_h: 8.0,
+        courtyard_w: 9.4,
+        courtyard_h: 9.4,
+        rtheta_ja: 42.0,
+        max_power_w: 1.8,
+        pins,
+    }
+}
+
 /// Return list of all canonical built-in component type names (for self-check and docs).
 pub fn all_canonical_types() -> &'static [&'static str] {
     &[
@@ -914,6 +1049,8 @@ pub fn all_canonical_types() -> &'static [&'static str] {
         "rp2040_mod",
         "esp32_mod",
         "stm32_lqfp32",
+        "bga_16",
+        "qfn_32",
         "usb_c_power",
         "audio_jack",
         "header_1x2",

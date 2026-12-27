@@ -338,6 +338,10 @@ pub enum AnalysisSpec {
         output_net: String,
         ref_signal_vrms: f64,
     },
+    Fft {
+        probes: Vec<String>,
+        points: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -345,6 +349,8 @@ pub enum SimAssertion {
     OpVoltageRange { net: String, min_v: f64, max_v: f64 },
     AcCutoffRange { net: String, min_hz: f64, max_hz: f64 },
     NoiseRmsRange { net: String, min_v: f64, max_v: f64 },
+    FftThdMax { net: String, max_thd_pct: f64 },
+    FftThdRange { net: String, min_thd_pct: f64, max_thd_pct: f64 },
 }
 
 #[derive(Debug, Clone, Default)]

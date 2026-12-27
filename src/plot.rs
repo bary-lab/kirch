@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::canvas::{Canvas, Color, TextAlign};
 use crate::math::format_eng;
-use crate::spice::{AcResult, DcSweepResult, NoiseResult, TransientResult};
+use crate::spice::{AcResult, DcSweepResult, FftResult, NoiseResult, TransientResult};
 
 const BG_OUTER: Color = Color::rgb(10, 15, 24);
 const BG_PLOT: Color = Color::rgb(15, 22, 36);
@@ -746,6 +746,141 @@ pub fn render_noise_png(
             TextAlign::Left,
         );
     }
+
+    c.save_png(path)
+}
+
+/// Render dark-theme FFT Spectrum Analyzer PNG (`dBV` vs `Hz`, with `THD`, `SFDR`, `ENOB` readout).
+pub fn render_fft_png(title: &str, fft: &FftResult, path: &Path) -> Result<(), String> {
+    let w = 1400u32;
+    let h = 820u32;
+    let mut c = Canvas::new(w, h, BG_OUTER);
+
+    c.fill_rect(0.0, 0.0, w as f32, 62.0, BG_CARD);
+    c.draw_line(0.0, 62.0, w as f32, 62.0, 1.5, BORDER_COL);
+    c.fill_rounded_rect(22.0, 16.0, 164.0, 30.0, 6.0, Color::rgb(16, 110, 136));
+    c.draw_text("KIRCH FFT", 104.0, 24.0, 13.5, 1.8, TEXT_PRIMARY, TextAlign::Center);
+    c.draw_text(
+        &format!("{title}  —  FFT Spectrum V({})", fft.net_name),
+        204.0,
+        22.0,
+        16.0,
+        1.6,
+        TEXT_PRIMARY,
+        TextAlign::Left,
+    );
+
+    let badge = format!(
+        "THD = {:.2}% ({:.1} dB)  |  SFDR = {:.1} dB  |  ENOB = {:.1} bit",
+        fft.thd_pct, fft.thd_db, fft.sfdr_db, fft.enob_bits
+    );
+    let bw = Canvas::measure_text(&badge, 12.5) + 28.0;
+    let bx = (w as f32) - bw - 24.0;
+    c.fill_rounded_rect(bx, 16.0, bw, 30.0, 6.0, BG_PLOT);
+    c.stroke_rounded_rect(bx, 16.0, bw, 30.0, 6.0, 1.2, CH_COLORS[0]);
+    c.draw_text(&badge, bx + bw * 0.5, 24.0, 12.5, 1.4, CH_COLORS[0], TextAlign::Center);
+
+    if fft.freqs_hz.len() < 4 {
+        return c.save_png(path);
+    }
+
+    let px = 112.0_f32;
+    let py = 86.0_f32;
+    let pw = (w as f32) - px - 46.0;
+    let ph = (h as f32) - py - 120.0;
+
+    c.fill_rounded_rect(px, py, pw, ph, 6.0, BG_PLOT);
+    c.stroke_rounded_rect(px, py, pw, ph, 6.0, 1.5, BORDER_COL);
+
+    // Show up to max(10 * f0, 10% Nyquist) so fundamental + harmonics are clearly resolved
+    let f_nyq = fft.freqs_hz[fft.freqs_hz.len() - 1];
+    let f_max = (fft.fundamental_hz * 10.5).clamp(f_nyq * 0.08, f_nyq);
+    let db_hi = fft
+        .mag_dbv
+        .iter()
+        .skip(2)
+        .copied()
+        .fold(-40.0_f64, f64::max)
+        .ceil()
+        + 6.0;
+    let db_lo = (db_hi - 110.0).max(-120.0);
+
+    let map_x = |f: f64| -> f32 { px + ((f / f_max.max(1.0)).clamp(0.0, 1.0) as f32) * pw };
+    let map_y = |db: f64| -> f32 {
+        let cl = db.clamp(db_lo, db_hi);
+        py + ph - (((cl - db_lo) / (db_hi - db_lo).max(1.0)) as f32) * ph
+    };
+
+    // Horizontal dBV gridlines
+    let (_, _, db_step) = nice_bounds(db_lo, db_hi, 6);
+    let mut yv = (db_lo / db_step).ceil() * db_step;
+    let mut guard = 0;
+    while yv <= db_hi + 1e-4 && guard < 24 {
+        let sy = map_y(yv);
+        c.draw_line(px + 1.0, sy, px + pw - 1.0, sy, 1.0, GRID_MAJOR);
+        c.draw_text(&format!("{yv:.0}dBV"), px - 10.0, sy - 6.0, 12.0, 1.2, TEXT_MUTED, TextAlign::Right);
+        yv += db_step;
+        guard += 1;
+    }
+
+    // Vertical frequency gridlines
+    let (_, _, f_step) = nice_bounds(0.0, f_max, 8);
+    let mut fv = f_step;
+    guard = 0;
+    while fv <= f_max + 1e-4 && guard < 24 {
+        let sx = map_x(fv);
+        c.draw_line(sx, py + 1.0, sx, py + ph - 1.0, 1.0, GRID_MAJOR);
+        c.draw_text(&format_eng(fv, "Hz"), sx, py + ph + 14.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Center);
+        fv += f_step;
+        guard += 1;
+    }
+
+    // Plot spectrum curve
+    let col = CH_COLORS[1];
+    let mut prev: Option<(f32, f32)> = None;
+    for (&f, &db) in fft.freqs_hz.iter().zip(fft.mag_dbv.iter()).skip(1) {
+        if f > f_max {
+            break;
+        }
+        let x = map_x(f);
+        let y = map_y(db);
+        if let Some((x0, y0)) = prev {
+            c.draw_line(x0, y0, x, y, 4.5, col.with_alpha(50));
+            c.draw_line(x0, y0, x, y, 2.0, col);
+        }
+        prev = Some((x, y));
+    }
+
+    // Highlight fundamental marker
+    if fft.fundamental_hz > 0.0 && fft.fundamental_hz <= f_max {
+        let fx = map_x(fft.fundamental_hz);
+        let fdb = 20.0 * fft.fundamental_v_peak.max(1e-12).log10();
+        let fy = map_y(fdb);
+        c.fill_circle(fx, fy, 5.5, CH_COLORS[0]);
+        c.draw_text(
+            &format!("f0 = {}", format_eng(fft.fundamental_hz, "Hz")),
+            fx + 10.0,
+            (fy - 14.0).max(py + 12.0),
+            12.5,
+            1.4,
+            CH_COLORS[0],
+            TextAlign::Left,
+        );
+    }
+
+    c.draw_text(
+        &format!(
+            "Frequency (Hz, Linear)  |  Fs = {}  |  N = {} pts (Hann Window)",
+            format_eng(fft.sample_rate_hz, "Hz"),
+            fft.fft_points
+        ),
+        px + pw * 0.5,
+        py + ph + 44.0,
+        12.5,
+        1.3,
+        TEXT_MUTED,
+        TextAlign::Center,
+    );
 
     c.save_png(path)
 }

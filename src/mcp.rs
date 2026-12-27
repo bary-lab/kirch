@@ -10,8 +10,8 @@ use crate::export::{export_all_manufacturing, generate_bom_csv};
 use crate::json::Json;
 use crate::pcb::auto_place_pcb;
 use crate::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
-use crate::pipeline::{diag_to_json, outcome_to_json, run_full_build_ex, si_to_json, sim_to_json};
-use crate::plot::{render_bode_png, render_dc_sweep_png, render_noise_png, render_transient_png};
+use crate::pipeline::{diag_to_json, outcome_to_json, run_full_build_opts, si_to_json, sim_to_json};
+use crate::plot::{render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_transient_png};
 use crate::router::route_pcb;
 use crate::schematic::{layout_schematic, render_schematic_png, render_schematic_svg};
 use crate::spice::run_all_simulations;
@@ -293,6 +293,11 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 render_noise_png(&circuit.board.name, ns, &p)?;
                 plots.push(Json::str_val(p.display().to_string()));
             }
+            for (i, ff) in rep.fft.iter().enumerate() {
+                let p = out_dir.join(format!("fft_spectrum_{}.png", i + 1));
+                render_fft_png(&circuit.board.name, ff, &p)?;
+                plots.push(Json::str_val(p.display().to_string()));
+            }
             Ok(Json::obj(vec![
                 ("simulation", sim_to_json(&rep)),
                 ("plots", Json::Array(plots)),
@@ -341,7 +346,8 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
         "kirch_export" => {
             let autofix = args.and_then(|a| a.get("autofix")).and_then(Json::as_bool).unwrap_or(true);
             let html = args.and_then(|a| a.get("html")).and_then(Json::as_bool).unwrap_or(false);
-            let outcome = run_full_build_ex(&src, None, &out_dir, autofix, html)?;
+            let fab_zip = args.and_then(|a| a.get("fab_zip")).and_then(Json::as_bool).unwrap_or(false);
+            let outcome = run_full_build_opts(&src, None, &out_dir, autofix, html, fab_zip)?;
             let _ = export_all_manufacturing(&outcome.circuit, &outcome.schematic, &outcome.board, &out_dir)?;
             Ok(outcome_to_json(&outcome))
         }

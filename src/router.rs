@@ -63,12 +63,134 @@ struct RoutedConn {
     vias: Vec<Via>,
 }
 
+struct BgaFanout {
+    map: HashMap<usize, (f64, f64)>,
+    traces: Vec<TraceSegment>,
+    vias: Vec<Via>,
+}
+
+/// Automatic 45-degree BGA dog-bone via fanout for interior balls on BGA packages.
+fn generate_bga_dogbone_fanout(circuit: &Circuit, board: &PcbBoard) -> BgaFanout {
+    let mut map = HashMap::new();
+    let mut traces = Vec::new();
+    let mut vias = Vec::new();
+    let rules = &circuit.board.rules;
+    let clr = rules.clearance_mm + 0.02;
+    let via_r = rules.via_size_mm * 0.5;
+    let tr_w = rules.trace_mm.min(0.22).max(rules.trace_mm.min(rules.diff_width_mm));
+
+    for pl in &board.placements {
+        let part = &circuit.parts[pl.part_idx];
+        if !part.spec.footprint_name.to_ascii_uppercase().starts_with("BGA") {
+            continue;
+        }
+        // Compute half-span of pads to distinguish interior balls from perimeter balls
+        let mut max_dx = 0.0_f64;
+        let mut max_dy = 0.0_f64;
+        let part_pads: Vec<(usize, &PadWorld)> = board
+            .pads
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.part_idx == pl.part_idx)
+            .collect();
+        for (_, p) in &part_pads {
+            max_dx = max_dx.max((p.x - pl.x).abs());
+            max_dy = max_dy.max((p.y - pl.y).abs());
+        }
+        if max_dx < 0.5 || max_dy < 0.5 {
+            continue;
+        }
+
+        // Estimate ball pitch from nearest neighbor pad distance
+        let mut pitch = 1.27_f64;
+        if let Some((_, p0)) = part_pads.first() {
+            let mut min_d = f64::INFINITY;
+            for (_, p1) in part_pads.iter().skip(1) {
+                let d = (p0.x - p1.x).hypot(p0.y - p1.y);
+                if d > 0.2 && d < min_d {
+                    min_d = d;
+                }
+            }
+            if min_d.is_finite() {
+                pitch = min_d;
+            }
+        }
+
+        for &(pad_idx, pad) in &part_pads {
+            let Some(net_idx) = pad.net_idx else {
+                continue;
+            };
+            let dx = pad.x - pl.x;
+            let dy = pad.y - pl.y;
+            let is_interior = dx.abs() < max_dx * 0.75 && dy.abs() < max_dy * 0.75;
+            if !is_interior {
+                continue;
+            }
+            // Outward quadrant diagonal escape: snaps cleanly into diagonal BGA interstitial
+            let sx = if dx >= 0.0 { 1.0 } else { -1.0 };
+            let sy = if dy >= 0.0 { 1.0 } else { -1.0 };
+            let vx = pad.x + sx * pitch * 0.5;
+            let vy = pad.y + sy * pitch * 0.5;
+            let vp = Point::new(vx, vy);
+            let pp = Point::new(pad.x, pad.y);
+
+            let edge_m = rules.edge_clearance_mm + via_r + 0.02;
+            if vx < edge_m
+                || vx > board.width_mm - edge_m
+                || vy < edge_m
+                || vy > board.height_mm - edge_m
+            {
+                continue;
+            }
+
+            let safe_pads = board.pads.iter().all(|other| {
+                other.net_idx == Some(net_idx)
+                    || (other.rect().dist_to_point(vp) >= via_r + clr
+                        && segment_to_rect_dist(pp, vp, other.rect()) >= tr_w * 0.5 + clr)
+            });
+            let safe_vias = vias.iter().all(|v: &Via| {
+                v.net_idx == net_idx || vp.dist(Point::new(v.x, v.y)) >= via_r + v.size * 0.5 + clr
+            });
+            let safe_ko = circuit.board.keepouts.iter().all(|ko| {
+                ko.rect.dist_to_point(vp) >= via_r + clr
+                    && segment_to_rect_dist(pp, vp, ko.rect) >= tr_w * 0.5 + clr
+            });
+
+            if safe_pads && safe_vias && safe_ko {
+                map.insert(pad_idx, (vx, vy));
+                traces.push(TraceSegment {
+                    net_idx,
+                    layer: CopperLayer::FCu,
+                    x0: pad.x,
+                    y0: pad.y,
+                    x1: vx,
+                    y1: vy,
+                    width: tr_w,
+                });
+                vias.push(Via {
+                    net_idx,
+                    x: vx,
+                    y: vy,
+                    size: rules.via_size_mm,
+                    drill: rules.via_drill_mm,
+                });
+            }
+        }
+    }
+
+    BgaFanout { map, traces, vias }
+}
+
 /// Route all nets on `board` across its configured copper stackup (2 or 4 layers).
 pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usize) {
     let stackup = CopperLayer::stackup(board.layers);
     let n_layers = stackup.len();
     let cols = ((board.width_mm / GRID_MM).floor() as usize).max(10);
     let rows = ((board.height_mm / GRID_MM).floor() as usize).max(10);
+
+    // Pre-generate DRC-safe 45-degree dog-bone escape vias for interior BGA balls
+    let fanout = generate_bga_dogbone_fanout(circuit, board);
+    let (bga_fanout_map, fanout_traces, fanout_vias) = (fanout.map, fanout.traces, fanout.vias);
 
     // Group pads by net
     let mut net_pads: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -144,8 +266,8 @@ pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usiz
 
     for round in 0..rounds {
         let mut routed_per_conn: Vec<Option<RoutedConn>> = vec![None; conns.len()];
-        let mut all_traces: Vec<TraceSegment> = Vec::new();
-        let mut all_vias: Vec<Via> = Vec::new();
+        let mut all_traces: Vec<TraceSegment> = fanout_traces.clone();
+        let mut all_vias: Vec<Via> = fanout_vias.clone();
         let mut failed_indices: Vec<usize> = Vec::new();
         let mut airwires: Vec<Airwire> = Vec::new();
 
@@ -171,6 +293,8 @@ pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usiz
                 guide.map(|v| v.as_slice()),
                 is_power,
                 is_gnd,
+                bga_fanout_map.get(&conn.pad_a).copied(),
+                bga_fanout_map.get(&conn.pad_b).copied(),
             ) {
                 if let Some(pair) = &conn.diff_pair {
                     diff_guides.entry(pair.clone()).or_default().extend(rc.traces.clone());
@@ -664,6 +788,8 @@ fn route_single_connection(
     diff_guide: Option<&[TraceSegment]>,
     is_power: bool,
     is_gnd: bool,
+    fanout_a: Option<(f64, f64)>,
+    fanout_b: Option<(f64, f64)>,
 ) -> Option<RoutedConn> {
     let n_layers = stackup.len();
     let plane_size = cols * rows;
@@ -767,24 +893,36 @@ fn route_single_connection(
         }
     }
 
-    // 5. Find closest valid grid entry cells for start & goal pads
-    let sx = ((pad_a.x / GRID_MM).round() as isize).clamp(1, (cols - 2) as isize) as usize;
-    let sy = ((pad_a.y / GRID_MM).round() as isize).clamp(1, (rows - 2) as isize) as usize;
-    let tx = ((pad_b.x / GRID_MM).round() as isize).clamp(1, (cols - 2) as isize) as usize;
-    let ty = ((pad_b.y / GRID_MM).round() as isize).clamp(1, (rows - 2) as isize) as usize;
+    // 5. Find closest valid grid entry cells for start & goal (preferring BGA dog-bone escape via if present)
+    let (start_x, start_y) = fanout_a.unwrap_or((pad_a.x, pad_a.y));
+    let (goal_x, goal_y) = fanout_b.unwrap_or((pad_b.x, pad_b.y));
+    let sx = ((start_x / GRID_MM).round() as isize).clamp(1, (cols - 2) as isize) as usize;
+    let sy = ((start_y / GRID_MM).round() as isize).clamp(1, (rows - 2) as isize) as usize;
+    let tx = ((goal_x / GRID_MM).round() as isize).clamp(1, (cols - 2) as isize) as usize;
+    let ty = ((goal_y / GRID_MM).round() as isize).clamp(1, (rows - 2) as isize) as usize;
 
     // Unblock exact pad interior cells for start/goal pads (safely checked against foreign pads!)
     unblock_pad_entry(&mut blocked, stackup, cols, rows, pad_a, &board.pads, conn.net_idx, clr + half_w);
     unblock_pad_entry(&mut blocked, stackup, cols, rows, pad_b, &board.pads, conn.net_idx, clr + half_w);
+    if fanout_a.is_some() {
+        for l_idx in 0..n_layers {
+            blocked[l_idx * plane_size + sy * cols + sx] = false;
+        }
+    }
+    if fanout_b.is_some() {
+        for l_idx in 0..n_layers {
+            blocked[l_idx * plane_size + ty * cols + tx] = false;
+        }
+    }
 
     let total_cells = n_layers * plane_size;
     let mut best_g = vec![u32::MAX; total_cells];
     let mut parent = vec![u32::MAX; total_cells];
     let mut heap = BinaryHeap::new();
 
-    // Seed start on every layer pad_a physically exists on (F.Cu for SMD, all layers for THT)
+    // Seed start on every layer pad_a (or its dog-bone escape via) physically exists on
     for (l_idx, &layer) in stackup.iter().enumerate() {
-        if pad_a.on_layer(layer) {
+        if fanout_a.is_some() || pad_a.on_layer(layer) {
             let idx = l_idx * plane_size + sy * cols + sx;
             best_g[idx] = 0;
             heap.push(AStarState {
@@ -809,7 +947,7 @@ fn route_single_connection(
         if cur.g > best_g[c_idx] {
             continue;
         }
-        if gx == tx && gy == ty && pad_b.on_layer(stackup[l]) {
+        if gx == tx && gy == ty && (fanout_b.is_some() || pad_b.on_layer(stackup[l])) {
             goal_reached = Some(c_idx);
             break;
         }
@@ -834,7 +972,7 @@ fn route_single_connection(
             let nuy = ny as usize;
             let n_idx = l * plane_size + nuy * cols + nux;
 
-            let is_goal = nux == tx && nuy == ty && pad_b.on_layer(stackup[l]);
+            let is_goal = nux == tx && nuy == ty && (fanout_b.is_some() || pad_b.on_layer(stackup[l]));
             if !is_goal && blocked[n_idx] {
                 continue;
             }
@@ -992,16 +1130,16 @@ fn route_single_connection(
         return None;
     }
 
-    // Exact pad center tie-in at start
+    // Exact start center tie-in (pad or BGA dog-bone escape via)
     let first = raw_nodes[0];
     let fx = first.1 as f64 * GRID_MM;
     let fy = first.2 as f64 * GRID_MM;
-    if (fx - pad_a.x).hypot(fy - pad_a.y) > 0.01 {
+    if (fx - start_x).hypot(fy - start_y) > 0.01 {
         traces.push(TraceSegment {
             net_idx: conn.net_idx,
             layer: stackup[first.0],
-            x0: pad_a.x,
-            y0: pad_a.y,
+            x0: start_x,
+            y0: start_y,
             x1: fx,
             y1: fy,
             width: conn.width,
@@ -1071,18 +1209,18 @@ fn route_single_connection(
         });
     }
 
-    // Exact pad center tie-in at goal
+    // Exact goal center tie-in (pad or BGA dog-bone escape via)
     let &last = raw_nodes.last()?;
     let lx = last.1 as f64 * GRID_MM;
     let ly = last.2 as f64 * GRID_MM;
-    if (lx - pad_b.x).hypot(ly - pad_b.y) > 0.01 {
+    if (lx - goal_x).hypot(ly - goal_y) > 0.01 {
         traces.push(TraceSegment {
             net_idx: conn.net_idx,
             layer: stackup[last.0],
             x0: lx,
             y0: ly,
-            x1: pad_b.x,
-            y1: pad_b.y,
+            x1: goal_x,
+            y1: goal_y,
             width: conn.width,
         });
     }

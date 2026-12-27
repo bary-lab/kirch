@@ -23,6 +23,8 @@ enum TokKind {
     Comma,
     Semi,
     Eq,
+    Lt,
+    Gt,
     At,
     Dot,
     DotDot,
@@ -124,6 +126,16 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 i += 1;
                 col += 1;
             }
+            b'<' => {
+                tokens.push(Token { kind: TokKind::Lt, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
+            b'>' => {
+                tokens.push(Token { kind: TokKind::Gt, line, col: start_col });
+                i += 1;
+                col += 1;
+            }
             b'@' => {
                 tokens.push(Token { kind: TokKind::At, line, col: start_col });
                 i += 1;
@@ -183,7 +195,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                         break;
                     };
                     if ch.is_whitespace()
-                        || matches!(ch, '{' | '}' | '(' | ')' | ':' | ',' | ';' | '=' | '@' | '"' | '#')
+                        || matches!(ch, '{' | '}' | '(' | ')' | ':' | ',' | ';' | '=' | '<' | '>' | '@' | '"' | '#')
                     {
                         break;
                     }
@@ -265,7 +277,7 @@ impl Parser {
         }
     }
 
-    fn expect(&mut self, expected: &TokKind) -> Result<Token, String> {
+    fn expect_tok(&mut self, expected: &TokKind) -> Result<Token, String> {
         let tok = self.peek().clone();
         if &tok.kind == expected {
             self.bump();
@@ -458,18 +470,18 @@ impl Parser {
             self.bump();
             board.name = name;
         }
-        self.expect(&TokKind::LBrace)?;
+        self.expect_tok(&TokKind::LBrace)?;
         self.skip_semis();
         while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
             let (key, line, col) = self.expect_atom()?;
             match key.to_ascii_lowercase().as_str() {
                 "name" => {
-                    self.expect(&TokKind::Colon)?;
+                    self.expect_tok(&TokKind::Colon)?;
                     let (v, _, _) = self.expect_atom()?;
                     board.name = v;
                 }
                 "size" => {
-                    self.expect(&TokKind::Colon)?;
+                    self.expect_tok(&TokKind::Colon)?;
                     let w = self.expect_eng()?;
                     let (sep, sline, scol) = self.expect_atom()?;
                     if !sep.eq_ignore_ascii_case("x") {
@@ -483,7 +495,7 @@ impl Parser {
                     board.height_mm = h;
                 }
                 "layers" => {
-                    self.expect(&TokKind::Colon)?;
+                    self.expect_tok(&TokKind::Colon)?;
                     let v = self.expect_eng()? as u8;
                     if v != 2 && v != 4 {
                         return Err(format!("line {line}:{col}: supported layer counts are 2 or 4 (got {v})"));
@@ -491,7 +503,7 @@ impl Parser {
                     board.layers = v;
                 }
                 "mask" => {
-                    self.expect(&TokKind::Colon)?;
+                    self.expect_tok(&TokKind::Colon)?;
                     let (v, vline, vcol) = self.expect_atom()?;
                     board.mask = match v.to_ascii_lowercase().as_str() {
                         "green" => MaskColor::Green,
@@ -506,7 +518,7 @@ impl Parser {
                     self.parse_rules(&mut board.rules)?;
                 }
                 "thickness" | "thickness_mm" => {
-                    self.expect(&TokKind::Colon)?;
+                    self.expect_tok(&TokKind::Colon)?;
                     let v = self.expect_eng()?;
                     if !(0.2..=6.0).contains(&v) {
                         return Err(format!("line {line}:{col}: board thickness {v}mm out of range (0.2..6.0mm)"));
@@ -514,7 +526,7 @@ impl Parser {
                     board.thickness_mm = v;
                 }
                 "substrate_er" | "er" | "dk" => {
-                    self.expect(&TokKind::Colon)?;
+                    self.expect_tok(&TokKind::Colon)?;
                     let v = self.expect_eng()?;
                     if !(1.0..=30.0).contains(&v) {
                         return Err(format!("line {line}:{col}: substrate_er {v} out of range (1.0..30.0)"));
@@ -522,7 +534,7 @@ impl Parser {
                     board.substrate_er = v;
                 }
                 "copper_oz" | "copper" => {
-                    self.expect(&TokKind::Colon)?;
+                    self.expect_tok(&TokKind::Colon)?;
                     let v = self.expect_eng()?;
                     if !(0.25..=6.0).contains(&v) {
                         return Err(format!("line {line}:{col}: copper_oz {v} out of range (0.25..6.0 oz)"));
@@ -530,7 +542,7 @@ impl Parser {
                     board.copper_oz = v;
                 }
                 "prepreg" | "prepreg_mm" => {
-                    self.expect(&TokKind::Colon)?;
+                    self.expect_tok(&TokKind::Colon)?;
                     let v = self.expect_eng()?;
                     if !(0.05..=2.0).contains(&v) {
                         return Err(format!("line {line}:{col}: prepreg {v}mm out of range (0.05..2.0mm)"));
@@ -551,15 +563,15 @@ impl Parser {
                     if !shape_kw.eq_ignore_ascii_case("rect") {
                         return Err(format!("line {sline}:{scol}: expected 'rect(x0, y0, x1, y1)' in keepout, found '{shape_kw}'"));
                     }
-                    self.expect(&TokKind::LParen)?;
+                    self.expect_tok(&TokKind::LParen)?;
                     let x0 = self.expect_eng()?;
-                    self.expect(&TokKind::Comma)?;
+                    self.expect_tok(&TokKind::Comma)?;
                     let y0 = self.expect_eng()?;
-                    self.expect(&TokKind::Comma)?;
+                    self.expect_tok(&TokKind::Comma)?;
                     let x1 = self.expect_eng()?;
-                    self.expect(&TokKind::Comma)?;
+                    self.expect_tok(&TokKind::Comma)?;
                     let y1 = self.expect_eng()?;
-                    self.expect(&TokKind::RParen)?;
+                    self.expect_tok(&TokKind::RParen)?;
                     if (x1 - x0).abs() < 0.1 || (y1 - y0).abs() < 0.1 {
                         return Err(format!("line {line}:{col}: keepout rect has degenerate zero area"));
                     }
@@ -574,16 +586,16 @@ impl Parser {
             }
             self.skip_semis();
         }
-        self.expect(&TokKind::RBrace)?;
+        self.expect_tok(&TokKind::RBrace)?;
         Ok(())
     }
 
     fn parse_rules(&mut self, rules: &mut DesignRules) -> Result<(), String> {
-        self.expect(&TokKind::LBrace)?;
+        self.expect_tok(&TokKind::LBrace)?;
         self.skip_semis();
         while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
             let (key, line, col) = self.expect_atom()?;
-            self.expect(&TokKind::Colon)?;
+            self.expect_tok(&TokKind::Colon)?;
             let val = self.expect_eng()?;
             match key.to_ascii_lowercase().as_str() {
                 "trace" | "trace_width" => rules.trace_mm = val,
@@ -598,7 +610,7 @@ impl Parser {
             }
             self.skip_semis();
         }
-        self.expect(&TokKind::RBrace)?;
+        self.expect_tok(&TokKind::RBrace)?;
         Ok(())
     }
 
@@ -609,7 +621,7 @@ impl Parser {
         } else {
             Vec::new()
         };
-        self.expect(&TokKind::LBrace)?;
+        self.expect_tok(&TokKind::LBrace)?;
         self.skip_semis();
 
         let mut parts = Vec::new();
@@ -631,7 +643,7 @@ impl Parser {
             }
             self.skip_semis();
         }
-        self.expect(&TokKind::RBrace)?;
+        self.expect_tok(&TokKind::RBrace)?;
 
         let key = name.to_ascii_lowercase();
         if subckts.contains_key(&key) {
@@ -652,7 +664,7 @@ impl Parser {
     fn parse_use_stmt(&mut self, line: usize, col: usize) -> Result<SubcktUse, String> {
         // use S1: rc_stage(IN=VIN, OUT=N1, GND=GND) [@ (x, y)]
         let (inst_name, _, _) = self.expect_atom()?;
-        self.expect(&TokKind::Colon)?;
+        self.expect_tok(&TokKind::Colon)?;
         let (subckt_name, _, _) = self.expect_atom()?;
         let port_map = if matches!(self.peek().kind, TokKind::LParen) {
             self.parse_kv_parens()?
@@ -662,11 +674,11 @@ impl Parser {
         let mut offset = None;
         if matches!(self.peek().kind, TokKind::At) {
             self.bump();
-            self.expect(&TokKind::LParen)?;
+            self.expect_tok(&TokKind::LParen)?;
             let ox = self.expect_eng()?;
-            self.expect(&TokKind::Comma)?;
+            self.expect_tok(&TokKind::Comma)?;
             let oy = self.expect_eng()?;
-            self.expect(&TokKind::RParen)?;
+            self.expect_tok(&TokKind::RParen)?;
             offset = Some((ox, oy));
         }
         Ok(SubcktUse {
@@ -685,7 +697,7 @@ impl Parser {
         part_index: &mut HashMap<String, usize>,
         uses: &mut Vec<SubcktUse>,
     ) -> Result<(), String> {
-        self.expect(&TokKind::LBrace)?;
+        self.expect_tok(&TokKind::LBrace)?;
         self.skip_semis();
         while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
             let (designator, line, col) = self.expect_atom()?;
@@ -694,14 +706,14 @@ impl Parser {
                 self.skip_semis();
                 continue;
             }
-            self.expect(&TokKind::Colon)?;
+            self.expect_tok(&TokKind::Colon)?;
             let (part_type, tline, tcol) = self.expect_atom()?;
             let spec = if part_type.eq_ignore_ascii_case("footprint")
                 && matches!(self.peek().kind, TokKind::LParen)
             {
                 self.bump();
                 let (fp_raw, fline, fcol) = self.expect_atom()?;
-                self.expect(&TokKind::RParen)?;
+                self.expect_tok(&TokKind::RParen)?;
                 let mut fp_path = PathBuf::from(&fp_raw);
                 if fp_path.is_relative()
                     && let Some(ref base) = self.base_dir
@@ -747,7 +759,7 @@ impl Parser {
                     self.bump();
                     while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
                         let (pk, _, _) = self.expect_atom()?;
-                        self.expect(&TokKind::Eq)?;
+                        self.expect_tok(&TokKind::Eq)?;
                         let pv = self.expect_eng()?;
                         params.insert(pk.to_ascii_lowercase(), pv);
                         if matches!(self.peek().kind, TokKind::Comma) {
@@ -756,12 +768,12 @@ impl Parser {
                             break;
                         }
                     }
-                    self.expect(&TokKind::RParen)?;
+                    self.expect_tok(&TokKind::RParen)?;
                 } else if matches!(self.peek().kind, TokKind::At) {
                     self.bump();
-                    self.expect(&TokKind::LParen)?;
+                    self.expect_tok(&TokKind::LParen)?;
                     let x = self.expect_eng()?;
-                    self.expect(&TokKind::Comma)?;
+                    self.expect_tok(&TokKind::Comma)?;
                     let y = self.expect_eng()?;
                     let rot = if matches!(self.peek().kind, TokKind::Comma) {
                         self.bump();
@@ -769,7 +781,7 @@ impl Parser {
                     } else {
                         0.0
                     };
-                    self.expect(&TokKind::RParen)?;
+                    self.expect_tok(&TokKind::RParen)?;
                     fixed_placement = Some((x, y, rot));
                 } else {
                     break;
@@ -788,27 +800,27 @@ impl Parser {
             });
             self.skip_semis();
         }
-        self.expect(&TokKind::RBrace)?;
+        self.expect_tok(&TokKind::RBrace)?;
         Ok(())
     }
 
     fn parse_nets(&mut self, raw_nets: &mut Vec<RawNet>) -> Result<(), String> {
-        self.expect(&TokKind::LBrace)?;
+        self.expect_tok(&TokKind::LBrace)?;
         self.skip_semis();
         while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
             let (name, _, _) = self.expect_atom()?;
-            self.expect(&TokKind::LBrace)?;
+            self.expect_tok(&TokKind::LBrace)?;
             let mut pin_refs = Vec::new();
             while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
                 let (part_des, line, col) = self.expect_atom()?;
-                self.expect(&TokKind::Dot)?;
+                self.expect_tok(&TokKind::Dot)?;
                 let (pin_name, _, _) = self.expect_atom()?;
                 pin_refs.push((part_des, pin_name, line, col));
                 if matches!(self.peek().kind, TokKind::Comma | TokKind::Semi) {
                     self.bump();
                 }
             }
-            self.expect(&TokKind::RBrace)?;
+            self.expect_tok(&TokKind::RBrace)?;
 
             let mut class = NetClass::Signal;
             let mut is_pour = false;
@@ -867,7 +879,7 @@ impl Parser {
                             if matches!(self.peek_offset(1).kind, TokKind::Eq) {
                                 while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
                                     let (k, _, _) = self.expect_atom()?;
-                                    self.expect(&TokKind::Eq)?;
+                                    self.expect_tok(&TokKind::Eq)?;
                                     let v = self.expect_eng()?;
                                     if matches!(k.to_ascii_lowercase().as_str(), "z0" | "impedance" | "target" | "zdiff") {
                                         target_impedance_ohm = Some(v);
@@ -882,7 +894,7 @@ impl Parser {
                                 let v = self.expect_eng()?;
                                 target_impedance_ohm = Some(v);
                             }
-                            self.expect(&TokKind::RParen)?;
+                            self.expect_tok(&TokKind::RParen)?;
                         }
                     }
                     other => {
@@ -900,16 +912,16 @@ impl Parser {
             });
             self.skip_semis();
         }
-        self.expect(&TokKind::RBrace)?;
+        self.expect_tok(&TokKind::RBrace)?;
         Ok(())
     }
 
     fn parse_kv_parens(&mut self) -> Result<BTreeMap<String, String>, String> {
         let mut map = BTreeMap::new();
-        self.expect(&TokKind::LParen)?;
+        self.expect_tok(&TokKind::LParen)?;
         while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
             let (k, _, _) = self.expect_atom()?;
-            self.expect(&TokKind::Eq)?;
+            self.expect_tok(&TokKind::Eq)?;
             let (v, _, _) = self.expect_atom()?;
             map.insert(k.to_ascii_lowercase(), v);
             if matches!(self.peek().kind, TokKind::Comma) {
@@ -918,12 +930,12 @@ impl Parser {
                 break;
             }
         }
-        self.expect(&TokKind::RParen)?;
+        self.expect_tok(&TokKind::RParen)?;
         Ok(map)
     }
 
     fn parse_sim(&mut self, sim: &mut SimSpec) -> Result<(), String> {
-        self.expect(&TokKind::LBrace)?;
+        self.expect_tok(&TokKind::LBrace)?;
         self.skip_semis();
         while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
             let (kw, line, col) = self.expect_atom()?;
@@ -934,14 +946,14 @@ impl Parser {
                     let (name, pos_net, neg_net) = if matches!(self.peek().kind, TokKind::LParen) {
                         self.bump();
                         let (p, _, _) = self.expect_atom()?;
-                        self.expect(&TokKind::Comma)?;
+                        self.expect_tok(&TokKind::Comma)?;
                         let (n, _, _) = self.expect_atom()?;
-                        self.expect(&TokKind::RParen)?;
+                        self.expect_tok(&TokKind::RParen)?;
                         (first, p, n)
                     } else {
                         (format!("V_{first}"), first, "GND".to_string())
                     };
-                    self.expect(&TokKind::Eq)?;
+                    self.expect_tok(&TokKind::Eq)?;
                     let waveform = self.parse_waveform()?;
                     sim.sources.push(SourceSpec {
                         name,
@@ -953,12 +965,12 @@ impl Parser {
                 }
                 "isource" => {
                     let (name, _, _) = self.expect_atom()?;
-                    self.expect(&TokKind::LParen)?;
+                    self.expect_tok(&TokKind::LParen)?;
                     let (p, _, _) = self.expect_atom()?;
-                    self.expect(&TokKind::Comma)?;
+                    self.expect_tok(&TokKind::Comma)?;
                     let (n, _, _) = self.expect_atom()?;
-                    self.expect(&TokKind::RParen)?;
-                    self.expect(&TokKind::Eq)?;
+                    self.expect_tok(&TokKind::RParen)?;
+                    self.expect_tok(&TokKind::Eq)?;
                     let waveform = self.parse_waveform()?;
                     sim.sources.push(SourceSpec {
                         name,
@@ -974,7 +986,7 @@ impl Parser {
                 "dc" => {
                     let (src_name, _, _) = self.expect_atom()?;
                     let start = self.expect_eng()?;
-                    self.expect(&TokKind::DotDot)?;
+                    self.expect_tok(&TokKind::DotDot)?;
                     let stop = self.expect_eng()?;
                     let mut step = (stop - start).abs() / 50.0;
                     let mut probes = Vec::new();
@@ -1006,7 +1018,7 @@ impl Parser {
                 }
                 "ac" => {
                     let f_start = self.expect_eng()?;
-                    self.expect(&TokKind::DotDot)?;
+                    self.expect_tok(&TokKind::DotDot)?;
                     let f_stop = self.expect_eng()?;
                     let mut points = 120usize;
                     let mut input_source = String::new();
@@ -1055,7 +1067,7 @@ impl Parser {
                 }
                 "tran" => {
                     let t_start = self.expect_eng()?;
-                    self.expect(&TokKind::DotDot)?;
+                    self.expect_tok(&TokKind::DotDot)?;
                     let t_stop = self.expect_eng()?;
                     let mut t_step = (t_stop - t_start) / 200.0;
                     let mut uic = false;
@@ -1093,7 +1105,7 @@ impl Parser {
                 }
                 "temp" => {
                     let t_start_c = self.expect_eng()?;
-                    self.expect(&TokKind::DotDot)?;
+                    self.expect_tok(&TokKind::DotDot)?;
                     let t_stop_c = self.expect_eng()?;
                     let mut step_c = ((t_stop_c - t_start_c).abs() / 5.0).max(5.0);
                     let mut probes = Vec::new();
@@ -1132,7 +1144,7 @@ impl Parser {
                             && let TokKind::Ident(k) = self.peek().kind.clone()
                         {
                             self.bump();
-                            self.expect(&TokKind::Eq)?;
+                            self.expect_tok(&TokKind::Eq)?;
                             let v = self.expect_eng()?;
                             match k.to_ascii_lowercase().as_str() {
                                 "runs" | "n" => runs = (v.round() as usize).clamp(2, 500),
@@ -1160,7 +1172,7 @@ impl Parser {
                 }
                 "noise" => {
                     let f_start = self.expect_eng()?;
-                    self.expect(&TokKind::DotDot)?;
+                    self.expect_tok(&TokKind::DotDot)?;
                     let f_stop = self.expect_eng()?;
                     let mut points = 120usize;
                     let mut output_net = String::new();
@@ -1183,9 +1195,9 @@ impl Parser {
                                 }
                                 "ref" | "vref" => {
                                     self.bump();
-                                    self.expect(&TokKind::LParen)?;
+                                    self.expect_tok(&TokKind::LParen)?;
                                     ref_signal_vrms = self.expect_eng()?.abs().max(1e-6);
-                                    self.expect(&TokKind::RParen)?;
+                                    self.expect_tok(&TokKind::RParen)?;
                                     continue;
                                 }
                                 _ => {}
@@ -1202,6 +1214,32 @@ impl Parser {
                         points: points.clamp(16, 2000),
                         output_net,
                         ref_signal_vrms,
+                    });
+                }
+                "fft" => {
+                    let mut points = 1024usize;
+                    let mut probes = Vec::new();
+                    loop {
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
+                            match next_kw.to_ascii_lowercase().as_str() {
+                                "pts" | "points" => {
+                                    self.bump();
+                                    points = self.expect_eng()? as usize;
+                                    continue;
+                                }
+                                "probe" | "output" | "out" => {
+                                    self.bump();
+                                    probes = self.parse_name_list_parens()?;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    sim.analyses.push(AnalysisSpec::Fft {
+                        probes,
+                        points: points.clamp(256, 4096),
                     });
                 }
                 "assert" => {
@@ -1222,7 +1260,7 @@ impl Parser {
                                 return Err(format!("line {mline}:{mcol}: expected 'in' range in assert"));
                             }
                             let min_v = self.expect_eng()?;
-                            self.expect(&TokKind::DotDot)?;
+                            self.expect_tok(&TokKind::DotDot)?;
                             let max_v = self.expect_eng()?;
                             sim.assertions
                                 .push(SimAssertion::OpVoltageRange { net, min_v, max_v });
@@ -1242,7 +1280,7 @@ impl Parser {
                                 return Err(format!("line {mline}:{mcol}: expected 'in' range in assert"));
                             }
                             let min_hz = self.expect_eng()?;
-                            self.expect(&TokKind::DotDot)?;
+                            self.expect_tok(&TokKind::DotDot)?;
                             let max_hz = self.expect_eng()?;
                             sim.assertions
                                 .push(SimAssertion::AcCutoffRange { net, min_hz, max_hz });
@@ -1262,10 +1300,41 @@ impl Parser {
                                 return Err(format!("line {mline}:{mcol}: expected 'in' range in assert"));
                             }
                             let min_v = self.expect_eng()?;
-                            self.expect(&TokKind::DotDot)?;
+                            self.expect_tok(&TokKind::DotDot)?;
                             let max_v = self.expect_eng()?;
                             sim.assertions
                                 .push(SimAssertion::NoiseRmsRange { net, min_v, max_v });
+                        }
+                        "fft" => {
+                            let (fn_name, _, _) = self.expect_atom()?;
+                            if !fn_name.eq_ignore_ascii_case("thd") {
+                                return Err(format!("line {mline}:{mcol}: expected thd(net) in assert fft"));
+                            }
+                            let nets = self.parse_name_list_parens()?;
+                            let net = nets
+                                .first()
+                                .ok_or_else(|| format!("line {mline}:{mcol}: missing net name"))?
+                                .clone();
+                            if matches!(self.peek().kind, TokKind::Lt) {
+                                self.bump();
+                                let raw_max = self.expect_eng()?;
+                                // parse_eng_value("1%") returns 0.01 -> convert ratio to percent
+                                let max_thd_pct = raw_max * 100.0;
+                                sim.assertions.push(SimAssertion::FftThdMax { net, max_thd_pct });
+                            } else {
+                                let (in_kw, _, _) = self.expect_atom()?;
+                                if !in_kw.eq_ignore_ascii_case("in") {
+                                    return Err(format!("line {mline}:{mcol}: expected '<' or 'in' in assert fft"));
+                                }
+                                let min_thd_pct = self.expect_eng()? * 100.0;
+                                self.expect_tok(&TokKind::DotDot)?;
+                                let max_thd_pct = self.expect_eng()? * 100.0;
+                                sim.assertions.push(SimAssertion::FftThdRange {
+                                    net,
+                                    min_thd_pct,
+                                    max_thd_pct,
+                                });
+                            }
                         }
                         other => {
                             return Err(format!("line {mline}:{mcol}: unknown assert mode '{other}'"));
@@ -1278,12 +1347,12 @@ impl Parser {
             }
             self.skip_semis();
         }
-        self.expect(&TokKind::RBrace)?;
+        self.expect_tok(&TokKind::RBrace)?;
         Ok(())
     }
 
     fn parse_name_list_parens(&mut self) -> Result<Vec<String>, String> {
-        self.expect(&TokKind::LParen)?;
+        self.expect_tok(&TokKind::LParen)?;
         let mut out = Vec::new();
         while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
             let (name, _, _) = self.expect_atom()?;
@@ -1294,7 +1363,7 @@ impl Parser {
                 break;
             }
         }
-        self.expect(&TokKind::RParen)?;
+        self.expect_tok(&TokKind::RParen)?;
         Ok(out)
     }
 
@@ -1302,21 +1371,21 @@ impl Parser {
         let (kind, line, col) = self.expect_atom()?;
         match kind.to_ascii_lowercase().as_str() {
             "dc" => {
-                self.expect(&TokKind::LParen)?;
+                self.expect_tok(&TokKind::LParen)?;
                 let v = self.expect_eng()?;
-                self.expect(&TokKind::RParen)?;
+                self.expect_tok(&TokKind::RParen)?;
                 Ok(Waveform::Dc(v))
             }
             "ac" => {
                 let mut dc = 0.0;
                 let mut mag = 1.0;
                 let mut phase_deg = 0.0;
-                self.expect(&TokKind::LParen)?;
+                self.expect_tok(&TokKind::LParen)?;
                 let mut positional = 0usize;
                 while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
                     if matches!(self.peek_offset(1).kind, TokKind::Eq) {
                         let (k, _, _) = self.expect_atom()?;
-                        self.expect(&TokKind::Eq)?;
+                        self.expect_tok(&TokKind::Eq)?;
                         let v = self.expect_eng()?;
                         match k.to_ascii_lowercase().as_str() {
                             "dc" | "offset" => dc = v,
@@ -1340,7 +1409,7 @@ impl Parser {
                         break;
                     }
                 }
-                self.expect(&TokKind::RParen)?;
+                self.expect_tok(&TokKind::RParen)?;
                 Ok(Waveform::Ac { dc, mag, phase_deg })
             }
             "sin" => {

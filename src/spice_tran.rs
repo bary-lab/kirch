@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use crate::circuit::Circuit;
-use crate::math::solve_linear_real;
+use crate::math::{Complex64, fft_radix2, solve_linear_real};
 use crate::spice::{
-    ChannelStats, SpiceElem, SpiceNetlist, TransientResult, diode_iv, pnjlim, stamp_ldo,
-    stamp_opamp_dc,
+    ChannelStats, FftResult, SpiceElem, SpiceNetlist, TransientResult, diode_iv, pnjlim,
+    stamp_ldo, stamp_opamp_dc,
 };
 
 const VT: f64 = 0.025_851_99;
@@ -595,6 +595,171 @@ fn solve_tran_step(
         }
     }
     Err("transient NR step did not converge".to_string())
+}
+
+/// Compute Radix-2 Cooley-Tukey Hann-windowed FFT spectral distortion metrics (`THD`, `SFDR`, `SINAD`, `ENOB`)
+/// on a probed transient channel by uniformly resampling adaptive simulation points onto `N = 2^k` samples.
+pub fn compute_transient_fft(
+    tran: &TransientResult,
+    net_name: &str,
+    requested_points: usize,
+) -> Result<FftResult, String> {
+    let Some((_, values)) = tran
+        .traces
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(net_name))
+    else {
+        return Err(format!("FFT probe net '{net_name}' not found in transient results"));
+    };
+    if tran.time_s.len() < 16 || values.len() != tran.time_s.len() {
+        return Err(format!("transient waveform '{net_name}' has too few samples for FFT"));
+    }
+
+    let t0 = tran.time_s[0];
+    let t1 = tran.time_s[tran.time_s.len() - 1];
+    let dur = t1 - t0;
+    if dur <= 1e-15 {
+        return Err("transient duration too short for FFT".to_string());
+    }
+
+    // Choose power-of-two FFT length in [256, 4096]
+    let n = requested_points.clamp(256, 4096).next_power_of_two().min(4096);
+    let dt = dur / (n as f64);
+    let sample_rate_hz = 1.0 / dt;
+
+    // Linearly resample adaptive transient waveform onto uniform grid
+    let mut uniform = vec![0.0_f64; n];
+    let mut src_idx = 0usize;
+    let src_len = tran.time_s.len();
+    for (k, slot) in uniform.iter_mut().enumerate() {
+        let tk = t0 + (k as f64) * dt;
+        while src_idx + 2 < src_len && tran.time_s[src_idx + 1] < tk {
+            src_idx += 1;
+        }
+        let ta = tran.time_s[src_idx];
+        let tb = tran.time_s[src_idx + 1];
+        let va = values[src_idx];
+        let vb = values[src_idx + 1];
+        let frac = if (tb - ta).abs() > 1e-18 {
+            ((tk - ta) / (tb - ta)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        *slot = va + (vb - va) * frac;
+    }
+
+    // Remove DC mean & apply periodic Hann window
+    let mean = uniform.iter().sum::<f64>() / (n as f64);
+    let mut buf = Vec::with_capacity(n);
+    for (k, &v) in uniform.iter().enumerate() {
+        let w = 0.5 * (1.0 - (std::f64::consts::TAU * (k as f64) / (n as f64)).cos());
+        buf.push(Complex64::new((v - mean) * w, 0.0));
+    }
+
+    fft_radix2(&mut buf);
+
+    let half = n / 2;
+    let df = sample_rate_hz / (n as f64);
+    let scale = 4.0 / (n as f64); // 2/N single-sided * 2 (Hann coherent gain compensation)
+    let mut freqs_hz = Vec::with_capacity(half);
+    let mut mag_dbv = Vec::with_capacity(half);
+    let mut power = Vec::with_capacity(half);
+
+    for (k, c) in buf.iter().take(half).enumerate() {
+        let amp = c.abs() * scale;
+        freqs_hz.push((k as f64) * df);
+        mag_dbv.push(20.0 * amp.max(1e-12).log10());
+        power.push(c.norm_sq());
+    }
+
+    // Locate fundamental peak bin (skip DC bins 0..=2)
+    let mut fund_bin = 3usize;
+    let mut fund_peak = 0.0_f64;
+    for (k, &p) in power.iter().enumerate().take(half.saturating_sub(2)).skip(3) {
+        if p > fund_peak {
+            fund_peak = p;
+            fund_bin = k;
+        }
+    }
+
+    // Parabolic sub-bin interpolation in log-magnitude for exact fundamental frequency
+    let bin_shift = if fund_bin > 1 && fund_bin + 1 < half {
+        let a = power[fund_bin - 1].max(1e-30).ln();
+        let b = power[fund_bin].max(1e-30).ln();
+        let c = power[fund_bin + 1].max(1e-30).ln();
+        let denom = a - 2.0 * b + c;
+        if denom.abs() > 1e-12 {
+            (0.5 * (a - c) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let fund_bin_exact = (fund_bin as f64) + bin_shift;
+    let fundamental_hz = fund_bin_exact * df;
+
+    // Integrate Hann window power over ±2 bins around a fractional bin center
+    let bin_window_power = |center: f64| -> f64 {
+        let c_idx = center.round() as isize;
+        let mut sum = 0.0_f64;
+        for d in -2..=2isize {
+            let idx = c_idx + d;
+            if idx >= 3 && (idx as usize) < half {
+                sum += power[idx as usize];
+            }
+        }
+        sum
+    };
+
+    let p_fund = bin_window_power(fund_bin_exact).max(1e-30);
+    // Recover true peak amplitude from integrated Hann bin energy (ENBW power factor = 0.375)
+    let fundamental_v_peak = (2.0 * p_fund / (0.375 * (n as f64) * (n as f64))).sqrt() * std::f64::consts::SQRT_2;
+
+    // Sum harmonic powers h = 2..=10
+    let mut p_harm_sum = 0.0_f64;
+    for h in 2..=10usize {
+        let h_center = fund_bin_exact * (h as f64);
+        if h_center + 2.0 >= (half as f64) {
+            break;
+        }
+        p_harm_sum += bin_window_power(h_center);
+    }
+
+    let thd_ratio = (p_harm_sum / p_fund).sqrt();
+    let thd_pct = thd_ratio * 100.0;
+    let thd_db = 20.0 * thd_ratio.max(1e-12).log10();
+
+    // SFDR: ratio of fundamental peak to strongest non-fundamental spur (outside ±3 bins around f0 & DC)
+    let mut max_spur_p = 0.0_f64;
+    let mut p_nd_total = 0.0_f64;
+    for (k, &p) in power.iter().enumerate().skip(3) {
+        if ((k as f64) - fund_bin_exact).abs() <= 3.5 {
+            continue;
+        }
+        if p > max_spur_p {
+            max_spur_p = p;
+        }
+        p_nd_total += p;
+    }
+    let sfdr_db = 10.0 * (fund_peak.max(1e-30) / max_spur_p.max(1e-30)).log10();
+    let sinad_db = 10.0 * (p_fund / p_nd_total.max(1e-30)).log10();
+    let enob_bits = ((sinad_db - 1.76) / 6.02).max(0.0);
+
+    Ok(FftResult {
+        net_name: net_name.to_string(),
+        sample_rate_hz,
+        fft_points: n,
+        freqs_hz,
+        mag_dbv,
+        fundamental_hz,
+        fundamental_v_peak,
+        thd_pct,
+        thd_db,
+        sfdr_db,
+        sinad_db,
+        enob_bits,
+    })
 }
 
 #[cfg(test)]

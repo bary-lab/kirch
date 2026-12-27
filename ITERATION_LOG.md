@@ -196,3 +196,17 @@
 - **Windows 跨平台 CI 与自动 Release 工作流 (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**：
   - 全面排查跨平台路径拼装并在 CI 中加入 `windows-latest`（Linux + macOS + Windows 三平台全测）；新增 `release.yml` 在 `v*` tag 推送时自动编译 `macos-arm64` / `linux-x86_64` / `windows-x86_64` `release-lite` 二进制、生成 `SHA256SUMS.txt` 并发布至 GitHub Releases。
 - **验证状态**：**52/52** 全部测试 + `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 全绿；`release-lite` 体积 **786,256 B (767.8 KB <= 850 KB)**；0 外部依赖，0 `unsafe`。
+
+---
+
+### `v2.3.0` — 编译器级 `#![forbid(unsafe_code)]`、零生产 Panic、SPICE FFT 谐波失真、一键打板 ZIP 与 BGA 自动狗骨扇出
+- **编译器级安全与零 Panic 加固 (`src/lib.rs`, `src/main.rs`, `src/dsl.rs`)**：
+  - 在 `src/lib.rs` 与 `src/main.rs` 顶部启用 `#![forbid(unsafe_code)]`，编译期彻底杜绝任何 `unsafe` 代码。
+  - 将 `Parser::expect` 规范重命名为 `Parser::expect_tok`，静态扫描确认全部 `src/*.rs` 非测试生产代码路径 **0 个 `.unwrap()` / `.expect()`**。
+- **SPICE 瞬态 Radix-2 FFT 频谱失真分析 (`src/math.rs`, `src/spice_tran.rs`, `src/plot.rs`, `src/dsl.rs`)**：
+  - 实现零依赖原地迭代 **Cooley-Tukey Radix-2 FFT**、自适应瞬态均匀重采样与周期 Hann 窗能量积分，输出基频、**THD（% / dBc）**、**SFDR（dBc）**、**SINAD（dB）**与 **ENOB（bits）**，支持 DSL `fft [pts N] probe(...)`、`assert fft thd(NET) < ...` 及 `fft_spectrum.png` 频谱仪渲染（`1.0V@1kHz + 0.1V@3kHz` 精确复现 `10.00% THD`，误差 `< 0.35%`）。
+- **一键打板 PKZIP 打包器 (`src/zip.rs`, `src/export.rs`, `src/main.rs`, `src/mcp.rs`)**：
+  - 零依赖纯 Rust 实现标准 PKZIP 归档写入器（复用 IEEE CRC-32）与严格 Central Directory / CRC-32 校验器，`kirch build/export --fab-zip` 与 MCP `kirch_export` 一键生成可直接上传 JLCPCB/PCBWay 的 `fab_gerber.zip`。
+- **BGA-16 / QFN-32 封装与自动 45° 狗骨过孔扇出 (`src/library.rs`, `src/router.rs`)**：
+  - 内置标准封装库扩充至 **42 种**（新增 4×4 `bga_16` 与 32 脚 `qfn_32`），并在自动布线器实现 BGA 内层焊球自动 45° 狗骨过孔扇出（`generate_bga_dogbone_fanout`），自动校验 DRC 间距并直通底层/内层布线，实测 100% 布通且 0 DRC。
+- **验证状态**：**57/57** 全部测试 + `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 全绿；`release-lite` 体积 **802,864 B (784.0 KB <= 850 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

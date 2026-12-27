@@ -6,12 +6,12 @@ use std::time::Instant;
 use crate::check::{Diagnostic, EvalReport, evaluate_hardware};
 use crate::circuit::Circuit;
 use crate::dsl::parse_kirch_with_base_dir;
-use crate::export::{ExportManifest, export_all_manufacturing};
+use crate::export::{ExportManifest, export_all_manufacturing, export_fab_gerber_zip};
 use crate::html_viewer::export_html_viewer;
 use crate::json::Json;
 use crate::pcb::{PcbBoard, auto_place_pcb};
 use crate::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
-use crate::plot::{render_bode_png, render_dc_sweep_png, render_noise_png, render_transient_png};
+use crate::plot::{render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_transient_png};
 use crate::router::route_pcb;
 use crate::schematic::{SchematicLayout, layout_schematic, render_schematic_png, render_schematic_svg};
 use crate::si::SignalIntegrityReport;
@@ -35,9 +35,11 @@ pub struct BuildArtifacts {
     pub bode_pngs: Vec<PathBuf>,
     pub dc_pngs: Vec<PathBuf>,
     pub noise_pngs: Vec<PathBuf>,
+    pub fft_pngs: Vec<PathBuf>,
     pub pcb_top_png: PathBuf,
     pub pcb_bottom_png: PathBuf,
     pub html_viewer: Option<PathBuf>,
+    pub fab_gerber_zip: Option<PathBuf>,
     pub export: ExportManifest,
 }
 
@@ -64,6 +66,18 @@ pub fn run_full_build_ex(
     out_dir: &Path,
     autofix: bool,
     emit_html: bool,
+) -> Result<BuildOutcome, String> {
+    run_full_build_opts(src, base_dir, out_dir, autofix, emit_html, false)
+}
+
+/// Full-build entrypoint with all export options (`emit_html`, `emit_fab_zip`).
+pub fn run_full_build_opts(
+    src: &str,
+    base_dir: Option<&Path>,
+    out_dir: &Path,
+    autofix: bool,
+    emit_html: bool,
+    emit_fab_zip: bool,
 ) -> Result<BuildOutcome, String> {
     let t_total = Instant::now();
     std::fs::create_dir_all(out_dir)
@@ -144,15 +158,32 @@ pub fn run_full_build_ex(
         noise_pngs.push(p);
     }
 
+    let mut fft_pngs = Vec::new();
+    for (i, ff) in sim.fft.iter().enumerate() {
+        let name = if i == 0 {
+            "fft_spectrum.png".to_string()
+        } else {
+            format!("fft_spectrum_{}.png", i + 1)
+        };
+        let p = out_dir.join(name);
+        render_fft_png(&circuit.board.name, ff, &p)?;
+        fft_pngs.push(p);
+    }
+
     let pcb_top_png = out_dir.join("pcb_top.png");
     let pcb_bottom_png = out_dir.join("pcb_bottom.png");
     render_pcb_png(&circuit, &board, PcbViewSide::Top, &pcb_top_png)?;
     render_pcb_png(&circuit, &board, PcbViewSide::Bottom, &pcb_bottom_png)?;
     let render_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
-    // 5. Industrial Manufacturing, Native KiCad, 3D GLB & Optional Single-File HTML5 Viewer
+    // 5. Industrial Manufacturing, Native KiCad, 3D GLB, Optional Fab ZIP & HTML5 Viewer
     let t4 = Instant::now();
     let export = export_all_manufacturing(&circuit, &schematic, &board, out_dir)?;
+    let fab_gerber_zip = if emit_fab_zip {
+        Some(export_fab_gerber_zip(&export)?)
+    } else {
+        None
+    };
     let html_viewer = if emit_html {
         let hp = out_dir.join("board_viewer.html");
         export_html_viewer(&circuit, &schematic, &board, &sim, &eval, &hp)?;
@@ -177,9 +208,11 @@ pub fn run_full_build_ex(
             bode_pngs,
             dc_pngs,
             noise_pngs,
+            fft_pngs,
             pcb_top_png,
             pcb_bottom_png,
             html_viewer,
+            fab_gerber_zip,
             export,
         },
         timings: PipelineTimings {
@@ -450,6 +483,26 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let fft_json: Vec<Json> = sim
+        .fft
+        .iter()
+        .map(|f| {
+            let r2 = |v: f64| (v * 100.0).round() / 100.0;
+            let r4 = |v: f64| (v * 1e4).round() / 1e4;
+            Json::obj(vec![
+                ("net", Json::str_val(&f.net_name)),
+                ("fft_points", Json::Number(f.fft_points as f64)),
+                ("fundamental_hz", Json::Number(r2(f.fundamental_hz))),
+                ("fundamental_v_peak", Json::Number(r4(f.fundamental_v_peak))),
+                ("thd_pct", Json::Number(r4(f.thd_pct))),
+                ("thd_db", Json::Number(r2(f.thd_db))),
+                ("sfdr_db", Json::Number(r2(f.sfdr_db))),
+                ("sinad_db", Json::Number(r2(f.sinad_db))),
+                ("enob_bits", Json::Number(r2(f.enob_bits))),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -457,6 +510,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("temp_sweeps", Json::Array(temp_sweeps)),
         ("monte_carlo", Json::Array(monte_carlo)),
         ("noise", Json::Array(noise_json)),
+        ("fft", Json::Array(fft_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }
@@ -515,6 +569,14 @@ pub fn outcome_to_json(out: &BuildOutcome) -> Json {
                     "html_viewer",
                     out.artifacts
                         .html_viewer
+                        .as_ref()
+                        .map(|p| Json::str_val(p.display().to_string()))
+                        .unwrap_or(Json::Null),
+                ),
+                (
+                    "fab_gerber_zip",
+                    out.artifacts
+                        .fab_gerber_zip
                         .as_ref()
                         .map(|p| Json::str_val(p.display().to_string()))
                         .unwrap_or(Json::Null),
