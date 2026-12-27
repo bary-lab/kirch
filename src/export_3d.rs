@@ -240,6 +240,7 @@ fn component_height_mm(kind: PartKind, footprint: &str) -> f64 {
         PartKind::Sensor => 1.0,
         PartKind::Crystal => 0.9,
         PartKind::Switch => 2.5,
+        PartKind::VSwitch => 1.2,
         PartKind::Connector => {
             if footprint.contains("USB_C") {
                 3.25

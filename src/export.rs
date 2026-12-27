@@ -800,19 +800,73 @@ pub fn generate_kicad_sch(circuit: &Circuit, sch: &SchematicLayout) -> String {
     let _ = writeln!(s, "  (uuid \"{}\")", det_uuid(2000, 0));
     let _ = writeln!(s, "  (paper \"A4\")");
     let _ = writeln!(s, "  (title_block (title \"{}\"))", kicad_escape(&circuit.board.name));
-    let _ = writeln!(s, "  (lib_symbols)");
 
     // Scale schematic pixels to KiCad mm (~0.18 mm/px)
     let sc = 0.18_f64;
     let ox = 25.4_f64;
     let oy = 25.4_f64;
 
+    // Build deduplicated KiCad `lib_symbols` with exact pin attachment coordinates (Y-up in lib space)
+    type LibPinEntry = (String, String, f64, f64);
+    let mut lib_id_for_part: Vec<String> = Vec::with_capacity(sch.parts.len());
+    let mut lib_defs: Vec<(String, Vec<LibPinEntry>)> = Vec::new();
+    let mut lib_sig_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut type_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for pl in &sch.parts {
+        let part = &circuit.parts[pl.part_idx];
+        let mut pin_entries: Vec<(String, String, f64, f64)> = Vec::with_capacity(pl.pins.len());
+        let mut sig = part.spec.type_name.clone();
+        for pp in &pl.pins {
+            let pdef = &part.spec.pins[pp.pin_idx];
+            let dx = (pp.x - pl.cx) * sc;
+            let dy_up = -(pp.y - pl.cy) * sc;
+            let _ = write!(sig, "|{}:{}:{:.2}:{:.2}", pdef.number, pdef.name, dx, dy_up);
+            pin_entries.push((pdef.number.clone(), pdef.name.clone(), dx, dy_up));
+        }
+        let lib_key = if let Some(existing) = lib_sig_map.get(&sig) {
+            existing.clone()
+        } else {
+            let cnt = type_counts.entry(part.spec.type_name.clone()).or_insert(0);
+            *cnt += 1;
+            let key = if *cnt == 1 {
+                part.spec.type_name.clone()
+            } else {
+                format!("{}_v{}", part.spec.type_name, *cnt)
+            };
+            lib_sig_map.insert(sig, key.clone());
+            lib_defs.push((key.clone(), pin_entries));
+            key
+        };
+        lib_id_for_part.push(format!("kirch:{lib_key}"));
+    }
+
+    let _ = writeln!(s, "  (lib_symbols");
+    for (lib_key, pins) in &lib_defs {
+        let esc_key = kicad_escape(lib_key);
+        let _ = writeln!(s, "    (symbol \"kirch:{esc_key}\" (in_bom yes) (on_board yes)");
+        let _ = writeln!(s, "      (symbol \"{esc_key}_1_1\"");
+        for (pnum, pname, dx, dy_up) in pins {
+            let _ = writeln!(
+                s,
+                "        (pin passive line (at {:.3} {:.3} 0) (length 0) (name \"{}\" (effects (font (size 1.27 1.27)))) (number \"{}\" (effects (font (size 1.27 1.27)))))",
+                dx,
+                dy_up,
+                kicad_escape(pname),
+                kicad_escape(pnum)
+            );
+        }
+        let _ = writeln!(s, "      )");
+        let _ = writeln!(s, "    )");
+    }
+    let _ = writeln!(s, "  )");
+
     // Wires
     for (wi, w) in sch.wires.iter().enumerate() {
         for (si, seg) in w.points.windows(2).enumerate() {
             let _ = writeln!(
                 s,
-                "  (wire (pts (xy {:.2} {:.2}) (xy {:.2} {:.2})) (stroke (width 0) (type default)) (uuid \"{}\"))",
+                "  (wire (pts (xy {:.3} {:.3}) (xy {:.3} {:.3})) (stroke (width 0) (type default)) (uuid \"{}\"))",
                 ox + seg[0].0 * sc,
                 oy + seg[0].1 * sc,
                 ox + seg[1].0 * sc,
@@ -826,22 +880,34 @@ pub fn generate_kicad_sch(circuit: &Circuit, sch: &SchematicLayout) -> String {
     for (ji, &(jx, jy)) in sch.junctions.iter().enumerate() {
         let _ = writeln!(
             s,
-            "  (junction (at {:.2} {:.2}) (diameter 0) (color 0 0 0 0) (uuid \"{}\"))",
+            "  (junction (at {:.3} {:.3}) (diameter 0) (color 0 0 0 0) (uuid \"{}\"))",
             ox + jx * sc,
             oy + jy * sc,
             det_uuid(2500, ji)
         );
     }
 
-    // Net labels
+    // Net labels (anchored directly onto their wire segment for exact KiCad connectivity)
     for (li, (lx, ly, name)) in sch.net_labels.iter().enumerate() {
         let _ = writeln!(
             s,
-            "  (label \"{}\" (at {:.2} {:.2} 0) (effects (font (size 1.27 1.27))) (uuid \"{}\"))",
+            "  (label \"{}\" (at {:.3} {:.3} 0) (effects (font (size 1.27 1.27))) (uuid \"{}\"))",
             kicad_escape(name),
             ox + lx * sc,
-            oy + ly * sc,
+            oy + (ly + 10.0) * sc,
             det_uuid(2700, li)
+        );
+    }
+
+    // Global power & GND labels anchored directly at power-symbol wire endpoints
+    for (gi, ps) in sch.power_symbols.iter().enumerate() {
+        let _ = writeln!(
+            s,
+            "  (global_label \"{}\" (shape input) (at {:.3} {:.3} 0) (effects (font (size 1.27 1.27))) (uuid \"{}\"))",
+            kicad_escape(&ps.label),
+            ox + ps.x * sc,
+            oy + ps.y * sc,
+            det_uuid(2850, gi)
         );
     }
 
@@ -850,55 +916,37 @@ pub fn generate_kicad_sch(circuit: &Circuit, sch: &SchematicLayout) -> String {
         let part = &circuit.parts[pl.part_idx];
         let sx = ox + pl.cx * sc;
         let sy = oy + pl.cy * sc;
+        let lib_id = &lib_id_for_part[pi];
         let _ = writeln!(
             s,
-            "  (symbol (lib_id \"kirch:{}\") (at {:.2} {:.2} 0) (unit 1) (in_bom yes) (on_board yes) (uuid \"{}\")",
-            kicad_escape(&part.spec.type_name),
+            "  (symbol (lib_id \"{}\") (at {:.3} {:.3} 0) (unit 1) (in_bom yes) (on_board yes) (uuid \"{}\")",
+            kicad_escape(lib_id),
             sx,
             sy,
             det_uuid(3000, pi)
         );
         let _ = writeln!(
             s,
-            "    (property \"Reference\" \"{}\" (at {:.2} {:.2} 0) (effects (font (size 1.27 1.27))))",
+            "    (property \"Reference\" \"{}\" (at {:.3} {:.3} 0) (effects (font (size 1.27 1.27))))",
             kicad_escape(&part.designator),
             sx,
             sy - 3.81
         );
         let _ = writeln!(
             s,
-            "    (property \"Value\" \"{}\" (at {:.2} {:.2} 0) (effects (font (size 1.27 1.27))))",
+            "    (property \"Value\" \"{}\" (at {:.3} {:.3} 0) (effects (font (size 1.27 1.27))))",
             kicad_escape(&part.value_str),
             sx,
             sy + 3.81
         );
         let _ = writeln!(
             s,
-            "    (property \"Footprint\" \"kirch:{}\" (at {:.2} {:.2} 0) (effects (font (size 1.27 1.27)) hide))",
+            "    (property \"Footprint\" \"kirch:{}\" (at {:.3} {:.3} 0) (effects (font (size 1.27 1.27)) hide))",
             kicad_escape(&part.spec.footprint_name),
             sx,
             sy
         );
         let _ = writeln!(s, "  )");
-    }
-
-    // Board keepout zones (KiCad rule areas forbidding tracks, vias, pads, pours, and footprints)
-    for (ki, ko) in circuit.board.keepouts.iter().enumerate() {
-        let r = ko.rect;
-        let _ = writeln!(
-            s,
-            "  (zone (net 0) (net_name \"\") (layers \"F.Cu\" \"B.Cu\") (uuid \"{}\") (name \"{}\") (keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints not_allowed)) (polygon (pts (xy {:.3} {:.3}) (xy {:.3} {:.3}) (xy {:.3} {:.3}) (xy {:.3} {:.3}))))",
-            det_uuid(1300, ki),
-            kicad_escape(&ko.name),
-            ox + r.min_x,
-            oy + r.min_y,
-            ox + r.max_x,
-            oy + r.min_y,
-            ox + r.max_x,
-            oy + r.max_y,
-            ox + r.min_x,
-            oy + r.max_y,
-        );
     }
 
     let _ = writeln!(s, ")");

@@ -1,0 +1,44 @@
+// kirch Example 05: 12V-to-5V Buck DC-DC Switching Converter
+// Demonstrates smooth voltage-controlled switch (`sw`), PWM gate drive,
+// Schottky catch diode, inductor current ripple I(L1), and full power PCB layout.
+
+board "12V-to-5V Buck DC-DC" {
+    size: 50mm x 34mm
+    layers: 2
+    mask: green
+    rules {
+        trace: 0.25mm
+        power_trace: 0.65mm
+        clearance: 0.20mm
+        via_drill: 0.30mm
+        via_size: 0.60mm
+    }
+}
+
+parts {
+    J1: header_1x2      = VIN_12V  @ (5mm, 17mm, 0)
+    C1: cap_1206        = 22uF     (esr=0.05)
+    J2: header_1x2      = PWM_IN   @ (16mm, 5mm, 90)
+    S1: sw              = BUCK_SW  (ron=0.08, roff=1e6, vth=2.5, vhyst=0.2)
+    D1: schottky_sod123 = SS34
+    L1: ind_1210        = 220uH
+    C2: cap_1206        = 22uF     (esr=0.05)
+    R1: res_1206        = 10
+    J3: header_1x2      = VOUT_5V  @ (45mm, 17mm, 0)
+}
+
+nets {
+    VIN  { J1.1, C1.1, S1.IN } @power(width=0.65mm)
+    PWM  { J2.1, S1.CTRL_P }
+    SW   { S1.OUT, D1.K, L1.1 } @power(width=0.65mm)
+    VOUT { L1.2, C2.1, R1.1, J3.1 } @power(width=0.65mm)
+    GND  { J1.2, C1.2, J2.2, S1.CTRL_N, D1.A, C2.2, R1.2, J3.2 } @pour
+}
+
+sim {
+    supply VIN = dc(12V)
+    supply PWM = pulse(v1=0V, v2=5V, delay=0s, rise=50ns, fall=50ns, width=8.6us, period=20us)
+
+    op
+    tran 0s..3.0ms step 0.8us uic probe(VOUT, SW, I(L1))
+}

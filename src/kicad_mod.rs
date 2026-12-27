@@ -9,31 +9,31 @@ use crate::library::{ComponentSpec, PadShape, PartKind, PinDef, PinElecType, Sch
 const MAX_SEXPR_DEPTH: usize = 128;
 
 #[derive(Debug, Clone)]
-enum SExpr {
+pub(crate) enum SExpr {
     Atom(String),
     List(Vec<SExpr>),
 }
 
 impl SExpr {
-    fn as_atom(&self) -> Option<&str> {
+    pub(crate) fn as_atom(&self) -> Option<&str> {
         match self {
             SExpr::Atom(s) => Some(s.as_str()),
             SExpr::List(_) => None,
         }
     }
 
-    fn as_list(&self) -> Option<&[SExpr]> {
+    pub(crate) fn as_list(&self) -> Option<&[SExpr]> {
         match self {
             SExpr::List(v) => Some(v.as_slice()),
             SExpr::Atom(_) => None,
         }
     }
 
-    fn tag(&self) -> Option<&str> {
+    pub(crate) fn tag(&self) -> Option<&str> {
         self.as_list()?.first()?.as_atom()
     }
 
-    fn find_child(&self, tag: &str) -> Option<&[SExpr]> {
+    pub(crate) fn find_child(&self, tag: &str) -> Option<&[SExpr]> {
         let items = self.as_list()?;
         for item in items.iter().skip(1) {
             if item.tag() == Some(tag) {
@@ -42,6 +42,16 @@ impl SExpr {
         }
         None
     }
+}
+
+/// Parse a KiCad S-Expression document into a root `SExpr` tree.
+pub(crate) fn parse_sexpr(src: &str) -> Result<SExpr, String> {
+    let tokens = tokenize_sexpr(src)?;
+    if tokens.is_empty() {
+        return Err("empty S-Expression document".to_string());
+    }
+    let mut pos = 0usize;
+    parse_sexpr_node(&tokens, &mut pos, 0)
 }
 
 fn tokenize_sexpr(src: &str) -> Result<Vec<String>, String> {
@@ -136,7 +146,7 @@ fn parse_sexpr_node(tokens: &[String], pos: &mut usize, depth: usize) -> Result<
     }
 }
 
-fn parse_f64_item(list: &[SExpr], idx: usize) -> Option<f64> {
+pub(crate) fn parse_f64_item(list: &[SExpr], idx: usize) -> Option<f64> {
     list.get(idx)?.as_atom()?.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 

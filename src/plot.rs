@@ -263,8 +263,14 @@ pub fn render_transient_png(
         c.fill_rect(cx, bar_y + 6.0, 4.0, bar_h - 12.0, col);
         c.stroke_rounded_rect(cx, bar_y, card_w, bar_h, 6.0, 1.0, BORDER_COL);
 
+        let is_curr = name.starts_with("I(") || name.starts_with("i(");
+        let ch_title = if is_curr {
+            format!("CH{}  {name}", ci + 1)
+        } else {
+            format!("CH{}  V({name})", ci + 1)
+        };
         c.draw_text(
-            &format!("CH{}  V({})", ci + 1, name),
+            &ch_title,
             cx + 16.0,
             bar_y + 12.0,
             13.0,
@@ -274,17 +280,25 @@ pub fn render_transient_png(
         );
 
         if let Some(st) = tran.stats.get(*name) {
+            let fmt_val = |v: f64| -> String {
+                if is_curr {
+                    format_eng(v, "A")
+                } else {
+                    format_scope_v(v)
+                }
+            };
+            let pk_lbl = if is_curr { "Ipp" } else { "Vpp" };
             let line1 = format!(
-                "Vpp {}  Avg {}  RMS {}",
-                format_scope_v(st.vpp),
-                format_scope_v(st.avg),
-                format_scope_v(st.rms),
+                "{pk_lbl} {}  Avg {}  RMS {}",
+                fmt_val(st.vpp),
+                fmt_val(st.avg),
+                fmt_val(st.rms),
             );
             let line2 = format!(
                 "Min {}  Max {}  Rpl {}",
-                format_scope_v(st.min),
-                format_scope_v(st.max),
-                format_scope_v(st.ripple_vpp),
+                fmt_val(st.min),
+                fmt_val(st.max),
+                fmt_val(st.ripple_vpp),
             );
             c.draw_text(&line1, cx + 14.0, bar_y + 34.0, 10.8, 1.15, TEXT_PRIMARY, TextAlign::Left);
             c.draw_text(&line2, cx + 14.0, bar_y + 53.0, 10.8, 1.15, TEXT_MUTED, TextAlign::Left);

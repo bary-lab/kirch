@@ -302,6 +302,62 @@ impl Waveform {
             }
         }
     }
+
+    /// Return the next exact piecewise waveform corner/transition time strictly greater than `t + 1e-13`.
+    /// Used by the transient solver for SPICE breakpoint clamping across sharp PWM/Step/PWL edges.
+    pub fn next_breakpoint(&self, t: f64) -> Option<f64> {
+        let eps = 1e-13;
+        match self {
+            Self::Step { t_step_s, rise_s, .. } => {
+                if *t_step_s > t + eps {
+                    Some(*t_step_s)
+                } else if *rise_s > 0.0 && *t_step_s + *rise_s > t + eps {
+                    Some(*t_step_s + *rise_s)
+                } else {
+                    None
+                }
+            }
+            Self::Pulse {
+                delay_s,
+                rise_s,
+                fall_s,
+                width_s,
+                period_s,
+                ..
+            } => {
+                if t + eps < *delay_s {
+                    return Some(*delay_s);
+                }
+                let edges = [
+                    0.0,
+                    *rise_s,
+                    *rise_s + *width_s,
+                    *rise_s + *width_s + *fall_s,
+                ];
+                if *period_s > 0.0 {
+                    let k = ((t - *delay_s) / *period_s).floor().max(0.0);
+                    let base = *delay_s + k * *period_s;
+                    for &e in &edges {
+                        let cand = base + e;
+                        if cand > t + eps {
+                            return Some(cand);
+                        }
+                    }
+                    Some(base + *period_s)
+                } else {
+                    for &e in &edges {
+                        let cand = *delay_s + e;
+                        if cand > t + eps {
+                            return Some(cand);
+                        }
+                    }
+                    None
+                }
+            }
+            Self::Pwl(pts) => pts.iter().map(|&(tp, _)| tp).find(|&tp| tp > t + eps),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

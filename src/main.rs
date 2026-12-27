@@ -15,6 +15,7 @@ use kirch::export::{
 use kirch::export_3d::validate_glb_syntax;
 use kirch::json::Json;
 use kirch::kicad_mod::load_kicad_mod;
+use kirch::kicad_sch::load_kicad_sch_file;
 use kirch::library::{all_canonical_types, lookup_component};
 use kirch::math::{format_eng, parse_eng_value};
 use kirch::mcp::run_mcp_stdio;
@@ -39,9 +40,10 @@ USAGE:
   kirch export <file.kirch> [-o <dir>] [--autofix] [--fab-zip]                    Export Gerber/Excellon/BOM/CPL/KiCad/GLB (+ZIP)
   kirch panel  <file.kirch> [--cols 2] [--rows 2] [--rail 5mm] [--vscore] [-o <dir>] [--fab-zip] [--json]  Multi-board PCB panelizer
   kirch import-footprint <file.kicad_mod> [--json]                                Parse native KiCad v6-v9 .kicad_mod footprint
+  kirch import-kicad-sch <file.kicad_sch> [-o <out.kirch>] [--json]               Import native KiCad v7-v9 .kicad_sch to .kirch DSL
   kirch mcp                                                                       Start Slim 5-tool MCP JSON-RPC 2.0 server
   kirch bench  <file1.kirch> [file2.kirch ...]                                    Benchmark sim, routing, Gerber/GLB & binary size
-  kirch parts                                                                     List all 42 built-in IPC-7351 components
+  kirch parts                                                                     List all 43 built-in IPC-7351 components
   kirch --version                                                                 Print version",
         env!("CARGO_PKG_VERSION")
     );
@@ -127,6 +129,7 @@ fn run() -> Result<(), String> {
                     "examples/02_sallen_key_lpf.kirch".to_string(),
                     "examples/03_rp2040_i2c_devboard.kirch".to_string(),
                     "examples/04_esp32_4layer_iot.kirch".to_string(),
+                    "examples/05_buck_dcdc_converter.kirch".to_string(),
                 ]
             };
             let exe_size = env::current_exe()
@@ -306,6 +309,87 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        "import-kicad-sch" => {
+            let mut file: Option<PathBuf> = None;
+            let mut out_file: Option<PathBuf> = None;
+            let mut json = false;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-o" | "--out" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("missing path after -o".to_string());
+                        }
+                        out_file = Some(PathBuf::from(&args[i]));
+                    }
+                    "--json" => json = true,
+                    other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
+                    other => return Err(format!("unknown flag '{other}'")),
+                }
+                i += 1;
+            }
+            let file = file.ok_or_else(|| "missing input .kicad_sch file".to_string())?;
+            let (sch, dsl) = load_kicad_sch_file(&file)?;
+            if let Some(ref out_p) = out_file {
+                if let Some(parent) = out_p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+                }
+                fs::write(out_p, &dsl).map_err(|e| format!("write {}: {e}", out_p.display()))?;
+            }
+            if json {
+                let parts_j: Vec<Json> = sch
+                    .parts
+                    .iter()
+                    .map(|p| {
+                        Json::obj(vec![
+                            ("designator", Json::str_val(&p.designator)),
+                            ("type", Json::str_val(&p.kirch_type)),
+                            ("value", Json::str_val(&p.value)),
+                            ("lib_id", Json::str_val(&p.lib_id)),
+                            ("footprint", Json::str_val(&p.footprint)),
+                        ])
+                    })
+                    .collect();
+                let nets_j: Vec<Json> = sch
+                    .nets
+                    .iter()
+                    .map(|n| {
+                        let conns = n
+                            .connections
+                            .iter()
+                            .map(|(d, p)| Json::str_val(format!("{d}.{p}")))
+                            .collect();
+                        Json::obj(vec![
+                            ("name", Json::str_val(&n.name)),
+                            ("pins", Json::Array(conns)),
+                        ])
+                    })
+                    .collect();
+                let j = Json::obj(vec![
+                    ("title", Json::str_val(&sch.title)),
+                    ("part_count", Json::Number(sch.parts.len() as f64)),
+                    ("net_count", Json::Number(sch.nets.len() as f64)),
+                    ("parts", Json::Array(parts_j)),
+                    ("nets", Json::Array(nets_j)),
+                    ("dsl", Json::str_val(&dsl)),
+                ]);
+                println!("{}", j.to_pretty_string());
+            } else if let Some(out_p) = out_file {
+                println!(
+                    "Imported KiCad schematic '{}' ({} parts, {} nets) -> {}",
+                    sch.title,
+                    sch.parts.len(),
+                    sch.nets.len(),
+                    out_p.display()
+                );
+            } else {
+                print!("{dsl}");
+            }
+            Ok(())
+        }
         "import-footprint" => {
             let opts = parse_opts(&args[2..], false)?;
             let spec = load_kicad_mod(&opts.file)?;
@@ -400,8 +484,9 @@ fn run() -> Result<(), String> {
                 for tr in &out.sim.transients {
                     println!("SPICE Transient ({} samples):", tr.time_s.len());
                     for (ch, st) in &tr.stats {
+                        let unit = if ch.starts_with("I(") || ch.starts_with("i(") { "A" } else { "V" };
                         println!(
-                            "  {ch:<10}: min={:+.3}V  max={:+.3}V  avg={:+.3}V  vpp={:.3}V  ripple={:.3}V",
+                            "  {ch:<10}: min={:+.3}{unit}  max={:+.3}{unit}  avg={:+.3}{unit}  vpp={:.3}{unit}  ripple={:.3}{unit}",
                             st.min, st.max, st.avg, st.vpp, st.ripple_vpp
                         );
                     }

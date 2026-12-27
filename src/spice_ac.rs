@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use crate::math::{Complex64, solve_linear_complex};
-use crate::spice::{AcResult, NoiseResult, SpiceElem, SpiceNetlist, diode_iv, ldo_reg_eval};
+use crate::spice::{AcResult, NoiseResult, SpiceElem, SpiceNetlist, diode_iv, ldo_reg_eval, vswitch_eval};
 
 const VT: f64 = 0.025_851_99;
 const GMIN: f64 = 1e-12;
@@ -233,6 +233,13 @@ fn assemble_ac_system(
                 c_stamp_y(&mut a, dim, *n_vcc, *n_cv, Complex64::new(1.0 / 5000.0, 0.0));
                 c_stamp_y(&mut a, dim, *n_cv, *n_gnd, Complex64::new(1.0 / 10_000.0, 0.0));
                 c_stamp_y(&mut a, dim, *n_out, *n_gnd, Complex64::new(1.0 / 1000.0, 0.0));
+            }
+            SpiceElem::VSwitch { n1, n2, n_cp, n_cn, r_on, r_off, v_th, v_hyst, .. } => {
+                let v_s = node_v(x_op, *n1) - node_v(x_op, *n2);
+                let v_c = node_v(x_op, *n_cp) - node_v(x_op, *n_cn);
+                let (g, dg_dvc) = vswitch_eval(v_c, *r_on, *r_off, *v_th, *v_hyst);
+                c_stamp_y(&mut a, dim, *n1, *n2, Complex64::new(g, 0.0));
+                c_stamp_vccs(&mut a, dim, *n1, *n2, *n_cp, *n_cn, Complex64::new(dg_dvc * v_s, 0.0));
             }
         }
     }

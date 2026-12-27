@@ -187,6 +187,19 @@ pub(crate) enum SpiceElem {
         n_dis: usize,
         n_vcc: usize,
     },
+    /// Smooth voltage-controlled switch (`R_on`, `R_off`, `V_th`, `V_hyst`) using log-conductance logistic transition.
+    VSwitch {
+        name: String,
+        part_idx: Option<usize>,
+        n1: usize,
+        n2: usize,
+        n_cp: usize,
+        n_cn: usize,
+        r_on: f64,
+        r_off: f64,
+        v_th: f64,
+        v_hyst: f64,
+    },
 }
 
 /// Real per-component electrical power and thermal estimation computed from DC OP.
@@ -377,6 +390,37 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
                 if let (Some(n1), Some(n2)) = (pin_node(p_idx, "1", &net_to_node), pin_node(p_idx, "2", &net_to_node)) {
                     let r = part.param("ron").unwrap_or(1e7);
                     elements.push(SpiceElem::Resistor { name: des, part_idx: Some(p_idx), n1, n2, r });
+                }
+            }
+            PartKind::VSwitch => {
+                if let (Some(n1), Some(n2), Some(n_cp)) = (
+                    pin_node(p_idx, "IN", &net_to_node),
+                    pin_node(p_idx, "OUT", &net_to_node),
+                    pin_node(p_idx, "CTRL_P", &net_to_node),
+                ) {
+                    let n_cn = pin_node(p_idx, "CTRL_N", &net_to_node).unwrap_or(0);
+                    let r_on = part.param("ron").or(part.param("r_on")).unwrap_or(0.05).max(1e-4);
+                    let r_off = part.param("roff").or(part.param("r_off")).unwrap_or(1e6).max(r_on * 10.0);
+                    let v_th = part.param("vth").or(part.param("v_th")).or(part.param("vt")).unwrap_or(2.5);
+                    let v_hyst = part
+                        .param("vhyst")
+                        .or(part.param("v_hyst"))
+                        .or(part.param("vh"))
+                        .unwrap_or(0.2)
+                        .abs()
+                        .max(0.04);
+                    elements.push(SpiceElem::VSwitch {
+                        name: des,
+                        part_idx: Some(p_idx),
+                        n1,
+                        n2,
+                        n_cp,
+                        n_cn,
+                        r_on,
+                        r_off,
+                        v_th,
+                        v_hyst,
+                    });
                 }
             }
             PartKind::Capacitor => {
@@ -891,6 +935,23 @@ pub(crate) fn smooth_pos(x: f64, k: f64) -> (f64, f64) {
     (val, deriv)
 }
 
+/// Evaluate smooth voltage-controlled switch conductance `g(v_c)` and derivative `dg/dv_c`.
+/// Uses C^infinity log-conductance logistic interpolation between `1/r_off` and `1/r_on`
+/// so Newton-Raphson converges quadratically without switching chatter.
+pub(crate) fn vswitch_eval(v_ctrl: f64, r_on: f64, r_off: f64, v_th: f64, v_hyst: f64) -> (f64, f64) {
+    let g_on = 1.0 / r_on.max(1e-4);
+    let g_off = 1.0 / r_off.max(r_on.max(1e-4) * 10.0);
+    let ln_on = g_on.ln();
+    let ln_off = g_off.ln();
+    let half_w = (v_hyst * 0.5).max(0.02);
+    let u = ((v_ctrl - v_th) / half_w).clamp(-35.0, 35.0);
+    let sig = 1.0 / (1.0 + (-u).exp());
+    let dsig_dv = sig * (1.0 - sig) / half_w;
+    let g = (ln_off + sig * (ln_on - ln_off)).exp();
+    let dg_dvc = g * (ln_on - ln_off) * dsig_dv;
+    (g, dg_dvc)
+}
+
 /// Evaluate LDO target voltage and derivatives wrt `v_in` and optional `v_en`.
 pub(crate) fn ldo_reg_eval(
     v_in: f64,
@@ -1168,6 +1229,15 @@ fn solve_nr_dc(
                     // Weak pull-down on OUT in DC OP
                     stamp_g(&mut a, dim, *n_out, *n_gnd, 1.0 / 1000.0);
                 }
+                SpiceElem::VSwitch { n1, n2, n_cp, n_cn, r_on, r_off, v_th, v_hyst, .. } => {
+                    let v_s = node_v(&x, *n1) - node_v(&x, *n2);
+                    let v_c = node_v(&x, *n_cp) - node_v(&x, *n_cn);
+                    let (g, dg_dvc) = vswitch_eval(v_c, *r_on, *r_off, *v_th, *v_hyst);
+                    let gm = dg_dvc * v_s;
+                    stamp_g(&mut a, dim, *n1, *n2, g);
+                    stamp_vccs(&mut a, dim, *n1, *n2, *n_cp, *n_cn, gm);
+                    stamp_rhs(&mut b, *n1, *n2, -gm * v_c);
+                }
             }
         }
 
@@ -1371,6 +1441,23 @@ fn build_op_result(circuit: &Circuit, netlist: &SpiceNetlist, x: &[f64], iterati
                     current_a: i_out + iq_eff,
                     voltage_drop_v: (v_in - v_out).abs(),
                     temp_rise_c: p * rtheta,
+                    max_power_w: part.spec.max_power_w,
+                });
+            }
+            SpiceElem::VSwitch { part_idx: Some(p_idx), n1, n2, n_cp, n_cn, r_on, r_off, v_th, v_hyst, .. } => {
+                let v_s = node_v(x, *n1) - node_v(x, *n2);
+                let v_c = node_v(x, *n_cp) - node_v(x, *n_cn);
+                let (g, _) = vswitch_eval(v_c, *r_on, *r_off, *v_th, *v_hyst);
+                let i = g * v_s;
+                let p = (v_s * i).abs();
+                let part = &circuit.parts[*p_idx];
+                total_power_w += p;
+                part_powers.push(PartPower {
+                    designator: part.designator.clone(),
+                    power_w: p,
+                    current_a: i.abs(),
+                    voltage_drop_v: v_s.abs(),
+                    temp_rise_c: p * part.spec.rtheta_ja,
                     max_power_w: part.spec.max_power_w,
                 });
             }

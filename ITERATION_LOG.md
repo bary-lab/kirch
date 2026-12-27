@@ -223,3 +223,17 @@
 - **浏览器 WASM32 编译兼容与 CI 门禁 (`src/pipeline.rs`, `.github/workflows/ci.yml`)**：
   - 为 `Timer` 增加 `#[cfg(not(target_arch = "wasm32"))]` 跨平台守卫，`RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown` 零告警通过并写入 GitHub Actions CI。
 - **验证状态**：**60/60** 全部测试 + `clippy --all-targets -- -D warnings` + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **819,552 B (800.3 KB <= 880 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.0` — 压控开关 `sw` + Buck DC-DC 开关电源仿真、原生 KiCad `.kicad_sch` 双向导入器与浏览器 WASM API
+- **平滑压控开关 `sw`、瞬态断点钳位与 Buck DC-DC 验证 (`src/library.rs`, `src/circuit.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/spice_tran.rs`, `src/plot.rs`, `examples/05_buck_dcdc_converter.kirch`)**：
+  - 在内置标准元件库扩充至 **43 种**，新增 4 脚压控开关 `sw`（`ron`/`roff`/`vth`/`vhyst`），采用 $C^\infty$ 对数电导 Logistic 平滑过渡与精确解析雅可比矩阵，杜绝开关抖动并在 DC/AC/Transient MNA 中均实现二次收敛。
+  - 在瞬态求解器新增 **SPICE 波形断点钳位**（`Waveform::next_breakpoint` 覆盖 `Pulse`/`Step`/`Pwl` 精确边沿）与支路电流探针 `I(L1)`（同步升级示波器卡片电流单位 `A`/`mA` 显示）。
+  - 新增 `examples/05_buck_dcdc_converter.kirch`（12V→5V 50kHz Buck DC-DC 开关电源），`release` 仅需 `6.44 ms` 完成 150 个开关周期瞬态仿真，稳态输出 `VOUT ≈ 5.01 V` 精确匹配 $D \cdot V_{\text{in}}$（误差 `< 5%`）、CCM 电感纹波精准匹配 $\Delta I_L = \frac{(V_{\text{in}}-V_{\text{out}})D}{f_{\text{sw}}L}$（误差 `< 8%`），全板 100.0% 布通、0 ERC、0 DRC；生成并嵌入 `docs/previews/buck_dcdc_waveform.png`。
+- **原生 KiCad `.kicad_sch` 双向导入器 (`src/kicad_sch.rs`, `src/kicad_mod.rs`, `src/export.rs`, `src/main.rs`)**：
+  - 复用 `kicad_mod` 零依赖 S-Expression 解析器实现完整 KiCad v7/v8/v9 `.kicad_sch` 导入（支持 `lib_symbols`、`symbol`、旋转/镜像引脚坐标变换、`wire`、`junction`、`label`/`global_label` 及 `power:*` 电源符号），通过并查集几何连接图提取完整网表并生成可直接编译的 `.kirch` DSL，新增 CLI `kirch import-kicad-sch <file.kicad_sch> [-o <out.kirch>] [--json]`。
+  - 同步升级 `generate_kicad_sch` 输出标准 `lib_symbols` 引脚与精准锚定的 `label`/`global_label`，`01_usbc_ldo` 14 元件 + 8 网络导出→再导入 100% 逐脚精确往返一致。
+- **浏览器 WASM 内存公共 API (`src/wasm_api.rs`)**：
+  - 暴露零文件 I/O、零外部依赖的 `compile_and_simulate_json`、`compile_and_render_svg`、`evaluate_dsl_json` 与 `import_kicad_sch_dsl`，通过 `RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown` 零告警验证。
+- **验证状态**：**63/63** 全部测试 + `clippy --all-targets -- -D warnings` + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **852,768 B (832.8 KB <= 920 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

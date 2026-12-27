@@ -1,20 +1,20 @@
 # `kirch` — 纯 Rust AI 原生全闭环硬件 EDA 引擎
 
-> **一个仅 `800 KB`、零第三方依赖、编译器级 `#![forbid(unsafe_code)]` 且支持 `wasm32-unknown-unknown` 编译的纯 Rust 单二进制文件**，一站打通：**层次化 `subckt` 电路 + 42 种封装（含 BGA-16/QFN-32）与原生 KiCad `.kicad_mod` 导入 → 真 MNA SPICE 仿真（DC/AC/瞬态/温漂/蒙特卡洛/噪声谱/FFT 失真/互感变压器 `K`/任意分段线性 `pwl`） → 2/4 层 PCB 自动布局、BGA 45° 狗骨扇出、蛇形等长、禁布区与泪滴 → IPC-2141 阻抗计算 → 工业级多拼板 V-Cut 拼版器（`kirch panel`）→ 一键打板 `fab_gerber.zip`、Gerber/Excellon/BOM/CPL、KiCad 工程、3D `.glb` 与零 CDN 交互式 HTML5 浏览器检查器**。
+> **一个仅 `833 KB`、零第三方依赖、编译器级 `#![forbid(unsafe_code)]` 且提供浏览器 `wasm32` 内存公共 API（`wasm_api`）的纯 Rust 单二进制文件**，一站打通：**层次化 `subckt` 电路 + 43 种封装（含压控开关 `sw`/BGA-16/QFN-32）与原生 KiCad `.kicad_mod` / `.kicad_sch` 双向导入 → 真 MNA SPICE 仿真（DC/AC/带断点钳位的开关电源瞬态/温漂/蒙特卡洛/噪声谱/FFT 失真/互感变压器 `K`/任意分段线性 `pwl`/Buck DC-DC） → 2/4 层 PCB 自动布局、BGA 45° 狗骨扇出、蛇形等长、禁布区与泪滴 → IPC-2141 阻抗计算 → 工业级多拼板 V-Cut 拼版器（`kirch panel`）→ 一键打板 `fab_gerber.zip`、Gerber/Excellon/BOM/CPL、KiCad 工程、3D `.glb` 与零 CDN 交互式 HTML5 浏览器检查器**。
 
 [English README](README.md) · [竞品深度调研 (COMPETITOR_ANALYSIS.md)](COMPETITOR_ANALYSIS.md) · [性能与精度基准报告 (BENCHMARK_REPORT.md)](BENCHMARK_REPORT.md) · [全版本迭代日志 (ITERATION_LOG.md)](ITERATION_LOG.md)
 
 ---
 
-## 实机渲染作品预览（100% 由 `kirch v2.4.0` 零依赖内置引擎生成）
+## 实机渲染作品预览（100% 由 `kirch v2.5.0` 零依赖内置引擎生成）
 
 | 4 层 ESP32-C3 IoT 节点（蓝油沉金 + `RF_ANTENNA` 禁布区 + 泪滴） | 2 层 RP2040 + BME280 开发板（绿油沉金 + USB 差分对） |
 | :---: | :---: |
 | ![ESP32-C3 4层PCB](docs/previews/esp32_4layer_pcb.png) | ![RP2040 2层PCB](docs/previews/rp2040_pcb_top.png) |
 
-| 二阶 Sallen-Key 1kHz 巴特沃斯波特图（`999.6 Hz @ -90.0°`） | 分层自动布线原理图（`Sallen-Key 1kHz Audio LPF`） |
+| 二阶 Sallen-Key 1kHz 巴特沃斯波特图（`999.6 Hz @ -90.0°`） | 12V→5V Buck DC-DC 开关电源示波器（`VOUT=5.01V`, `SW`, `I(L1)`） |
 | :---: | :---: |
-| ![Sallen-Key 波特图](docs/previews/sallen_key_bode.png) | ![Sallen-Key 原理图](docs/previews/sallen_key_schematic.png) |
+| ![Sallen-Key 波特图](docs/previews/sallen_key_bode.png) | ![Buck DC-DC 瞬态波形](docs/previews/buck_dcdc_waveform.png) |
 
 | SPICE `.noise` 噪声功率谱密度（`2.752 µVrms`, `SNR 111.2 dB`） | 工业 2×2 V-Cut 拼板（4 工艺定位孔 + 3 非对称 Mark 点） |
 | :---: | :---: |
@@ -24,9 +24,12 @@
 
 ## 核心特性与杀手级优势
 
-传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、高速信号完整性、自动布线、光学渲染和 3D/制造导出全部用纯 Rust 标准库从零实现，编译成 **703.1 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **320–354 毫秒内**一次性闭环验证电路“能不能通电、温漂容差稳不稳、阻抗等长达不达标、板子能不能直接打出来”。
+传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、高速信号完整性、自动布线、光学渲染和 3D/制造导出全部用纯 Rust 标准库从零实现，编译成 **832.8 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **255–342 毫秒内**一次性闭环验证电路“能不能通电、开关电源纹波稳不稳、阻抗等长达不达标、板子能不能直接打出来”。
 
-- **极致轻量化与工业级安全加固（v2.4.0）**：`release-lite` (`fat LTO + strip`) 仅 **`800.3 KB`**（严格低于 `<= 880 KB` 门槛），**0 外部 crate、编译器强制 `#![forbid(unsafe_code)]`、生产路径 0 `.unwrap()/.expect()`、`wasm32-unknown-unknown` 零告警编译**，全面覆盖 Linux / macOS / Windows 跨平台 CI 与 Release 自动化发布。
+- **压控开关 `sw` + Buck DC-DC 开关电源仿真 + 波形断点钳位（v2.5.0）**：实现 $C^\infty$ 对数电导 Logistic 平滑压控开关模型（`ron`/`roff`/`vth`/`vhyst`）及 SPICE 级 PWM/Step/PWL 精确断点钳位与电感电流探针 `I(L1)`；内置 `examples/05_buck_dcdc_converter.kirch`（12V→5V 50kHz Buck 变换器），稳态输出电压精准匹配 $D \cdot V_{\text{in}}$（误差 `< 5%`）、CCM 电感电流纹波精准匹配 $\Delta I_L = \frac{(V_{\text{in}}-V_{\text{out}})D}{f_{\text{sw}}L}$。
+- **原生 KiCad `.kicad_sch` 原理图双向导入器（`kirch import-kicad-sch`，v2.5.0）**：复用零依赖 S-Expression 解析器解析 KiCad v7/v8/v9 `.kicad_sch`（含 `lib_symbols`、`symbol`、`wire`、`junction`、`label`/`global_label` 及 `power:*` 电源符号），并查集几何提取完整网表并反译为可直接编译的 `.kirch` DSL，通过 14 器件全板导出→再导入 100% 往返一致验证。
+- **浏览器 WASM 内存公共 API（`src/wasm_api.rs`，v2.5.0）**：提供零文件 I/O、零外部依赖的 `compile_and_simulate_json`、`compile_and_render_svg`、`evaluate_dsl_json` 与 `import_kicad_sch_dsl` 接口，全面通过 `wasm32-unknown-unknown` 零告警编译验证。
+- **极致轻量化与工业级安全加固（v2.5.0）**：`release-lite` (`fat LTO + strip`) 仅 **`832.8 KB`**（严格低于 `<= 920 KB` 门槛），**0 外部 crate、编译器强制 `#![forbid(unsafe_code)]`、生产路径 0 `.unwrap()/.expect()`、`wasm32-unknown-unknown` 零告警编译**，全面覆盖 Linux / macOS / Windows 跨平台 CI 与 Release 自动化发布。
 - **电力电子互感变压器 `K` 与任意分段线性 `pwl` 激励（v2.4.0）**：在 AC 小信号与瞬态 MNA 中原生求解互感 $M = k\sqrt{L_1 L_2}$（`couple K1 L1 L2 k=0.98`），精确模拟升压/降压变压器与隔离电源（1:2 与 2:1 匝比误差 `< 1.5%`）；支持 `pwl((t0, v0), (t1, v1), ...)` 任意三角/梯形/自定义激励波形。
 - **工业多拼板 PCB 拼版器（`kirch panel`，v2.4.0）**：一键将任意单板平铺为 $M \times N$ 生产拼板，自动添加可配工艺边（默认 5 mm）、4 角落 2.0 mm NPTH 定位孔、3 颗非对称防呆光学 Mark 点（1.0 mm ENIG + 2.0 mm 开窗）及 V-Score 割线，直出拼板 Gerber/Excellon、倍增聚合 BOM、偏移坐标 CPL、高清 `panel_top.png` 与 `panel_fab_gerber.zip`。
 - **SPICE 瞬态 Radix-2 FFT 频谱失真分析（v2.3.0）**：内置零依赖 Cooley-Tukey Radix-2 FFT + Hann 窗函数与自适应瞬态均匀重采样，精准计算基频、**总谐波失真（THD % / dBc）**、**无杂散动态范围（SFDR dB）**与 **有效位数（ENOB）**，支持 DSL `fft probe(VOUT)` 与 `assert fft thd(VOUT) < 1%` 并直出 `fft_spectrum.png`（1.0V + 0.1V 三次谐波理论 `10.00% THD` 实测误差 `< 0.35%`）。
@@ -54,7 +57,7 @@
 
 ## 快速上手
 
-### 1. 编译超轻单二进制（`800 KB`）
+### 1. 编译超轻单二进制（`833 KB`）
 
 ```bash
 cargo build --profile release-lite
@@ -75,33 +78,38 @@ ls -lh target/release-lite/kirch
 
 # 作品 4：ESP32-C3 4 层 IoT 传感器节点（蓝油沉金 4 层板，含 RF 禁布区、90Ω USB 差分对、温漂与蒙特卡洛）
 ./target/release-lite/kirch build examples/04_esp32_4layer_iot.kirch -o out/04_esp32_4layer_iot --autofix
+
+# 作品 5：12V→5V Buck DC-DC 开关电源变换器（50kHz PWM、平滑压控开关 sw、肖特基续流与 I(L1) 纹波）
+./target/release-lite/kirch build examples/05_buck_dcdc_converter.kirch -o out/05_buck_dcdc --autofix
 ```
 
 ### 3. CLI 子命令一览
 
 ```bash
 kirch build  <file.kirch> [-o <dir>] [--autofix] [--html] [--fab-zip] [--json]  # 全闭环一键生成图纸、波形、PCB、3D GLB、HTML5 与打板 ZIP
-kirch sim    <file.kirch> [-o <dir>] [--json]                                   # 运行 SPICE（含温漂/蒙特卡洛/噪声谱/FFT 失真）
+kirch sim    <file.kirch> [-o <dir>] [--json]                                   # 运行 SPICE（含开关电源/温漂/蒙特卡洛/噪声谱/FFT 失真）
 kirch route  <file.kirch> [-o <dir>] [--json]                                   # 自动布局、BGA 扇出、等长、泪滴、铺铜并渲染 PCB
 kirch eval   <file.kirch> [--autofix] [--json]                                  # ERC + 精确 DRC + 热分析 + 信号完整性阻抗审计
 kirch export <file.kirch> [-o <dir>] [--autofix] [--fab-zip]                    # 导出 Gerber/Excellon/BOM/CPL/KiCad/GLB (+fab_gerber.zip)
 kirch panel  <file.kirch> [--cols 2] [--rows 2] [--rail 5mm] [--vscore] [-o <dir>] [--fab-zip]  # 工业多拼板 + V-Score + 定位孔 + Mark 点
 kirch import-footprint <file.kicad_mod> [--json]                                # 解析并检查原生 KiCad v6-v9 .kicad_mod 封装文件
-kirch bench                                                                     # 全套实测性能、合规率、GLB 校验与二进制体积基准
-kirch parts                                                                     # 列出全部 42 种内置标准元件（含 bga_16 / qfn_32）
+kirch import-kicad-sch <file.kicad_sch> [-o <out.kirch>] [--json]               # 导入原生 KiCad v7-v9 .kicad_sch 原理图为 .kirch DSL
+kirch bench                                                                     # 全套 5 工程实测性能、合规率、GLB 校验与二进制体积基准
+kirch parts                                                                     # 列出全部 43 种内置标准元件（含 sw / bga_16 / qfn_32）
 kirch mcp                                                                       # 启动 Slim 5 工具 MCP JSON-RPC 2.0 服务
 ```
 
 ---
 
-## 四大硬件作品端到端实测结果（`v2.3.0`）
+## 五大硬件作品端到端实测结果（`v2.5.0`）
 
 | 硬件作品 | 层数与阻焊 | SPICE 与高速 SI 核心指标 | 布通率 / 过孔 | ERC / DRC | Gerber & 3D GLB | 总耗时 (`release`) |
 | :--- | :---: | :--- | :---: | :---: | :---: | ---: |
-| **USB-C 5V→3.3V 低噪 LDO** | 2L 绿油沉金 | `V3V3=3.2986V`, `LED_A=1.9947V`, 106.5mW | 100.0% / 4 过孔 | **0 / 0** | **6/6 + GLB PASS** | **337 ms** |
-| **Sallen-Key 1kHz 音频滤波** | 2L 黑油沉金 | `fc=999.6Hz@-90.0°`, 噪声 `2.752µVrms` (`111.2dB SNR`) | 100.0% / 7 过孔 | **0 / 0** | **6/6 + GLB PASS** | **349 ms** |
+| **USB-C 5V→3.3V 低噪 LDO** | 2L 绿油沉金 | `V3V3=3.2986V`, `LED_A=1.9947V`, 106.5mW | 100.0% / 4 过孔 | **0 / 0** | **6/6 + GLB PASS** | **333 ms** |
+| **Sallen-Key 1kHz 音频滤波** | 2L 黑油沉金 | `fc=999.6Hz@-90.0°`, 噪声 `2.752µVrms` (`111.2dB SNR`) | 100.0% / 7 过孔 | **0 / 0** | **6/6 + GLB PASS** | **342 ms** |
 | **RP2040 + I2C 传感器开发板** | 2L 绿油沉金 | `V3V3=3.2977V`, `LED_A=2.0291V`, 106 处泪滴 | 100.0% / 21 过孔 | **0 / 0** | **6/6 + GLB PASS** | **325 ms** |
-| **ESP32-C3 4 层 IoT 节点** | 4L 蓝油沉金 | `Zdiff=97.6Ω`, USB skew `0.23mm`, RF 禁布区, Temp+MC | 100.0% / 19 过孔 | **0 / 0** | **8/8 + GLB PASS** | **297 ms** |
+| **ESP32-C3 4 层 IoT 节点** | 4L 蓝油沉金 | `Zdiff=97.6Ω`, USB skew `0.23mm`, RF 禁布区, Temp+MC | 100.0% / 19 过孔 | **0 / 0** | **8/8 + GLB PASS** | **296 ms** |
+| **12V→5V Buck DC-DC 开关电源** | 2L 绿油沉金 | `VOUT=5.012V`, `SW=-0.3..12.0V`, CCM `I(L1)=0.53A`, 50kHz | 100.0% / 2 过孔 | **0 / 0** | **6/6 + GLB PASS** | **255 ms** |
 
 ---
 
@@ -109,10 +117,11 @@ kirch mcp                                                                       
 
 ```bash
 RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings
+RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown
 RUSTFLAGS="-D warnings" cargo test
 ```
 
-全部 **60 项单元、SPICE 解析物理（含 `.noise`、Radix-2 FFT `THD`/`SFDR`/`ENOB`、互感变压器 `K` 与 `pwl`）、工业拼板 `kirch panel`、层次化 `subckt`、KiCad `.kicad_mod`、HTML5 检查器、纯 Rust PKZIP `--fab-zip`、BGA-16 狗骨扇出 + QFN-32、高速 SI/禁布区/泪滴/3D-GLB、畸形输入零崩溃、WASM32 编译及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
+全部 **63 项单元、SPICE 解析物理（含 Buck DC-DC 开关电源 `sw`、`.noise`、Radix-2 FFT `THD`/`SFDR`/`ENOB`、互感变压器 `K` 与 `pwl`）、原生 KiCad `.kicad_sch` 往返与外部 v8 导入、浏览器 `wasm_api` 内存调用、工业拼板 `kirch panel`、层次化 `subckt`、KiCad `.kicad_mod`、HTML5 检查器、纯 Rust PKZIP `--fab-zip`、BGA-16 狗骨扇出 + QFN-32、高速 SI/禁布区/泪滴/3D-GLB、畸形输入零崩溃及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
 
 ## 许可协议
 

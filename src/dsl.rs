@@ -1394,7 +1394,14 @@ impl Parser {
         let mut out = Vec::new();
         while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
             let (name, _, _) = self.expect_atom()?;
-            out.push(name);
+            if matches!(self.peek().kind, TokKind::LParen) {
+                self.bump();
+                let (inner, _, _) = self.expect_atom()?;
+                self.expect_tok(&TokKind::RParen)?;
+                out.push(format!("{name}({inner})"));
+            } else {
+                out.push(name);
+            }
             if matches!(self.peek().kind, TokKind::Comma) {
                 self.bump();
             } else {

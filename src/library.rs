@@ -25,6 +25,7 @@ pub enum PartKind {
     Connector,
     Crystal,
     Switch,
+    VSwitch,
 }
 
 impl PartKind {
@@ -36,7 +37,7 @@ impl PartKind {
     }
 
     pub fn is_ic_or_module(self) -> bool {
-        matches!(self, Self::OpAmp | Self::Timer555 | Self::Ldo | Self::Mcu | Self::Sensor)
+        matches!(self, Self::OpAmp | Self::Timer555 | Self::Ldo | Self::Mcu | Self::Sensor | Self::VSwitch)
     }
 }
 
@@ -555,7 +556,7 @@ pub fn lookup_component(raw_type: &str) -> Option<ComponentSpec> {
             ],
         },
 
-        // ---- Tactile Switch ----
+        // ---- Tactile Switch & Voltage-Controlled Switch ----
         "tact_sw" | "switch" | "button" => ComponentSpec {
             type_name: "tact_sw".to_string(),
             kind: PartKind::Switch,
@@ -570,6 +571,24 @@ pub fn lookup_component(raw_type: &str) -> Option<ComponentSpec> {
             pins: vec![
                 pin("1", "A", &["IN"], PinElecType::Passive, -2.8, 0.0, 1.2, 1.4, PadShape::RoundRect, None, SchSide::Left),
                 pin("2", "B", &["OUT"], PinElecType::Passive, 2.8, 0.0, 1.2, 1.4, PadShape::RoundRect, None, SchSide::Right),
+            ],
+        },
+        "sw" | "vsw" | "vswitch" | "switch_vc" => ComponentSpec {
+            type_name: "sw".to_string(),
+            kind: PartKind::VSwitch,
+            footprint_name: "SW_VC_4Pin_3.2x2.8mm".to_string(),
+            symbol: SymbolStyle::IcBox,
+            body_w: 3.2,
+            body_h: 2.8,
+            courtyard_w: 5.4,
+            courtyard_h: 4.2,
+            rtheta_ja: 90.0,
+            max_power_w: 1.5,
+            pins: vec![
+                pin("1", "IN", &["D", "A", "P", "S1", "POS"], PinElecType::Passive, -1.6, -0.75, 0.9, 0.6, PadShape::RoundRect, None, SchSide::Left),
+                pin("2", "OUT", &["S", "B", "N", "S2", "NEG"], PinElecType::Passive, 1.6, -0.75, 0.9, 0.6, PadShape::RoundRect, None, SchSide::Right),
+                pin("3", "CTRL_P", &["CTRL", "G", "GATE", "CP", "VP"], PinElecType::Input, -1.6, 0.75, 0.9, 0.6, PadShape::RoundRect, None, SchSide::Top),
+                pin("4", "CTRL_N", &["REF", "CN", "VN", "GND"], PinElecType::Input, 1.6, 0.75, 0.9, 0.6, PadShape::RoundRect, None, SchSide::Bottom),
             ],
         },
 
@@ -1045,6 +1064,7 @@ pub fn all_canonical_types() -> &'static [&'static str] {
         "ldo_sot23_5",
         "xtal_3225",
         "tact_sw",
+        "sw",
         "i2c_sensor_lga8",
         "rp2040_mod",
         "esp32_mod",

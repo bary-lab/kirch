@@ -94,7 +94,7 @@ fn classify_column(circuit: &Circuit, part_idx: usize) -> usize {
             }
         }
         PartKind::Fuse | PartKind::Schottky | PartKind::Diode | PartKind::Zener => 1,
-        PartKind::Ldo | PartKind::OpAmp | PartKind::Timer555 | PartKind::Mcu => 2,
+        PartKind::Ldo | PartKind::OpAmp | PartKind::Timer555 | PartKind::Mcu | PartKind::VSwitch => 2,
         PartKind::Npn | PartKind::Pnp | PartKind::Nmos | PartKind::Pmos => 2,
         PartKind::Sensor | PartKind::Led => 4,
         PartKind::Crystal | PartKind::Switch => 1,
@@ -124,7 +124,7 @@ fn classify_column(circuit: &Circuit, part_idx: usize) -> usize {
                             }
                             PartKind::Fuse | PartKind::Schottky => touches_left = true,
                             PartKind::Led | PartKind::Sensor => touches_right = true,
-                            PartKind::Ldo | PartKind::OpAmp | PartKind::Timer555 | PartKind::Mcu => {
+                            PartKind::Ldo | PartKind::OpAmp | PartKind::Timer555 | PartKind::Mcu | PartKind::VSwitch => {
                                 touches_core = true;
                             }
                             _ => {}

@@ -7,7 +7,7 @@ use crate::circuit::Circuit;
 use crate::math::{Complex64, fft_radix2, solve_linear_real};
 use crate::spice::{
     ChannelStats, FftResult, SpiceElem, SpiceNetlist, TransientResult, diode_iv, pnjlim,
-    stamp_ldo, stamp_opamp_dc,
+    stamp_ldo, stamp_opamp_dc, vswitch_eval,
 };
 
 const VT: f64 = 0.025_851_99;
@@ -222,6 +222,16 @@ pub(crate) fn run_transient_analysis(
         .map(|p| (p.clone(), Vec::with_capacity(512)))
         .collect();
 
+    let mut branch_lookup: BTreeMap<String, usize> = BTreeMap::new();
+    for elem in &netlist.elements {
+        match elem {
+            SpiceElem::Inductor { name, branch, .. } | SpiceElem::VSource { name, branch, .. } => {
+                branch_lookup.insert(name.to_ascii_uppercase(), *branch);
+            }
+            _ => {}
+        }
+    }
+
     let record_point = |t: f64,
                         x_cur: &[f64],
                         time_vec: &mut Vec<f64>,
@@ -229,7 +239,20 @@ pub(crate) fn run_transient_analysis(
         if t >= t_start - 1e-15 {
             time_vec.push(t);
             for p in &probe_nets {
-                let v = netlist.node_id(p).map(|nid| node_v(x_cur, nid)).unwrap_or(0.0);
+                let p_trim = p.trim();
+                let v = if (p_trim.starts_with("I(") || p_trim.starts_with("i(")) && p_trim.ends_with(')') {
+                    let inner = &p_trim[2..p_trim.len() - 1];
+                    branch_lookup
+                        .get(&inner.to_ascii_uppercase())
+                        .and_then(|&br| x_cur.get(netlist.num_nodes + br))
+                        .copied()
+                        .unwrap_or(0.0)
+                } else if (p_trim.starts_with("V(") || p_trim.starts_with("v(")) && p_trim.ends_with(')') {
+                    let inner = &p_trim[2..p_trim.len() - 1];
+                    netlist.node_id(inner).map(|nid| node_v(x_cur, nid)).unwrap_or(0.0)
+                } else {
+                    netlist.node_id(p_trim).map(|nid| node_v(x_cur, nid)).unwrap_or(0.0)
+                };
                 if let Some(vec) = trace_map.get_mut(p) {
                     vec.push(v);
                 }
@@ -242,12 +265,36 @@ pub(crate) fn run_transient_analysis(
 
     let mut h = (h_max * 0.5).max(h_min);
     let mut step_count = 0usize;
-    let max_steps = 25_000usize;
+    let max_steps = 40_000usize;
     // Use L-stable Backward Euler on initial UIC steps to prevent trapezoidal ringing on stiff capacitor steps
     let mut be_remaining: usize = if uic { 4 } else { 1 };
 
+    let next_bp = |t_cur: f64| -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for elem in &netlist.elements {
+            let wf = match elem {
+                SpiceElem::VSource { waveform, .. } | SpiceElem::ISource { waveform, .. } => waveform,
+                _ => continue,
+            };
+            if let Some(bp) = wf.next_breakpoint(t_cur) {
+                best = Some(match best {
+                    Some(cur) => cur.min(bp),
+                    None => bp,
+                });
+            }
+        }
+        best
+    };
+
     while t < t_stop - 1e-14 && step_count < max_steps {
         let mut h_try = h.min(t_stop - t);
+        let mut hit_bp = false;
+        if let Some(bp) = next_bp(t)
+            && bp < t + h_try - 1e-14
+        {
+            h_try = (bp - t).max(1e-12);
+            hit_bp = true;
+        }
         let mut accepted = false;
 
         for _retry in 0..10 {
@@ -263,6 +310,7 @@ pub(crate) fn run_transient_analysis(
                     // If a large jump happened on a non-minimum step, refine with smaller step & BE damping
                     if max_dv > 0.45 && h_try > h_min * 4.0 && (iters > 8 || use_trap) {
                         h_try *= 0.5;
+                        hit_bp = false;
                         be_remaining = be_remaining.max(2);
                         continue;
                     }
@@ -280,6 +328,10 @@ pub(crate) fn run_transient_analysis(
                         // Use Backward Euler right after digital latch transition to avoid ringing
                         be_remaining = 2;
                         h = (h_try * 0.5).max(h_min);
+                    } else if hit_bp {
+                        // Switch cleanly to 1-step Backward Euler right after hitting a waveform corner
+                        be_remaining = be_remaining.max(1);
+                        h = h.min(h_max);
                     } else {
                         be_remaining = be_remaining.saturating_sub(1);
                         if iters <= 4 && max_dv < 0.15 {
@@ -296,6 +348,7 @@ pub(crate) fn run_transient_analysis(
                 }
                 Err(_) => {
                     h_try *= 0.5;
+                    hit_bp = false;
                     be_remaining = be_remaining.max(2);
                     if h_try < h_min {
                         break;
@@ -584,6 +637,15 @@ fn solve_tran_step(
                     // Discharge open-collector transistor: ON (20 Ohm) when Q is LOW, OFF (10 MOhm) when Q is HIGH
                     let g_dis = if q_high { 1e-7 } else { 1.0 / 20.0 };
                     stamp_g(&mut a, dim, *n_dis, *n_gnd, g_dis);
+                }
+                SpiceElem::VSwitch { n1, n2, n_cp, n_cn, r_on, r_off, v_th, v_hyst, .. } => {
+                    let v_s = node_v(&x, *n1) - node_v(&x, *n2);
+                    let v_c = node_v(&x, *n_cp) - node_v(&x, *n_cn);
+                    let (g, dg_dvc) = vswitch_eval(v_c, *r_on, *r_off, *v_th, *v_hyst);
+                    let gm = dg_dvc * v_s;
+                    stamp_g(&mut a, dim, *n1, *n2, g);
+                    stamp_vccs(&mut a, dim, *n1, *n2, *n_cp, *n_cn, gm);
+                    stamp_rhs(&mut b, *n1, *n2, -gm * v_c);
                 }
             }
         }
