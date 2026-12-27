@@ -1,12 +1,15 @@
 //! Pure-Rust AC small-signal frequency-domain MNA solver (complex LU factorization + phase unwrapping).
 
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use crate::math::{Complex64, solve_linear_complex};
-use crate::spice::{AcResult, SpiceElem, SpiceNetlist, diode_iv, ldo_reg_eval};
+use crate::spice::{AcResult, NoiseResult, SpiceElem, SpiceNetlist, diode_iv, ldo_reg_eval};
 
 const VT: f64 = 0.025_851_99;
 const GMIN: f64 = 1e-12;
+const K_BOLTZMANN: f64 = 1.380_649e-23;
+const Q_ELECTRON: f64 = 1.602_176_634e-19;
 
 #[inline]
 fn node_v(x: &[f64], node: usize) -> f64 {
@@ -55,6 +58,181 @@ fn c_stamp_vccs(
     }
 }
 
+/// Assemble linearized small-signal MNA matrix `Y(j*omega)` and optional AC excitation RHS `b`.
+fn assemble_ac_system(
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    omega: f64,
+    input_source: Option<&str>,
+) -> (Vec<Complex64>, Vec<Complex64>, f64) {
+    let dim = netlist.dim();
+    let mut a = vec![Complex64::ZERO; dim * dim];
+    let mut b = vec![Complex64::ZERO; dim];
+
+    for n in 1..=netlist.num_nodes {
+        a[(n - 1) * dim + (n - 1)] += Complex64::new(GMIN, 0.0);
+    }
+
+    let mut ref_mag = 1.0_f64;
+
+    for elem in &netlist.elements {
+        match elem {
+            SpiceElem::Resistor { n1, n2, r, .. } => {
+                c_stamp_y(&mut a, dim, *n1, *n2, Complex64::new(1.0 / *r, 0.0));
+            }
+            SpiceElem::Capacitor { n1, n2, c, .. } => {
+                c_stamp_y(&mut a, dim, *n1, *n2, Complex64::new(0.0, omega * *c));
+            }
+            SpiceElem::Inductor { n1, n2, l, branch, .. } => {
+                let row = netlist.num_nodes + *branch;
+                if *n1 > 0 {
+                    a[(*n1 - 1) * dim + row] += Complex64::ONE;
+                    a[row * dim + (*n1 - 1)] += Complex64::ONE;
+                }
+                if *n2 > 0 {
+                    a[(*n2 - 1) * dim + row] -= Complex64::ONE;
+                    a[row * dim + (*n2 - 1)] -= Complex64::ONE;
+                }
+                a[row * dim + row] -= Complex64::new(1e-6, omega * *l);
+            }
+            SpiceElem::VSource { name, n_pos, n_neg, waveform, branch } => {
+                let row = netlist.num_nodes + *branch;
+                if *n_pos > 0 {
+                    a[(*n_pos - 1) * dim + row] += Complex64::ONE;
+                    a[row * dim + (*n_pos - 1)] += Complex64::ONE;
+                }
+                if *n_neg > 0 {
+                    a[(*n_neg - 1) * dim + row] -= Complex64::ONE;
+                    a[row * dim + (*n_neg - 1)] -= Complex64::ONE;
+                }
+                if let Some(inp) = input_source {
+                    let (mut mag, phase) = waveform.ac_phasor();
+                    if name.eq_ignore_ascii_case(inp) && mag == 0.0 {
+                        mag = 1.0;
+                    }
+                    if name.eq_ignore_ascii_case(inp) && mag > 0.0 {
+                        ref_mag = mag;
+                    }
+                    if mag > 0.0 {
+                        let rad = phase.to_radians();
+                        b[row] = Complex64::new(mag * rad.cos(), mag * rad.sin());
+                    }
+                }
+            }
+            SpiceElem::ISource { name, n_pos, n_neg, waveform } => {
+                if let Some(inp) = input_source {
+                    let (mut mag, phase) = waveform.ac_phasor();
+                    if name.eq_ignore_ascii_case(inp) && mag == 0.0 {
+                        mag = 1.0;
+                    }
+                    if mag > 0.0 {
+                        let rad = phase.to_radians();
+                        let val = Complex64::new(mag * rad.cos(), mag * rad.sin());
+                        if *n_pos > 0 {
+                            b[*n_pos - 1] -= val;
+                        }
+                        if *n_neg > 0 {
+                            b[*n_neg - 1] += val;
+                        }
+                    }
+                }
+            }
+            SpiceElem::Diode { n_a, n_k, is, n_id, vz, .. } => {
+                let vd = node_v(x_op, *n_a) - node_v(x_op, *n_k);
+                let (_, gd) = diode_iv(vd, *is, *n_id, *vz);
+                c_stamp_y(&mut a, dim, *n_a, *n_k, Complex64::new(gd, 0.0));
+            }
+            SpiceElem::Bjt { is_npn, n_c, n_b, n_e, is, bf, br, .. } => {
+                let sign = if *is_npn { 1.0 } else { -1.0 };
+                let vbe = sign * (node_v(x_op, *n_b) - node_v(x_op, *n_e));
+                let vbc = sign * (node_v(x_op, *n_b) - node_v(x_op, *n_c));
+                let gf = (*is / VT) * (vbe / VT).clamp(-80.0, 40.0).exp() + GMIN;
+                let gr = (*is / VT) * (vbc / VT).clamp(-80.0, 40.0).exp() + GMIN;
+                c_stamp_vccs(&mut a, dim, *n_c, *n_e, *n_b, *n_e, Complex64::new(gf, 0.0));
+                c_stamp_vccs(&mut a, dim, *n_c, *n_e, *n_b, *n_c, Complex64::new(-gr * (1.0 + 1.0 / *br), 0.0));
+                c_stamp_vccs(&mut a, dim, *n_b, *n_e, *n_b, *n_e, Complex64::new(gf / *bf, 0.0));
+                c_stamp_vccs(&mut a, dim, *n_b, *n_e, *n_b, *n_c, Complex64::new(gr / *br, 0.0));
+            }
+            SpiceElem::Mosfet { is_nmos, n_d, n_g, n_s, vth, kp, lambda, .. } => {
+                let sign = if *is_nmos { 1.0 } else { -1.0 };
+                let vds_raw = sign * (node_v(x_op, *n_d) - node_v(x_op, *n_s));
+                let (nd, ns) = if vds_raw >= 0.0 { (*n_d, *n_s) } else { (*n_s, *n_d) };
+                let vgs = sign * (node_v(x_op, *n_g) - node_v(x_op, ns));
+                let vds = sign * (node_v(x_op, nd) - node_v(x_op, ns));
+                let vov = vgs - vth.abs();
+                let (gm, gds) = if vov <= 0.0 {
+                    (0.0, GMIN)
+                } else if vds < vov {
+                    let mod_l = 1.0 + *lambda * vds;
+                    let gm = *kp * vds * mod_l;
+                    let gds = *kp * ((vov - vds) * mod_l + *lambda * (vov * vds - 0.5 * vds * vds)) + GMIN;
+                    (gm, gds)
+                } else {
+                    let mod_l = 1.0 + *lambda * vds;
+                    let gm = *kp * vov * mod_l;
+                    let gds = 0.5 * *kp * vov * vov * *lambda + GMIN;
+                    (gm, gds)
+                };
+                c_stamp_vccs(&mut a, dim, nd, ns, *n_g, ns, Complex64::new(gm, 0.0));
+                c_stamp_y(&mut a, dim, nd, ns, Complex64::new(gds, 0.0));
+            }
+            SpiceElem::OpAmp { n_inp, n_inm, n_out, n_vcc, n_vee, n_int, aol, gbw, r_out, .. } => {
+                c_stamp_y(&mut a, dim, *n_inp, *n_inm, Complex64::new(1e-7, 0.0));
+                let gm0 = 1e-3;
+                let g_int = gm0 / *aol;
+                let c_int = gm0 / (2.0 * PI * gbw.max(1e3));
+                c_stamp_vccs(&mut a, dim, 0, *n_int, *n_inp, *n_inm, Complex64::new(gm0, 0.0));
+                c_stamp_y(&mut a, dim, *n_int, 0, Complex64::new(g_int, omega * c_int));
+
+                let (v_hi, v_lo) = match (*n_vcc, *n_vee) {
+                    (Some(vc), Some(ve)) => {
+                        let hi = node_v(x_op, vc) - 0.1;
+                        let lo = node_v(x_op, ve) + 0.1;
+                        if hi > lo + 0.5 { (hi, lo) } else { (15.0, -15.0) }
+                    }
+                    (Some(vc), None) => {
+                        let hi = node_v(x_op, vc) - 0.1;
+                        if hi > 0.5 { (hi, 0.05) } else { (15.0, -15.0) }
+                    }
+                    _ => (15.0, -15.0),
+                };
+                let v_mid = 0.5 * (v_hi + v_lo);
+                let v_span = (0.5 * (v_hi - v_lo)).max(0.5);
+                let v_int = node_v(x_op, *n_int);
+                let th = ((v_int - v_mid) / v_span).clamp(-20.0, 20.0).tanh();
+                let dv_dvint = 1.0 - th * th;
+
+                let g_out = 1.0 / r_out.max(1.0);
+                c_stamp_y(&mut a, dim, *n_out, 0, Complex64::new(g_out, 0.0));
+                c_stamp_vccs(&mut a, dim, *n_out, 0, *n_int, 0, Complex64::new(-g_out * dv_dvint, 0.0));
+            }
+            SpiceElem::Ldo { n_in, n_out, n_gnd, n_en, v_ref, v_drop, iq, r_out, .. } => {
+                let v_in = node_v(x_op, *n_in) - node_v(x_op, *n_gnd);
+                let v_en = n_en.map(|ne| node_v(x_op, ne) - node_v(x_op, *n_gnd));
+                let (_, dvreg_dvin, dvreg_dven) = ldo_reg_eval(v_in, v_en, *v_ref, *v_drop);
+                let g_out = 1.0 / r_out.max(0.01);
+                c_stamp_y(&mut a, dim, *n_out, *n_gnd, Complex64::new(g_out, 0.0));
+                c_stamp_vccs(&mut a, dim, *n_out, *n_gnd, *n_in, *n_gnd, Complex64::new(-g_out * dvreg_dvin, 0.0));
+                if let Some(ne) = *n_en {
+                    c_stamp_vccs(&mut a, dim, *n_out, *n_gnd, ne, *n_gnd, Complex64::new(-g_out * dvreg_dven, 0.0));
+                }
+                let uq = (v_in / 0.5).clamp(-20.0, 20.0);
+                let thq = uq.tanh();
+                let diq_dvin = *iq * (1.0 - thq * thq) / 0.5;
+                c_stamp_vccs(&mut a, dim, *n_in, *n_gnd, *n_in, *n_gnd, Complex64::new(g_out * dvreg_dvin + diq_dvin, 0.0));
+                c_stamp_vccs(&mut a, dim, *n_in, *n_gnd, *n_out, *n_gnd, Complex64::new(-g_out, 0.0));
+            }
+            SpiceElem::Timer555 { n_gnd, n_out, n_cv, n_vcc, .. } => {
+                c_stamp_y(&mut a, dim, *n_vcc, *n_cv, Complex64::new(1.0 / 5000.0, 0.0));
+                c_stamp_y(&mut a, dim, *n_cv, *n_gnd, Complex64::new(1.0 / 10_000.0, 0.0));
+                c_stamp_y(&mut a, dim, *n_out, *n_gnd, Complex64::new(1.0 / 1000.0, 0.0));
+            }
+        }
+    }
+
+    (a, b, ref_mag)
+}
+
 /// Run logarithmic AC frequency sweep linearized around the DC operating point `x_op`.
 pub(crate) fn run_ac_analysis(
     netlist: &SpiceNetlist,
@@ -90,170 +268,7 @@ pub(crate) fn run_ac_analysis(
         let freq = 10.0_f64.powf(log_start + frac * (log_stop - log_start));
         let omega = 2.0 * PI * freq;
 
-        let mut a = vec![Complex64::ZERO; dim * dim];
-        let mut b = vec![Complex64::ZERO; dim];
-
-        for n in 1..=netlist.num_nodes {
-            a[(n - 1) * dim + (n - 1)] += Complex64::new(GMIN, 0.0);
-        }
-
-        let mut ref_mag = 1.0_f64;
-
-        for elem in &netlist.elements {
-            match elem {
-                SpiceElem::Resistor { n1, n2, r, .. } => {
-                    c_stamp_y(&mut a, dim, *n1, *n2, Complex64::new(1.0 / *r, 0.0));
-                }
-                SpiceElem::Capacitor { n1, n2, c, .. } => {
-                    c_stamp_y(&mut a, dim, *n1, *n2, Complex64::new(0.0, omega * *c));
-                }
-                SpiceElem::Inductor { n1, n2, l, branch, .. } => {
-                    let row = netlist.num_nodes + *branch;
-                    if *n1 > 0 {
-                        a[(*n1 - 1) * dim + row] += Complex64::ONE;
-                        a[row * dim + (*n1 - 1)] += Complex64::ONE;
-                    }
-                    if *n2 > 0 {
-                        a[(*n2 - 1) * dim + row] -= Complex64::ONE;
-                        a[row * dim + (*n2 - 1)] -= Complex64::ONE;
-                    }
-                    // V(n1) - V(n2) - (R_ser + j*omega*L)*I = 0
-                    a[row * dim + row] -= Complex64::new(1e-6, omega * *l);
-                }
-                SpiceElem::VSource { name, n_pos, n_neg, waveform, branch } => {
-                    let row = netlist.num_nodes + *branch;
-                    if *n_pos > 0 {
-                        a[(*n_pos - 1) * dim + row] += Complex64::ONE;
-                        a[row * dim + (*n_pos - 1)] += Complex64::ONE;
-                    }
-                    if *n_neg > 0 {
-                        a[(*n_neg - 1) * dim + row] -= Complex64::ONE;
-                        a[row * dim + (*n_neg - 1)] -= Complex64::ONE;
-                    }
-                    let (mut mag, phase) = waveform.ac_phasor();
-                    if name.eq_ignore_ascii_case(input_source) && mag == 0.0 {
-                        mag = 1.0;
-                    }
-                    if name.eq_ignore_ascii_case(input_source) && mag > 0.0 {
-                        ref_mag = mag;
-                    }
-                    if mag > 0.0 {
-                        let rad = phase.to_radians();
-                        b[row] = Complex64::new(mag * rad.cos(), mag * rad.sin());
-                    }
-                }
-                SpiceElem::ISource { name, n_pos, n_neg, waveform } => {
-                    let (mut mag, phase) = waveform.ac_phasor();
-                    if name.eq_ignore_ascii_case(input_source) && mag == 0.0 {
-                        mag = 1.0;
-                    }
-                    if mag > 0.0 {
-                        let rad = phase.to_radians();
-                        let val = Complex64::new(mag * rad.cos(), mag * rad.sin());
-                        if *n_pos > 0 {
-                            b[*n_pos - 1] -= val;
-                        }
-                        if *n_neg > 0 {
-                            b[*n_neg - 1] += val;
-                        }
-                    }
-                }
-                SpiceElem::Diode { n_a, n_k, is, n_id, vz, .. } => {
-                    let vd = node_v(x_op, *n_a) - node_v(x_op, *n_k);
-                    let (_, gd) = diode_iv(vd, *is, *n_id, *vz);
-                    c_stamp_y(&mut a, dim, *n_a, *n_k, Complex64::new(gd, 0.0));
-                }
-                SpiceElem::Bjt { is_npn, n_c, n_b, n_e, is, bf, br, .. } => {
-                    let sign = if *is_npn { 1.0 } else { -1.0 };
-                    let vbe = sign * (node_v(x_op, *n_b) - node_v(x_op, *n_e));
-                    let vbc = sign * (node_v(x_op, *n_b) - node_v(x_op, *n_c));
-                    let gf = (*is / VT) * (vbe / VT).clamp(-80.0, 40.0).exp() + GMIN;
-                    let gr = (*is / VT) * (vbc / VT).clamp(-80.0, 40.0).exp() + GMIN;
-                    c_stamp_vccs(&mut a, dim, *n_c, *n_e, *n_b, *n_e, Complex64::new(gf, 0.0));
-                    c_stamp_vccs(&mut a, dim, *n_c, *n_e, *n_b, *n_c, Complex64::new(-gr * (1.0 + 1.0 / *br), 0.0));
-                    c_stamp_vccs(&mut a, dim, *n_b, *n_e, *n_b, *n_e, Complex64::new(gf / *bf, 0.0));
-                    c_stamp_vccs(&mut a, dim, *n_b, *n_e, *n_b, *n_c, Complex64::new(gr / *br, 0.0));
-                }
-                SpiceElem::Mosfet { is_nmos, n_d, n_g, n_s, vth, kp, lambda, .. } => {
-                    let sign = if *is_nmos { 1.0 } else { -1.0 };
-                    let vds_raw = sign * (node_v(x_op, *n_d) - node_v(x_op, *n_s));
-                    let (nd, ns) = if vds_raw >= 0.0 { (*n_d, *n_s) } else { (*n_s, *n_d) };
-                    let vgs = sign * (node_v(x_op, *n_g) - node_v(x_op, ns));
-                    let vds = sign * (node_v(x_op, nd) - node_v(x_op, ns));
-                    let vov = vgs - vth.abs();
-                    let (gm, gds) = if vov <= 0.0 {
-                        (0.0, GMIN)
-                    } else if vds < vov {
-                        let mod_l = 1.0 + *lambda * vds;
-                        let gm = *kp * vds * mod_l;
-                        let gds = *kp * ((vov - vds) * mod_l + *lambda * (vov * vds - 0.5 * vds * vds)) + GMIN;
-                        (gm, gds)
-                    } else {
-                        let mod_l = 1.0 + *lambda * vds;
-                        let gm = *kp * vov * mod_l;
-                        let gds = 0.5 * *kp * vov * vov * *lambda + GMIN;
-                        (gm, gds)
-                    };
-                    c_stamp_vccs(&mut a, dim, nd, ns, *n_g, ns, Complex64::new(gm, 0.0));
-                    c_stamp_y(&mut a, dim, nd, ns, Complex64::new(gds, 0.0));
-                }
-                SpiceElem::OpAmp { n_inp, n_inm, n_out, n_vcc, n_vee, n_int, aol, gbw, r_out, .. } => {
-                    // Input impedance 10 MOhm
-                    c_stamp_y(&mut a, dim, *n_inp, *n_inm, Complex64::new(1e-7, 0.0));
-                    // Dominant single-pole gain stage: gm0 = 1e-3 S, R_int = aol/gm0, C_int = gm0/(2*pi*GBW)
-                    let gm0 = 1e-3;
-                    let g_int = gm0 / *aol;
-                    let c_int = gm0 / (2.0 * PI * gbw.max(1e3));
-                    c_stamp_vccs(&mut a, dim, 0, *n_int, *n_inp, *n_inm, Complex64::new(gm0, 0.0));
-                    c_stamp_y(&mut a, dim, *n_int, 0, Complex64::new(g_int, omega * c_int));
-
-                    // Small-signal slope of output tanh clamping at DC OP
-                    let (v_hi, v_lo) = match (*n_vcc, *n_vee) {
-                        (Some(vc), Some(ve)) => {
-                            let hi = node_v(x_op, vc) - 0.1;
-                            let lo = node_v(x_op, ve) + 0.1;
-                            if hi > lo + 0.5 { (hi, lo) } else { (15.0, -15.0) }
-                        }
-                        (Some(vc), None) => {
-                            let hi = node_v(x_op, vc) - 0.1;
-                            if hi > 0.5 { (hi, 0.05) } else { (15.0, -15.0) }
-                        }
-                        _ => (15.0, -15.0),
-                    };
-                    let v_mid = 0.5 * (v_hi + v_lo);
-                    let v_span = (0.5 * (v_hi - v_lo)).max(0.5);
-                    let v_int = node_v(x_op, *n_int);
-                    let th = ((v_int - v_mid) / v_span).clamp(-20.0, 20.0).tanh();
-                    let dv_dvint = 1.0 - th * th;
-
-                    let g_out = 1.0 / r_out.max(1.0);
-                    c_stamp_y(&mut a, dim, *n_out, 0, Complex64::new(g_out, 0.0));
-                    c_stamp_vccs(&mut a, dim, *n_out, 0, *n_int, 0, Complex64::new(-g_out * dv_dvint, 0.0));
-                }
-                SpiceElem::Ldo { n_in, n_out, n_gnd, n_en, v_ref, v_drop, iq, r_out, .. } => {
-                    let v_in = node_v(x_op, *n_in) - node_v(x_op, *n_gnd);
-                    let v_en = n_en.map(|ne| node_v(x_op, ne) - node_v(x_op, *n_gnd));
-                    let (_, dvreg_dvin, dvreg_dven) = ldo_reg_eval(v_in, v_en, *v_ref, *v_drop);
-                    let g_out = 1.0 / r_out.max(0.01);
-                    c_stamp_y(&mut a, dim, *n_out, *n_gnd, Complex64::new(g_out, 0.0));
-                    c_stamp_vccs(&mut a, dim, *n_out, *n_gnd, *n_in, *n_gnd, Complex64::new(-g_out * dvreg_dvin, 0.0));
-                    if let Some(ne) = *n_en {
-                        c_stamp_vccs(&mut a, dim, *n_out, *n_gnd, ne, *n_gnd, Complex64::new(-g_out * dvreg_dven, 0.0));
-                    }
-                    let uq = (v_in / 0.5).clamp(-20.0, 20.0);
-                    let thq = uq.tanh();
-                    let diq_dvin = *iq * (1.0 - thq * thq) / 0.5;
-                    c_stamp_vccs(&mut a, dim, *n_in, *n_gnd, *n_in, *n_gnd, Complex64::new(g_out * dvreg_dvin + diq_dvin, 0.0));
-                    c_stamp_vccs(&mut a, dim, *n_in, *n_gnd, *n_out, *n_gnd, Complex64::new(-g_out, 0.0));
-                }
-                SpiceElem::Timer555 { n_gnd, n_out, n_cv, n_vcc, .. } => {
-                    c_stamp_y(&mut a, dim, *n_vcc, *n_cv, Complex64::new(1.0 / 5000.0, 0.0));
-                    c_stamp_y(&mut a, dim, *n_cv, *n_gnd, Complex64::new(1.0 / 10_000.0, 0.0));
-                    c_stamp_y(&mut a, dim, *n_out, *n_gnd, Complex64::new(1.0 / 1000.0, 0.0));
-                }
-            }
-        }
-
+        let (a, b, ref_mag) = assemble_ac_system(netlist, x_op, omega, Some(input_source));
         let x_ac = solve_linear_complex(dim, &a, &b)?;
         let h = x_ac[out_node - 1] / Complex64::new(ref_mag, 0.0);
         let db = h.db();
@@ -309,6 +324,179 @@ pub(crate) fn run_ac_analysis(
         passband_db,
         cutoff_3db_hz,
         phase_at_cutoff_deg,
+    })
+}
+
+/// SPICE small-signal `.noise` spectral density analysis via adjoint MNA (`Y(jω)^T z = e_out`).
+/// Propagates Johnson-Nyquist resistor thermal noise (`4kTR`), diode/BJT shot noise (`2qI`),
+/// MOSFET channel thermal noise (`8/3 kT gm`), and OpAmp input-referred voltage/current + 1/f noise.
+pub(crate) fn run_noise_analysis(
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    f_start: f64,
+    f_stop: f64,
+    points: usize,
+    output_net: &str,
+    ref_signal_vrms: f64,
+) -> Result<NoiseResult, String> {
+    let dim = netlist.dim();
+    let Some(out_node) = netlist.node_id(output_net) else {
+        return Err(format!("Noise output net '{output_net}' not found"));
+    };
+    if out_node == 0 {
+        return Err("Noise output net cannot be GND".to_string());
+    }
+    if f_start <= 0.0 || f_stop <= f_start {
+        return Err(format!("invalid noise frequency range {f_start}..{f_stop} Hz"));
+    }
+
+    let pts = points.clamp(16, 2000);
+    let log_start = f_start.log10();
+    let log_stop = f_stop.log10();
+    let t_k = (netlist.temp_c + 273.15).max(50.0);
+    let four_kt = 4.0 * K_BOLTZMANN * t_k;
+
+    let mut freqs_hz = Vec::with_capacity(pts);
+    let mut psd_v2_hz = Vec::with_capacity(pts);
+    let mut spot_nv_rt_hz = Vec::with_capacity(pts);
+    let mut contrib_var: BTreeMap<String, f64> = BTreeMap::new();
+    let mut prev_contrib: BTreeMap<String, f64> = BTreeMap::new();
+
+    let z_diff_sq = |z: &[Complex64], n1: usize, n2: usize| -> f64 {
+        let z1 = if n1 == 0 { Complex64::ZERO } else { z[n1 - 1] };
+        let z2 = if n2 == 0 { Complex64::ZERO } else { z[n2 - 1] };
+        (z1 - z2).norm_sq()
+    };
+
+    for k in 0..pts {
+        let frac = (k as f64) / ((pts - 1) as f64);
+        let freq = 10.0_f64.powf(log_start + frac * (log_stop - log_start));
+        let omega = 2.0 * PI * freq;
+
+        let (a, _, _) = assemble_ac_system(netlist, x_op, omega, None);
+        // Transpose A -> A^T for adjoint transimpedance vector z
+        let mut a_t = vec![Complex64::ZERO; dim * dim];
+        for r in 0..dim {
+            for c in 0..dim {
+                a_t[c * dim + r] = a[r * dim + c];
+            }
+        }
+        let mut e_out = vec![Complex64::ZERO; dim];
+        e_out[out_node - 1] = Complex64::ONE;
+        let z = solve_linear_complex(dim, &a_t, &e_out)?;
+
+        let mut total_s_v = 0.0_f64;
+        let mut step_contrib: BTreeMap<String, f64> = BTreeMap::new();
+
+        for elem in &netlist.elements {
+            let (name, sv_contrib) = match elem {
+                SpiceElem::Resistor { name, n1, n2, r, .. } => {
+                    let s_i = four_kt / (*r).max(1e-6);
+                    (name.as_str(), s_i * z_diff_sq(&z, *n1, *n2))
+                }
+                SpiceElem::Diode { name, n_a, n_k, is, n_id, vz, .. } => {
+                    let vd = node_v(x_op, *n_a) - node_v(x_op, *n_k);
+                    let (id, _) = diode_iv(vd, *is, *n_id, *vz);
+                    let s_i = 2.0 * Q_ELECTRON * id.abs();
+                    (name.as_str(), s_i * z_diff_sq(&z, *n_a, *n_k))
+                }
+                SpiceElem::Bjt { name, is_npn, n_c, n_b, n_e, is, bf, br, .. } => {
+                    let sign = if *is_npn { 1.0 } else { -1.0 };
+                    let vbe = sign * (node_v(x_op, *n_b) - node_v(x_op, *n_e));
+                    let vbc = sign * (node_v(x_op, *n_b) - node_v(x_op, *n_c));
+                    let ifwd = *is * ((vbe / VT).clamp(-80.0, 40.0).exp() - 1.0);
+                    let irev = *is * ((vbc / VT).clamp(-80.0, 40.0).exp() - 1.0);
+                    let ic = (ifwd - irev * (1.0 + 1.0 / *br)).abs();
+                    let ib = (ifwd / *bf + irev / *br).abs();
+                    let s_ic = 2.0 * Q_ELECTRON * ic * z_diff_sq(&z, *n_c, *n_e);
+                    let s_ib = 2.0 * Q_ELECTRON * ib * z_diff_sq(&z, *n_b, *n_e);
+                    (name.as_str(), s_ic + s_ib)
+                }
+                SpiceElem::Mosfet { name, is_nmos, n_d, n_g, n_s, vth, kp, lambda, .. } => {
+                    let sign = if *is_nmos { 1.0 } else { -1.0 };
+                    let vds_raw = sign * (node_v(x_op, *n_d) - node_v(x_op, *n_s));
+                    let (nd, ns) = if vds_raw >= 0.0 { (*n_d, *n_s) } else { (*n_s, *n_d) };
+                    let vgs = sign * (node_v(x_op, *n_g) - node_v(x_op, ns));
+                    let vds = sign * (node_v(x_op, nd) - node_v(x_op, ns));
+                    let vov = vgs - vth.abs();
+                    let gm = if vov <= 0.0 {
+                        0.0
+                    } else if vds < vov {
+                        *kp * vds * (1.0 + *lambda * vds)
+                    } else {
+                        *kp * vov * (1.0 + *lambda * vds)
+                    };
+                    let s_id = (2.0 / 3.0) * four_kt * gm;
+                    (name.as_str(), s_id * z_diff_sq(&z, nd, ns))
+                }
+                SpiceElem::OpAmp { name, n_inp, n_inm, n_out, n_int, r_out, en_v_rt_hz, in_a_rt_hz, fc_noise_hz, .. } => {
+                    let gm0 = 1e-3;
+                    let flicker = if *fc_noise_hz > 0.0 { 1.0 + *fc_noise_hz / freq } else { 1.0 };
+                    // Input-referred voltage noise -> equivalent current gm0 * en into internal gain node
+                    let s_en = (gm0 * *en_v_rt_hz).powi(2) * flicker * z_diff_sq(&z, 0, *n_int);
+                    // Input-referred current noise on INP and INM
+                    let s_in = (*in_a_rt_hz).powi(2) * flicker
+                        * (z_diff_sq(&z, *n_inp, 0) + z_diff_sq(&z, *n_inm, 0));
+                    // Output resistance thermal noise
+                    let s_ro = (four_kt / r_out.max(1.0)) * z_diff_sq(&z, *n_out, 0);
+                    (name.as_str(), s_en + s_in + s_ro)
+                }
+                _ => continue,
+            };
+
+            if sv_contrib > 0.0 {
+                total_s_v += sv_contrib;
+                *step_contrib.entry(name.to_string()).or_insert(0.0) += sv_contrib;
+            }
+        }
+
+        if k > 0 {
+            let df = freq - freqs_hz[k - 1];
+            for (name, &sv) in &step_contrib {
+                let prev_sv = prev_contrib.get(name).copied().unwrap_or(sv);
+                *contrib_var.entry(name.clone()).or_insert(0.0) += 0.5 * (prev_sv + sv) * df;
+            }
+        }
+        prev_contrib = step_contrib;
+
+        freqs_hz.push(freq);
+        psd_v2_hz.push(total_s_v);
+        spot_nv_rt_hz.push(total_s_v.max(0.0).sqrt() * 1e9);
+    }
+
+    // Trapezoidal integration of output voltage PSD over linear frequency
+    let mut total_var = 0.0_f64;
+    for i in 1..freqs_hz.len() {
+        let df = freqs_hz[i] - freqs_hz[i - 1];
+        total_var += 0.5 * (psd_v2_hz[i - 1] + psd_v2_hz[i]) * df;
+    }
+    let total_rms_v = total_var.max(0.0).sqrt();
+    let total_rms_uv = total_rms_v * 1e6;
+    let ref_v = ref_signal_vrms.max(1e-9);
+    let snr_db = 20.0 * (ref_v / total_rms_v.max(1e-18)).log10();
+    let peak_spot_nv_rt_hz = spot_nv_rt_hz.iter().copied().fold(0.0_f64, f64::max);
+
+    let mut top_contributors: Vec<(String, f64)> = if total_var > 1e-30 {
+        contrib_var
+            .into_iter()
+            .map(|(k, v)| (k, (v / total_var) * 100.0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    top_contributors.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    top_contributors.truncate(6);
+
+    Ok(NoiseResult {
+        output_net: output_net.to_string(),
+        freqs_hz,
+        spot_nv_rt_hz,
+        total_rms_v,
+        total_rms_uv,
+        snr_db,
+        ref_signal_vrms: ref_v,
+        peak_spot_nv_rt_hz,
+        top_contributors,
     })
 }
 

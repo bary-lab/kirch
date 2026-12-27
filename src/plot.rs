@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::canvas::{Canvas, Color, TextAlign};
 use crate::math::format_eng;
-use crate::spice::{AcResult, DcSweepResult, TransientResult};
+use crate::spice::{AcResult, DcSweepResult, NoiseResult, TransientResult};
 
 const BG_OUTER: Color = Color::rgb(10, 15, 24);
 const BG_PLOT: Color = Color::rgb(15, 22, 36);
@@ -594,6 +594,158 @@ pub fn render_dc_sweep_png(title: &str, dc: &DcSweepResult, path: &Path) -> Resu
 
     c.draw_text(&format!("Sweep {} (V)", dc.source_name), px + pw * 0.5, py + ph + 40.0, 13.5, 1.4, TEXT_MUTED, TextAlign::Center);
     c.draw_text_rotated("Node Voltage (V)", 24.0, py + ph * 0.5, 13.0, 1.4, TEXT_MUTED, TextAlign::Center, -90.0);
+
+    c.save_png(path)
+}
+
+/// Render dark-theme log-log SPICE Noise Spectral Density (`nV/sqrt(Hz)` vs `Hz`) PNG plot.
+pub fn render_noise_png(
+    title: &str,
+    noise: &NoiseResult,
+    path: &Path,
+) -> Result<(), String> {
+    let w = 1400u32;
+    let h = 820u32;
+    let mut c = Canvas::new(w, h, BG_OUTER);
+
+    c.fill_rect(0.0, 0.0, w as f32, 62.0, BG_CARD);
+    c.draw_line(0.0, 62.0, w as f32, 62.0, 1.5, BORDER_COL);
+    c.fill_rounded_rect(22.0, 16.0, 186.0, 30.0, 6.0, Color::rgb(96, 36, 128));
+    c.draw_text("KIRCH NOISE", 115.0, 24.0, 13.5, 1.8, TEXT_PRIMARY, TextAlign::Center);
+    c.draw_text(
+        &format!("{title}  —  Output Noise PSD V({})", noise.output_net),
+        226.0,
+        22.0,
+        16.0,
+        1.6,
+        TEXT_PRIMARY,
+        TextAlign::Left,
+    );
+
+    let badge = format!(
+        "RMS = {:.3} uVrms  |  SNR = {:.1} dB",
+        noise.total_rms_uv, noise.snr_db
+    );
+    let bw = Canvas::measure_text(&badge, 13.0) + 28.0;
+    let bx = (w as f32) - bw - 26.0;
+    c.fill_rounded_rect(bx, 16.0, bw, 30.0, 6.0, BG_CARD);
+    c.stroke_rounded_rect(bx, 16.0, bw, 30.0, 6.0, 1.2, CH_COLORS[2]);
+    c.draw_text(&badge, bx + bw * 0.5, 24.0, 13.0, 1.5, CH_COLORS[2], TextAlign::Center);
+
+    if noise.freqs_hz.len() < 2 {
+        return c.save_png(path);
+    }
+
+    let px = 114.0_f32;
+    let py = 86.0_f32;
+    let pw = (w as f32) - px - 46.0;
+    let ph = (h as f32) - py - 132.0;
+
+    c.fill_rounded_rect(px, py, pw, ph, 6.0, BG_PLOT);
+    c.stroke_rounded_rect(px, py, pw, ph, 6.0, 1.5, BORDER_COL);
+
+    let log_f0 = noise.freqs_hz[0].max(1e-3).log10();
+    let Some(&last_f) = noise.freqs_hz.last() else {
+        return c.save_png(path);
+    };
+    let log_f1 = last_f.max(1e-3).log10();
+
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    for &nv in &noise.spot_nv_rt_hz {
+        if nv.is_finite() && nv > 0.0 {
+            let l = nv.log10();
+            y_min = y_min.min(l);
+            y_max = y_max.max(l);
+        }
+    }
+    if !y_min.is_finite() || !y_max.is_finite() {
+        y_min = -1.0;
+        y_max = 2.0;
+    }
+    let ly_lo = (y_min - 0.25).floor();
+    let ly_hi = (y_max + 0.25).ceil().max(ly_lo + 1.0);
+
+    let map_f = |f: f64| -> f32 {
+        px + (((f.max(1e-3).log10() - log_f0) / (log_f1 - log_f0).max(1e-9)) as f32) * pw
+    };
+    let map_y = |nv: f64| -> f32 {
+        let l = nv.max(10.0_f64.powf(ly_lo)).log10().clamp(ly_lo, ly_hi);
+        py + ph - (((l - ly_lo) / (ly_hi - ly_lo).max(1e-6)) as f32) * ph
+    };
+
+    for dec in (log_f0.floor() as i32)..=(log_f1.ceil() as i32) {
+        let base = 10.0_f64.powi(dec);
+        for m in 1..=9 {
+            let f = base * (m as f64);
+            let lf = f.log10();
+            if lf < log_f0 - 1e-6 || lf > log_f1 + 1e-6 {
+                continue;
+            }
+            let sx = map_f(f);
+            let col = if m == 1 { GRID_MAJOR } else { GRID_MINOR };
+            c.draw_line(sx, py + 1.0, sx, py + ph - 1.0, 1.0, col);
+            if m == 1 {
+                c.draw_text(&format_eng(f, "Hz"), sx, py + ph + 14.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Center);
+            }
+        }
+    }
+
+    for dec in (ly_lo as i32)..=(ly_hi as i32) {
+        let v = 10.0_f64.powi(dec);
+        let sy = map_y(v);
+        c.draw_line(px + 1.0, sy, px + pw - 1.0, sy, 1.0, GRID_MAJOR);
+        let lbl = if v >= 1.0 { format!("{v:.0}") } else { format!("{v:.2}") };
+        c.draw_text(&lbl, px - 12.0, sy - 6.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Right);
+    }
+
+    let col = Color::rgb(198, 120, 255);
+    for i in 1..noise.freqs_hz.len() {
+        let x0 = map_f(noise.freqs_hz[i - 1]);
+        let y0 = map_y(noise.spot_nv_rt_hz[i - 1]);
+        let x1 = map_f(noise.freqs_hz[i]);
+        let y1 = map_y(noise.spot_nv_rt_hz[i]);
+        c.draw_line(x0, y0, x1, y1, 5.5, col.with_alpha(55));
+    }
+    for i in 1..noise.freqs_hz.len() {
+        let x0 = map_f(noise.freqs_hz[i - 1]);
+        let y0 = map_y(noise.spot_nv_rt_hz[i - 1]);
+        let x1 = map_f(noise.freqs_hz[i]);
+        let y1 = map_y(noise.spot_nv_rt_hz[i]);
+        c.draw_line(x0, y0, x1, y1, 2.4, col);
+    }
+
+    c.draw_text("Noise Density (nV/rtHz, Log)", px + 14.0, py + 12.0, 12.5, 1.4, col, TextAlign::Left);
+    c.draw_text(
+        "Frequency (Hz, Log Scale)",
+        px + pw * 0.5,
+        py + ph + 38.0,
+        13.0,
+        1.4,
+        TEXT_MUTED,
+        TextAlign::Center,
+    );
+
+    let contrib_str: String = noise
+        .top_contributors
+        .iter()
+        .take(4)
+        .map(|(n, pct)| format!("{n}: {pct:.1}%"))
+        .collect::<Vec<_>>()
+        .join("   |   ");
+    if !contrib_str.is_empty() {
+        c.fill_rounded_rect(px, (h as f32) - 52.0, pw, 32.0, 6.0, BG_CARD);
+        c.stroke_rounded_rect(px, (h as f32) - 52.0, pw, 32.0, 6.0, 1.0, BORDER_COL);
+        c.draw_text(
+            &format!("Top Noise Contributors:   {contrib_str}"),
+            px + 16.0,
+            (h as f32) - 42.0,
+            12.5,
+            1.3,
+            TEXT_PRIMARY,
+            TextAlign::Left,
+        );
+    }
 
     c.save_png(path)
 }

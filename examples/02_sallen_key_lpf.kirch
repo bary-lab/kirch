@@ -46,6 +46,7 @@ sim {
   supply VIN = twotone(amp1=1.0V, f1=400Hz, amp2=0.6V, f2=15kHz)
   op
   ac 10Hz..100kHz pts 240 input(V_VIN) output(VOUT)
+  noise 10Hz..100kHz pts 120 output(VOUT) ref(1V)
   tran 0s..6ms step 10us probe(VIN, VOUT)
   assert ac fc(VOUT) in 990Hz..1010Hz
 }

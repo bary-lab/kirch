@@ -331,12 +331,20 @@ pub enum AnalysisSpec {
         seed: u64,
         probes: Vec<String>,
     },
+    Noise {
+        f_start: f64,
+        f_stop: f64,
+        points: usize,
+        output_net: String,
+        ref_signal_vrms: f64,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum SimAssertion {
     OpVoltageRange { net: String, min_v: f64, max_v: f64 },
     AcCutoffRange { net: String, min_hz: f64, max_hz: f64 },
+    NoiseRmsRange { net: String, min_v: f64, max_v: f64 },
 }
 
 #[derive(Debug, Clone, Default)]

@@ -5,12 +5,13 @@ use std::time::Instant;
 
 use crate::check::{Diagnostic, EvalReport, evaluate_hardware};
 use crate::circuit::Circuit;
-use crate::dsl::parse_kirch;
+use crate::dsl::parse_kirch_with_base_dir;
 use crate::export::{ExportManifest, export_all_manufacturing};
+use crate::html_viewer::export_html_viewer;
 use crate::json::Json;
 use crate::pcb::{PcbBoard, auto_place_pcb};
 use crate::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
-use crate::plot::{render_bode_png, render_dc_sweep_png, render_transient_png};
+use crate::plot::{render_bode_png, render_dc_sweep_png, render_noise_png, render_transient_png};
 use crate::router::route_pcb;
 use crate::schematic::{SchematicLayout, layout_schematic, render_schematic_png, render_schematic_svg};
 use crate::si::SignalIntegrityReport;
@@ -33,8 +34,10 @@ pub struct BuildArtifacts {
     pub transient_pngs: Vec<PathBuf>,
     pub bode_pngs: Vec<PathBuf>,
     pub dc_pngs: Vec<PathBuf>,
+    pub noise_pngs: Vec<PathBuf>,
     pub pcb_top_png: PathBuf,
     pub pcb_bottom_png: PathBuf,
+    pub html_viewer: Option<PathBuf>,
     pub export: ExportManifest,
 }
 
@@ -51,13 +54,24 @@ pub struct BuildOutcome {
 
 /// Run the full closed-loop EDA pipeline from `.kirch` DSL text to verified manufacturing artifacts.
 pub fn run_full_build(src: &str, out_dir: &Path, autofix: bool) -> Result<BuildOutcome, String> {
+    run_full_build_ex(src, None, out_dir, autofix, false)
+}
+
+/// Extended full-build entrypoint supporting relative `.kicad_mod` resolution and optional `--html` viewer generation.
+pub fn run_full_build_ex(
+    src: &str,
+    base_dir: Option<&Path>,
+    out_dir: &Path,
+    autofix: bool,
+    emit_html: bool,
+) -> Result<BuildOutcome, String> {
     let t_total = Instant::now();
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create output directory {}: {e}", out_dir.display()))?;
 
     // 1. Compile DSL & Schematic layout
     let t0 = Instant::now();
-    let circuit = parse_kirch(src)?;
+    let circuit = parse_kirch_with_base_dir(src, base_dir)?;
     let schematic = layout_schematic(&circuit);
     let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -118,15 +132,34 @@ pub fn run_full_build(src: &str, out_dir: &Path, autofix: bool) -> Result<BuildO
         dc_pngs.push(p);
     }
 
+    let mut noise_pngs = Vec::new();
+    for (i, ns) in sim.noise.iter().enumerate() {
+        let name = if i == 0 {
+            "noise_psd.png".to_string()
+        } else {
+            format!("noise_psd_{}.png", i + 1)
+        };
+        let p = out_dir.join(name);
+        render_noise_png(&circuit.board.name, ns, &p)?;
+        noise_pngs.push(p);
+    }
+
     let pcb_top_png = out_dir.join("pcb_top.png");
     let pcb_bottom_png = out_dir.join("pcb_bottom.png");
     render_pcb_png(&circuit, &board, PcbViewSide::Top, &pcb_top_png)?;
     render_pcb_png(&circuit, &board, PcbViewSide::Bottom, &pcb_bottom_png)?;
     let render_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
-    // 5. Industrial Manufacturing & Native KiCad Export
+    // 5. Industrial Manufacturing, Native KiCad, 3D GLB & Optional Single-File HTML5 Viewer
     let t4 = Instant::now();
     let export = export_all_manufacturing(&circuit, &schematic, &board, out_dir)?;
+    let html_viewer = if emit_html {
+        let hp = out_dir.join("board_viewer.html");
+        export_html_viewer(&circuit, &schematic, &board, &sim, &eval, &hp)?;
+        Some(hp)
+    } else {
+        None
+    };
     let export_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -143,8 +176,10 @@ pub fn run_full_build(src: &str, out_dir: &Path, autofix: bool) -> Result<BuildO
             transient_pngs,
             bode_pngs,
             dc_pngs,
+            noise_pngs,
             pcb_top_png,
             pcb_bottom_png,
+            html_viewer,
             export,
         },
         timings: PipelineTimings {
@@ -391,12 +426,37 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let noise_json: Vec<Json> = sim
+        .noise
+        .iter()
+        .map(|n| {
+            let contribs: Vec<Json> = n
+                .top_contributors
+                .iter()
+                .map(|(name, pct)| {
+                    Json::obj(vec![
+                        ("part", Json::str_val(name)),
+                        ("pct", Json::Number((pct * 100.0).round() / 100.0)),
+                    ])
+                })
+                .collect();
+            Json::obj(vec![
+                ("output_net", Json::str_val(&n.output_net)),
+                ("total_rms_uv", Json::Number((n.total_rms_uv * 1000.0).round() / 1000.0)),
+                ("snr_db", Json::Number((n.snr_db * 100.0).round() / 100.0)),
+                ("peak_spot_nv_rt_hz", Json::Number((n.peak_spot_nv_rt_hz * 1000.0).round() / 1000.0)),
+                ("top_contributors", Json::Array(contribs)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
         ("transient", Json::Array(tran_json)),
         ("temp_sweeps", Json::Array(temp_sweeps)),
         ("monte_carlo", Json::Array(monte_carlo)),
+        ("noise", Json::Array(noise_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }
@@ -451,6 +511,14 @@ pub fn outcome_to_json(out: &BuildOutcome) -> Json {
                 ("kicad_sch", Json::str_val(out.artifacts.export.kicad_sch.display().to_string())),
                 ("kicad_pcb", Json::str_val(out.artifacts.export.kicad_pcb.display().to_string())),
                 ("model_3d_glb", Json::str_val(out.artifacts.export.model_3d_glb.display().to_string())),
+                (
+                    "html_viewer",
+                    out.artifacts
+                        .html_viewer
+                        .as_ref()
+                        .map(|p| Json::str_val(p.display().to_string()))
+                        .unwrap_or(Json::Null),
+                ),
                 (
                     "gerbers",
                     Json::Array(

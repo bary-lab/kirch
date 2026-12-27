@@ -180,3 +180,19 @@
   - 全面清理非测试代码路径中的 `.unwrap()` / `.expect()`，为 JSON 解析器增加 128 层递归深度防护、为 MCP 增加 16 MiB `Content-Length` 防护，新增 `tests/v21_features.rs` 畸形输入/模糊健壮性与新特性集成测试。
   - 生成 4 张高清水印级作品预览图至 `docs/previews/`（合计仅 **700 KB** << 2 MB）并嵌入中英文双语 README。
 - **验证状态**：**45/45** 全部单元、物理、高速 SI、3D GLB、健壮性与 MCP 集成测试 100% 通过；`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零告警；`release-lite` 体积 **719,936 B (703.1 KB < 850 KB)**，0 外部依赖，0 `unsafe`。
+
+---
+
+### `v2.2.0` — SPICE `.noise` 伴随噪声谱分析、层次化 `subckt`、原生 KiCad `.kicad_mod` 导入、单文件 HTML5 浏览器与三平台自动化发布
+- **SPICE `.noise` 小信号噪声谱密度分析 (`src/spice_ac.rs`, `src/spice.rs`, `src/plot.rs`)**：
+  - 抽取统一小信号线性化矩阵组装并实现伴随矩阵 $Y(j\omega)^T z = e_{\text{out}}$ 噪声传播引擎，精确建模电阻 Johnson-Nyquist 热噪声（$4k_B T R$）、二极管/BJT 散粒噪声（$2qI$）、MOSFET 沟道热噪声（$\frac{8}{3}k_B T g_m$）及运放输入等效电压/电流与 $1/f$ 闪烁噪声。
+  - 计算各频点点噪声（$\text{nV}/\sqrt{\text{Hz}}$）、积分总有效值噪声（$\mu\text{V}_{\text{rms}}$）、信噪比 SNR (dB) 与 Top 贡献源占比，并新增双对数噪声谱密度图 `noise_psd.png`（实测精确符合 $\sqrt{4k_B T R B}$ 与 RC $\sqrt{k_B T / C}$ 解析定理，误差 `< 1.5%`）。
+- **层次化可复用 `subckt` / `module` 子电路 (`src/dsl.rs`)**：
+  - 支持 `subckt name(PORTS...) { parts {...} nets {...} }` 与 `use INST: name(PORT=NET, ...)`（支持最多 8 层嵌套），自动以确定性前缀展平（如 `S1_R1`, `S1_C1`）并隔离内部私有网络。
+- **原生 KiCad `.kicad_mod` 封装导入器 (`src/kicad_mod.rs`, `src/dsl.rs`, `src/main.rs`)**：
+  - 零依赖 S-Expression 解析器支持导入真实 KiCad v6/v7/v8/v9 `.kicad_mod` 封装（SMD/THT/NPTH 焊盘、旋转、钻孔、丝印边框与 Courtyard），同时打通 DSL `footprint("custom.kicad_mod")` 与 CLI `kirch import-footprint <file.kicad_mod> [--json]`。
+- **零 CDN 单文件交互式 HTML5 检查器 (`src/html_viewer.rs`)**：
+  - `kirch build ... --html` 直出离线单文件 `board_viewer.html`（~53 KB），内置 PCB 多层矢量图层开关、悬停/点击网络高亮、缩放平移、内嵌原理图 SVG、交互式 Bode/Noise 画布与 BOM/SI/DRC 体检面板。
+- **Windows 跨平台 CI 与自动 Release 工作流 (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**：
+  - 全面排查跨平台路径拼装并在 CI 中加入 `windows-latest`（Linux + macOS + Windows 三平台全测）；新增 `release.yml` 在 `v*` tag 推送时自动编译 `macos-arm64` / `linux-x86_64` / `windows-x86_64` `release-lite` 二进制、生成 `SHA256SUMS.txt` 并发布至 GitHub Releases。
+- **验证状态**：**52/52** 全部测试 + `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 全绿；`release-lite` 体积 **786,256 B (767.8 KB <= 850 KB)**；0 外部依赖，0 `unsafe`。

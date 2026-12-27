@@ -6,19 +6,20 @@ use std::path::PathBuf;
 use std::process;
 
 use kirch::check::evaluate_hardware;
-use kirch::dsl::parse_kirch;
+use kirch::dsl::parse_kirch_with_base_dir;
 use kirch::export::{
     export_all_manufacturing, validate_excellon_syntax, validate_gerber_syntax, validate_sexpr_balanced,
 };
 use kirch::export_3d::validate_glb_syntax;
 use kirch::json::Json;
+use kirch::kicad_mod::load_kicad_mod;
 use kirch::library::{all_canonical_types, lookup_component};
 use kirch::math::format_eng;
 use kirch::mcp::run_mcp_stdio;
 use kirch::pcb::auto_place_pcb;
 use kirch::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
-use kirch::pipeline::{diag_to_json, outcome_to_json, run_full_build, si_to_json, sim_to_json};
-use kirch::plot::{render_bode_png, render_dc_sweep_png, render_transient_png};
+use kirch::pipeline::{diag_to_json, outcome_to_json, run_full_build, run_full_build_ex, si_to_json, sim_to_json};
+use kirch::plot::{render_bode_png, render_dc_sweep_png, render_noise_png, render_transient_png};
 use kirch::router::route_pcb;
 use kirch::schematic::layout_schematic;
 use kirch::spice::run_all_simulations;
@@ -28,15 +29,16 @@ fn print_usage() {
         "kirch v{} — Pure-Rust AI-Native Closed-Loop Hardware EDA Engine
 
 USAGE:
-  kirch build  <file.kirch> [-o <dir>] [--autofix] [--json]   Full closed-loop build (Sch + SPICE + PCB + Eval + Gerber/KiCad)
-  kirch sim    <file.kirch> [-o <dir>] [--json]               Run MNA SPICE simulation (DC/AC/Transient) & render plots
-  kirch route  <file.kirch> [-o <dir>] [--json]               Auto-place, route, pour GND, silkscreen & render PCB PNGs
-  kirch eval   <file.kirch> [-o <dir>] [--autofix] [--json]   Run ERC + DRC + Thermal power audit (optional --autofix)
-  kirch export <file.kirch> [-o <dir>] [--autofix]            Export RS-274X Gerber, Excellon .drl, BOM/CPL, KiCad files
-  kirch mcp                                                   Start Slim 5-tool MCP JSON-RPC 2.0 stdio server
-  kirch bench  <file1.kirch> [file2.kirch ...]                Benchmark simulation, routing, Gerber compliance & binary size
-  kirch parts                                                 List built-in standard components and IPC-7351 footprints
-  kirch --version                                             Print version",
+  kirch build  <file.kirch> [-o <dir>] [--autofix] [--html] [--json]   Full closed-loop build (Sch + SPICE + PCB + Eval + Gerber/KiCad/GLB)
+  kirch sim    <file.kirch> [-o <dir>] [--json]                        Run MNA SPICE simulation (DC/AC/Tran/Temp/MC/Noise) & render plots
+  kirch route  <file.kirch> [-o <dir>] [--json]                        Auto-place, route, pour GND, silkscreen & render PCB PNGs
+  kirch eval   <file.kirch> [-o <dir>] [--autofix] [--json]            Run ERC + DRC + Thermal + SI audit (optional --autofix)
+  kirch export <file.kirch> [-o <dir>] [--autofix]                     Export RS-274X Gerber, Excellon .drl, BOM/CPL, KiCad, 3D GLB
+  kirch import-footprint <file.kicad_mod> [--json]                     Parse & inspect a native KiCad v6/v7/v8/v9 .kicad_mod footprint
+  kirch mcp                                                            Start Slim 5-tool MCP JSON-RPC 2.0 stdio server
+  kirch bench  <file1.kirch> [file2.kirch ...]                         Benchmark simulation, routing, Gerber/GLB compliance & binary size
+  kirch parts                                                          List built-in standard components and IPC-7351 footprints
+  kirch --version                                                      Print version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -45,6 +47,7 @@ struct CliOpts {
     file: PathBuf,
     out_dir: PathBuf,
     autofix: bool,
+    html: bool,
     json: bool,
 }
 
@@ -52,6 +55,7 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
     let mut file: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut autofix = default_autofix;
+    let mut html = false;
     let mut json = false;
 
     let mut i = 0;
@@ -66,6 +70,7 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
             }
             "--autofix" => autofix = true,
             "--no-autofix" => autofix = false,
+            "--html" => html = true,
             "--json" => json = true,
             other if !other.starts_with('-') => {
                 file = Some(PathBuf::from(other));
@@ -75,7 +80,7 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
         i += 1;
     }
 
-    let file = file.ok_or_else(|| "missing input .kirch file".to_string())?;
+    let file = file.ok_or_else(|| "missing input file".to_string())?;
     let out_dir = out_dir.unwrap_or_else(|| {
         let stem = file
             .file_stem()
@@ -87,6 +92,7 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
         file,
         out_dir,
         autofix,
+        html,
         json,
     })
 }
@@ -187,11 +193,53 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        "import-footprint" => {
+            let opts = parse_opts(&args[2..], false)?;
+            let spec = load_kicad_mod(&opts.file)?;
+            if opts.json {
+                let pins: Vec<Json> = spec
+                    .pins
+                    .iter()
+                    .map(|p| {
+                        Json::obj(vec![
+                            ("number", Json::str_val(&p.number)),
+                            ("x_mm", Json::Number(p.pad_x)),
+                            ("y_mm", Json::Number(p.pad_y)),
+                            ("w_mm", Json::Number(p.pad_w)),
+                            ("h_mm", Json::Number(p.pad_h)),
+                            ("drill_mm", p.drill.map(Json::Number).unwrap_or(Json::Null)),
+                        ])
+                    })
+                    .collect();
+                let j = Json::obj(vec![
+                    ("footprint", Json::str_val(&spec.footprint_name)),
+                    ("body_mm", Json::Array(vec![Json::Number(spec.body_w), Json::Number(spec.body_h)])),
+                    (
+                        "courtyard_mm",
+                        Json::Array(vec![Json::Number(spec.courtyard_w), Json::Number(spec.courtyard_h)]),
+                    ),
+                    ("pin_count", Json::Number(spec.pins.len() as f64)),
+                    ("pins", Json::Array(pins)),
+                ]);
+                println!("{}", j.to_pretty_string());
+            } else {
+                println!(
+                    "Imported KiCad footprint '{}' | body {:.2}x{:.2}mm | courtyard {:.2}x{:.2}mm | {} pads",
+                    spec.footprint_name,
+                    spec.body_w,
+                    spec.body_h,
+                    spec.courtyard_w,
+                    spec.courtyard_h,
+                    spec.pins.len()
+                );
+            }
+            Ok(())
+        }
         "build" => {
             let opts = parse_opts(&args[2..], true)?;
             let src = fs::read_to_string(&opts.file)
                 .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let out = run_full_build(&src, &opts.out_dir, opts.autofix)?;
+            let out = run_full_build_ex(&src, opts.file.parent(), &opts.out_dir, opts.autofix, opts.html)?;
             if opts.json {
                 println!("{}", outcome_to_json(&out).to_pretty_string());
             } else {
@@ -237,6 +285,12 @@ fn run() -> Result<(), String> {
                             st.min, st.max, st.avg, st.vpp, st.ripple_vpp
                         );
                     }
+                }
+                for ns in &out.sim.noise {
+                    println!(
+                        "SPICE Noise ({}): total = {:.3} uVrms | SNR = {:.1} dB | peak = {:.2} nV/rtHz",
+                        ns.output_net, ns.total_rms_uv, ns.snr_db, ns.peak_spot_nv_rt_hz
+                    );
                 }
                 for a in &out.sim.assertions {
                     println!(
@@ -308,7 +362,7 @@ fn run() -> Result<(), String> {
             let opts = parse_opts(&args[2..], false)?;
             let src = fs::read_to_string(&opts.file)
                 .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let circuit = parse_kirch(&src)?;
+            let circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
             let rep = run_all_simulations(&circuit)?;
             fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir: {e}"))?;
             for (i, tr) in rep.transients.iter().enumerate() {
@@ -335,6 +389,14 @@ fn run() -> Result<(), String> {
                 });
                 render_dc_sweep_png(&circuit.board.name, dc, &p)?;
             }
+            for (i, ns) in rep.noise.iter().enumerate() {
+                let p = opts.out_dir.join(if i == 0 {
+                    "noise_psd.png".to_string()
+                } else {
+                    format!("noise_psd_{}.png", i + 1)
+                });
+                render_noise_png(&circuit.board.name, ns, &p)?;
+            }
             if opts.json {
                 println!("{}", sim_to_json(&rep).to_pretty_string());
             } else {
@@ -346,7 +408,7 @@ fn run() -> Result<(), String> {
             let opts = parse_opts(&args[2..], false)?;
             let src = fs::read_to_string(&opts.file)
                 .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let circuit = parse_kirch(&src)?;
+            let circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
             fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir: {e}"))?;
             let mut board = auto_place_pcb(&circuit, 0);
             route_pcb(&circuit, &mut board, 8);
@@ -368,7 +430,7 @@ fn run() -> Result<(), String> {
             let opts = parse_opts(&args[2..], false)?;
             let src = fs::read_to_string(&opts.file)
                 .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let circuit = parse_kirch(&src)?;
+            let circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
             let mut board = auto_place_pcb(&circuit, 0);
             route_pcb(&circuit, &mut board, 8);
             generate_copper_pours(&circuit, &mut board);
@@ -415,7 +477,7 @@ fn run() -> Result<(), String> {
             let opts = parse_opts(&args[2..], true)?;
             let src = fs::read_to_string(&opts.file)
                 .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let circuit = parse_kirch(&src)?;
+            let circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
             let sch = layout_schematic(&circuit);
             let mut board = auto_place_pcb(&circuit, 0);
             route_pcb(&circuit, &mut board, 8);

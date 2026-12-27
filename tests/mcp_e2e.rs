@@ -12,7 +12,7 @@ fn test_mcp_stdio_all_five_tools_closed_loop() {
     let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mcp_stdio_e2e");
     let _ = std::fs::remove_dir_all(&out_dir);
 
-    let out_s = out_dir.display().to_string();
+    let dir_s = |sub: &str| out_dir.join(sub).display().to_string();
     let requests = vec![
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.to_string(),
@@ -28,7 +28,7 @@ fn test_mcp_stdio_all_five_tools_closed_loop() {
                         "arguments",
                         Json::obj(vec![
                             ("file", Json::str_val("examples/02_sallen_key_lpf.kirch")),
-                            ("out_dir", Json::str_val(format!("{out_s}/compile"))),
+                            ("out_dir", Json::str_val(dir_s("compile"))),
                         ]),
                     ),
                 ]),
@@ -47,7 +47,7 @@ fn test_mcp_stdio_all_five_tools_closed_loop() {
                         "arguments",
                         Json::obj(vec![
                             ("file", Json::str_val("examples/02_sallen_key_lpf.kirch")),
-                            ("out_dir", Json::str_val(format!("{out_s}/sim"))),
+                            ("out_dir", Json::str_val(dir_s("sim"))),
                         ]),
                     ),
                 ]),
@@ -66,7 +66,7 @@ fn test_mcp_stdio_all_five_tools_closed_loop() {
                         "arguments",
                         Json::obj(vec![
                             ("file", Json::str_val("examples/01_usbc_ldo.kirch")),
-                            ("out_dir", Json::str_val(format!("{out_s}/route"))),
+                            ("out_dir", Json::str_val(dir_s("route"))),
                         ]),
                     ),
                 ]),
@@ -85,7 +85,7 @@ fn test_mcp_stdio_all_five_tools_closed_loop() {
                         "arguments",
                         Json::obj(vec![
                             ("file", Json::str_val("examples/01_usbc_ldo.kirch")),
-                            ("out_dir", Json::str_val(format!("{out_s}/eval"))),
+                            ("out_dir", Json::str_val(dir_s("eval"))),
                             ("autofix", Json::Bool(true)),
                         ]),
                     ),
@@ -105,7 +105,7 @@ fn test_mcp_stdio_all_five_tools_closed_loop() {
                         "arguments",
                         Json::obj(vec![
                             ("file", Json::str_val("examples/01_usbc_ldo.kirch")),
-                            ("out_dir", Json::str_val(format!("{out_s}/export"))),
+                            ("out_dir", Json::str_val(dir_s("export"))),
                             ("autofix", Json::Bool(true)),
                         ]),
                     ),
@@ -158,9 +158,9 @@ fn test_mcp_stdio_all_five_tools_closed_loop() {
         );
     }
 
-    // Confirm export produced real Gerber & KiCad artifacts on disk
-    assert!(out_dir.join("export/schematic.png").exists());
-    assert!(out_dir.join("export/pcb_top.png").exists());
-    assert!(out_dir.join("export/gerber").exists());
-    assert!(out_dir.join("export/kicad").exists());
+    // Confirm export produced real Gerber & KiCad artifacts on disk (Windows-safe Path joins)
+    assert!(out_dir.join("export").join("schematic.png").exists());
+    assert!(out_dir.join("export").join("pcb_top.png").exists());
+    assert!(out_dir.join("export").join("gerber").exists());
+    assert!(out_dir.join("export").join("kicad").exists());
 }

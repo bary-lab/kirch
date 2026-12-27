@@ -145,6 +145,12 @@ pub(crate) enum SpiceElem {
         aol: f64,
         gbw: f64,
         r_out: f64,
+        /// Input-referred voltage noise density (V/sqrt(Hz), default 8 nV/sqrt(Hz)).
+        en_v_rt_hz: f64,
+        /// Input-referred current noise density (A/sqrt(Hz), default 1 fA/sqrt(Hz)).
+        in_a_rt_hz: f64,
+        /// 1/f flicker noise corner frequency (Hz, default 10 Hz).
+        fc_noise_hz: f64,
     },
     /// Physical LDO macromodel with smooth dropout, quiescent current, and input-output current conservation.
     Ldo {
@@ -263,6 +269,24 @@ pub struct MonteCarloResult {
     pub assertions_total: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct NoiseResult {
+    pub output_net: String,
+    pub freqs_hz: Vec<f64>,
+    /// Output voltage noise spectral density in `nV/sqrt(Hz)`.
+    pub spot_nv_rt_hz: Vec<f64>,
+    /// Integrated total RMS output noise in `V_rms`.
+    pub total_rms_v: f64,
+    /// Integrated total RMS output noise in `uV_rms`.
+    pub total_rms_uv: f64,
+    /// Signal-to-noise ratio in dB relative to `ref_signal_vrms`.
+    pub snr_db: f64,
+    pub ref_signal_vrms: f64,
+    pub peak_spot_nv_rt_hz: f64,
+    /// Top noise contributors sorted descending: `(designator, pct_of_total_variance)`.
+    pub top_contributors: Vec<(String, f64)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -271,6 +295,7 @@ pub struct SimReport {
     pub transients: Vec<TransientResult>,
     pub temp_sweeps: Vec<TempSweepResult>,
     pub monte_carlo: Vec<MonteCarloResult>,
+    pub noise: Vec<NoiseResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -464,6 +489,9 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
                         aol: part.param("aol").unwrap_or(1e5),
                         gbw: part.param("gbw").unwrap_or(3e6),
                         r_out: part.param("rout").unwrap_or(50.0),
+                        en_v_rt_hz: part.param("en").unwrap_or(8e-9),
+                        in_a_rt_hz: part.param("in_noise").unwrap_or(1e-15),
+                        fc_noise_hz: part.param("fc_noise").unwrap_or(10.0),
                     });
                 }
             }
@@ -1453,6 +1481,24 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 let mc = run_monte_carlo(circuit, &netlist, &x_op, *runs, *tol_override, *seed, probes)?;
                 report.monte_carlo.push(mc);
             }
+            AnalysisSpec::Noise {
+                f_start,
+                f_stop,
+                points,
+                output_net,
+                ref_signal_vrms,
+            } => {
+                let res = crate::spice_ac::run_noise_analysis(
+                    &netlist,
+                    &x_op,
+                    *f_start,
+                    *f_stop,
+                    *points,
+                    output_net,
+                    *ref_signal_vrms,
+                )?;
+                report.noise.push(res);
+            }
         }
     }
 
@@ -1487,6 +1533,20 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 let passed = actual.is_finite() && actual >= *min_hz && actual <= *max_hz;
                 report.assertions.push(AssertionOutcome {
                     description: format!("ac fc({net}) in [{min_hz}Hz..{max_hz}Hz]"),
+                    passed,
+                    actual,
+                });
+            }
+            SimAssertion::NoiseRmsRange { net, min_v, max_v } => {
+                let actual = report
+                    .noise
+                    .iter()
+                    .find(|n| n.output_net.eq_ignore_ascii_case(net))
+                    .map(|n| n.total_rms_v)
+                    .unwrap_or(f64::NAN);
+                let passed = actual.is_finite() && actual >= *min_v && actual <= *max_v;
+                report.assertions.push(AssertionOutcome {
+                    description: format!("noise rms({net}) in [{min_v}V..{max_v}V]"),
                     passed,
                     actual,
                 });
@@ -1673,6 +1733,7 @@ fn run_monte_carlo(
                 SimAssertion::AcCutoffRange { min_hz, max_hz, .. } => {
                     run_ac_fc.is_some_and(|f| f >= *min_hz && f <= *max_hz)
                 }
+                SimAssertion::NoiseRmsRange { .. } => true,
             };
             if ok {
                 assertions_passed += 1;

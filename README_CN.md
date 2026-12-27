@@ -1,12 +1,12 @@
 # `kirch` — 纯 Rust AI 原生全闭环硬件 EDA 引擎
 
-> **一个仅 `703 KB`、零第三方依赖、零 `unsafe` 的纯 Rust 单二进制文件**，一站打通：**声明式电路原理图 → 真 MNA SPICE 仿真（DC/AC/瞬态/温漂/蒙特卡洛） → 2/4 层 PCB 自动布局、45° 蛇形等长布线、禁布区与泪滴过渡 → IPC-2141 / Hammerstad-Jensen 特征阻抗计算 → GND 铺铜与丝印避让 → ERC/DRC 体检自修复 → 直出送厂 Gerber/Excellon/BOM/CPL、原生 KiCad 工程与 3D `.glb` 装配模型**。
+> **一个仅 `768 KB`、零第三方依赖、零 `unsafe` 的纯 Rust 单二进制文件**，一站打通：**层次化 `subckt` 声明式电路 + 原生 KiCad `.kicad_mod` 封装导入 → 真 MNA SPICE 仿真（DC/AC/瞬态/温漂/蒙特卡洛/噪声谱密度 `.noise`） → 2/4 层 PCB 自动布局、45° 蛇形等长布线、禁布区与泪滴过渡 → IPC-2141 / Hammerstad-Jensen 特征阻抗计算 → GND 铺铜与丝印避让 → ERC/DRC 体检自修复 → 直出送厂 Gerber/Excellon/BOM/CPL、原生 KiCad 工程、3D `.glb` 装配模型与单文件交互式 HTML5 浏览器检查器**。
 
 [English README](README.md) · [竞品深度调研 (COMPETITOR_ANALYSIS.md)](COMPETITOR_ANALYSIS.md) · [性能与精度基准报告 (BENCHMARK_REPORT.md)](BENCHMARK_REPORT.md) · [全版本迭代日志 (ITERATION_LOG.md)](ITERATION_LOG.md)
 
 ---
 
-## 实机渲染作品预览（100% 由 `kirch v2.1.0` 零依赖内置引擎生成）
+## 实机渲染作品预览（100% 由 `kirch v2.2.0` 零依赖内置引擎生成）
 
 | 4 层 ESP32-C3 IoT 节点（蓝油沉金 + `RF_ANTENNA` 禁布区 + 泪滴） | 2 层 RP2040 + BME280 开发板（绿油沉金 + USB 差分对） |
 | :---: | :---: |
@@ -16,13 +16,24 @@
 | :---: | :---: |
 | ![Sallen-Key 波特图](docs/previews/sallen_key_bode.png) | ![Sallen-Key 原理图](docs/previews/sallen_key_schematic.png) |
 
+| SPICE `.noise` 噪声功率谱密度（`2.752 µVrms`, `SNR 111.2 dB`） |
+| :---: |
+| ![Sallen-Key 噪声谱密度](docs/previews/sallen_key_noise.png) |
+
 ---
 
 ## 核心特性与杀手级优势
 
 传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、高速信号完整性、自动布线、光学渲染和 3D/制造导出全部用纯 Rust 标准库从零实现，编译成 **703.1 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **320–354 毫秒内**一次性闭环验证电路“能不能通电、温漂容差稳不稳、阻抗等长达不达标、板子能不能直接打出来”。
 
-- **极致轻量化零外部依赖**：`release-lite` (`fat LTO + strip`) 仅 **`703.1 KB`**（远低于 `< 850 KB` 紧凑门槛），**0 外部 crate、0 `unsafe`**。
+- **极致轻量化零外部依赖**：`release-lite` (`fat LTO + strip`) 仅 **`767.8 KB`**（严格低于 `< 850 KB` 门槛），**0 外部 crate、0 `unsafe`**，全面支持 **Linux / macOS / Windows** 跨平台构建与自动化 Release 发布。
+- **层次化子电路与无限封装扩展（v2.2.0）**：
+  - 支持可复用层次化 **`subckt` / `module` 与 `use` 实例化**（确定性前缀展平如 `S1_R1`、`S1_C1`），轻松复用多级滤波/电源/传感器子模块。
+  - 内置零依赖 **KiCad v6/v7/v8/v9 `.kicad_mod` 原生封装解析器**（支持 `footprint("custom.kicad_mod")` DSL 引用及 `kirch import-footprint` CLI），彻底突破内置 40 种封装上限。
+- **SPICE `.noise` 伴随矩阵噪声谱分析（v2.2.0）**：
+  - 通过小信号伴随矩阵 $Y(j\omega)^T z = e_{\text{out}}$ 精确传播电阻 Johnson-Nyquist 热噪声（$4k_B T R$）、二极管/BJT 散粒噪声（$2qI$）、MOSFET 沟道热噪声与运放输入等效电压/电流及 $1/f$ 噪声；输出 `noise_psd.png` 双对数谱密度图、总 RMS 噪声、SNR (dB) 与 Top 噪声贡献源占比（实测精确符合 $\sqrt{4k_B T R B}$ 与 RC $\sqrt{k_B T / C}$ 定理，误差 `< 1.5%`）。
+- **零 CDN 单文件交互式 HTML5 PCB/原理图/波形检查器（v2.2.0）**：
+  - `kirch build ... --html` 直出单文件离线 `board_viewer.html`（~53 KB），支持图层开关（`F.Cu`/`B.Cu`/`In1/In2`/铺铜/泪滴/丝印/禁布区）、点击/悬停网络高亮、滚轮缩放拖拽与 BOM/SI/DRC/Bode/Noise 实时面板。
 - **高速 PCB 与信号完整性（v2.1.0 核心升级）**：
   - **IPC-2141 / Hammerstad-Jensen 微带线与带状线特征阻抗求解器**：依据叠层参数（`substrate_er`、`copper_oz`、`thickness`、`prepreg`）精确计算单端 $Z_0$ 与边沿耦合差分阻抗 $Z_{\text{diff}}$，支持 DSL `@impedance(50ohm)` / `@diff_pair(..., impedance=90ohm)` 约束并在 `eval` / JSON 报告中给出推荐线宽。
   - **真蛇形 / 长号（Trombone）差分对等长布线**：自动在较短差分线上插入经全量 DRC 校验的 45° 倒角蛇形绕线，将板内差分偏斜（skew）压低至亚毫米级（如 ESP32 USB `DP/DN` 偏斜仅 `0.23 mm / 1.4 ps`）。
@@ -39,7 +50,7 @@
 
 ## 快速上手
 
-### 1. 编译超轻单二进制（`703 KB`）
+### 1. 编译超轻单二进制（`768 KB`）
 
 ```bash
 cargo build --profile release-lite
@@ -65,26 +76,27 @@ ls -lh target/release-lite/kirch
 ### 3. CLI 子命令一览
 
 ```bash
-kirch build  <file.kirch> [-o <dir>] [--autofix] [--json]  # 全闭环一键生成图纸、波形、PCB、3D GLB 与制造包
-kirch sim    <file.kirch> [-o <dir>] [--json]              # 运行 SPICE（含温漂与蒙特卡洛）并输出波形/Bode 图
-kirch route  <file.kirch> [-o <dir>] [--json]              # 自动布局布线、等长、泪滴、铺铜并渲染 PCB PNG
-kirch eval   <file.kirch> [--autofix] [--json]             # ERC + 精确 DRC + 热分析 + 信号完整性阻抗审计
-kirch export <file.kirch> [-o <dir>] [--autofix]           # 导出 Gerber / Excellon / BOM / CPL / KiCad / 3D GLB
-kirch bench                                                # 全套实测性能、合规率、GLB 校验与二进制体积基准
-kirch parts                                                # 列出全部 40 种内置标准元件与封装
-kirch mcp                                                  # 启动 Slim 5 工具 MCP JSON-RPC 2.0 服务
+kirch build  <file.kirch> [-o <dir>] [--autofix] [--html] [--json]  # 全闭环一键生成图纸、波形、PCB、3D GLB、HTML5 与制造包
+kirch sim    <file.kirch> [-o <dir>] [--json]                       # 运行 SPICE（含温漂/蒙特卡洛/噪声谱）并输出波形/Bode/Noise 图
+kirch route  <file.kirch> [-o <dir>] [--json]                       # 自动布局布线、等长、泪滴、铺铜并渲染 PCB PNG
+kirch eval   <file.kirch> [--autofix] [--json]                      # ERC + 精确 DRC + 热分析 + 信号完整性阻抗审计
+kirch export <file.kirch> [-o <dir>] [--autofix]                    # 导出 Gerber / Excellon / BOM / CPL / KiCad / 3D GLB
+kirch import-footprint <file.kicad_mod> [--json]                    # 解析并检查原生 KiCad v6-v9 .kicad_mod 封装文件
+kirch bench                                                         # 全套实测性能、合规率、GLB 校验与二进制体积基准
+kirch parts                                                         # 列出全部 40 种内置标准元件与封装
+kirch mcp                                                           # 启动 Slim 5 工具 MCP JSON-RPC 2.0 服务
 ```
 
 ---
 
-## 四大硬件作品端到端实测结果（`v2.1.0`）
+## 四大硬件作品端到端实测结果（`v2.2.0`）
 
 | 硬件作品 | 层数与阻焊 | SPICE 与高速 SI 核心指标 | 布通率 / 过孔 | ERC / DRC | Gerber & 3D GLB | 总耗时 (`release`) |
 | :--- | :---: | :--- | :---: | :---: | :---: | ---: |
-| **USB-C 5V→3.3V 低噪 LDO** | 2L 绿油沉金 | `V3V3=3.2986V`, `LED_A=1.9947V`, 106.5mW | 100.0% / 4 过孔 | **0 / 0** | **6/6 + GLB PASS** | **333 ms** |
-| **Sallen-Key 1kHz 音频滤波** | 2L 黑油沉金 | `fc(-3dB)=999.6Hz @ -90.0°`, 43 处泪滴 | 100.0% / 7 过孔 | **0 / 0** | **6/6 + GLB PASS** | **337 ms** |
-| **RP2040 + I2C 传感器开发板** | 2L 绿油沉金 | `V3V3=3.2977V`, `LED_A=2.0291V`, 106 处泪滴 | 100.0% / 21 过孔 | **0 / 0** | **6/6 + GLB PASS** | **354 ms** |
-| **ESP32-C3 4 层 IoT 节点** | 4L 蓝油沉金 | `Zdiff=97.6Ω`, USB skew `0.23mm`, RF 禁布区, Temp+MC | 100.0% / 19 过孔 | **0 / 0** | **8/8 + GLB PASS** | **320 ms** |
+| **USB-C 5V→3.3V 低噪 LDO** | 2L 绿油沉金 | `V3V3=3.2986V`, `LED_A=1.9947V`, 106.5mW | 100.0% / 4 过孔 | **0 / 0** | **6/6 + GLB PASS** | **332 ms** |
+| **Sallen-Key 1kHz 音频滤波** | 2L 黑油沉金 | `fc=999.6Hz@-90.0°`, 噪声 `2.752µVrms` (`111.2dB SNR`) | 100.0% / 7 过孔 | **0 / 0** | **6/6 + GLB PASS** | **398 ms** |
+| **RP2040 + I2C 传感器开发板** | 2L 绿油沉金 | `V3V3=3.2977V`, `LED_A=2.0291V`, 106 处泪滴 | 100.0% / 21 过孔 | **0 / 0** | **6/6 + GLB PASS** | **373 ms** |
+| **ESP32-C3 4 层 IoT 节点** | 4L 蓝油沉金 | `Zdiff=97.6Ω`, USB skew `0.23mm`, RF 禁布区, Temp+MC | 100.0% / 19 过孔 | **0 / 0** | **8/8 + GLB PASS** | **352 ms** |
 
 ---
 
@@ -95,7 +107,7 @@ RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings
 RUSTFLAGS="-D warnings" cargo test
 ```
 
-全部 **45 项单元、SPICE 理论解析解、高速 SI/禁布区/泪滴/3D-GLB、畸形输入健壮性测试、四大硬件端到端、以及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
+全部 **52 项单元、SPICE 解析物理（含 `.noise` 噪声定理）、层次化 `subckt`、KiCad `.kicad_mod`、HTML5 检查器、高速 SI/禁布区/泪滴/3D-GLB、畸形输入健壮性、四大硬件端到端及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
 
 ## 许可协议
 

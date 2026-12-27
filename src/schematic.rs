@@ -1139,13 +1139,12 @@ fn draw_schematic_part(c: &mut Canvas, circuit: &Circuit, pl: &SchPartLayout) {
     }
 }
 
-/// Export a clean standalone scalable SVG schematic file.
-pub fn render_schematic_svg(circuit: &Circuit, layout: &SchematicLayout, path: &Path) -> Result<(), String> {
+/// Generate standalone scalable SVG markup string (without XML header, suitable for HTML5 embedding).
+pub fn render_schematic_svg_string(circuit: &Circuit, layout: &SchematicLayout) -> String {
     let mut svg = String::with_capacity(8192);
     let _ = writeln!(
         svg,
-        r##"<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="{:.0}" height="{:.0}" viewBox="0 0 {:.0} {:.0}">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{:.0}" height="{:.0}" viewBox="0 0 {:.0} {:.0}">
 <rect width="100%" height="100%" fill="#FCFBF7"/>
 <rect x="14" y="14" width="{:.0}" height="{:.0}" fill="none" stroke="#344054" stroke-width="2"/>
 <rect x="20" y="20" width="{:.0}" height="{:.0}" fill="none" stroke="#344054" stroke-width="1"/>"##,
@@ -1256,6 +1255,15 @@ pub fn render_schematic_svg(circuit: &Circuit, layout: &SchematicLayout, path: &
         env!("CARGO_PKG_VERSION")
     );
 
+    svg
+}
+
+/// Export a clean standalone scalable SVG schematic file.
+pub fn render_schematic_svg(circuit: &Circuit, layout: &SchematicLayout, path: &Path) -> Result<(), String> {
+    let svg = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}",
+        render_schematic_svg_string(circuit, layout)
+    );
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

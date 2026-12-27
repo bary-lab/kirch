@@ -1,11 +1,13 @@
 //! Compact declarative `.kirch` hardware DSL parser and strongly-typed netlist compiler.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 use crate::circuit::{
     AnalysisSpec, BoardSpec, Circuit, DesignRules, KeepoutZone, MaskColor, Net, NetClass,
     PartInstance, PinRef, SimAssertion, SimSpec, SourceKind, SourceSpec, Waveform,
 };
+use crate::kicad_mod::load_kicad_mod;
 use crate::library::lookup_component;
 use crate::math::{Rect, parse_eng_value};
 
@@ -229,11 +231,16 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    base_dir: Option<PathBuf>,
 }
 
 impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+    fn new(tokens: Vec<Token>, base_dir: Option<PathBuf>) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            base_dir,
+        }
     }
 
     fn peek(&self) -> &Token {
@@ -296,6 +303,8 @@ impl Parser {
         let mut parts: Vec<PartInstance> = Vec::new();
         let mut part_index: HashMap<String, usize> = HashMap::new();
         let mut raw_nets: Vec<RawNet> = Vec::new();
+        let mut subckts: HashMap<String, SubcktDef> = HashMap::new();
+        let mut top_uses: Vec<SubcktUse> = Vec::new();
         let mut sim = SimSpec::default();
 
         self.skip_semis();
@@ -303,16 +312,35 @@ impl Parser {
             let (kw, line, col) = self.expect_atom()?;
             match kw.to_ascii_lowercase().as_str() {
                 "board" => self.parse_board(&mut board)?,
-                "parts" => self.parse_parts(&mut parts, &mut part_index)?,
+                "subckt" | "module" => self.parse_subckt(&mut subckts)?,
+                "use" => {
+                    let u = self.parse_use_stmt(line, col)?;
+                    top_uses.push(u);
+                }
+                "parts" => self.parse_parts(&mut parts, &mut part_index, &mut top_uses)?,
                 "nets" => self.parse_nets(&mut raw_nets)?,
                 "sim" => self.parse_sim(&mut sim)?,
                 other => {
                     return Err(format!(
-                        "line {line}:{col}: unknown top-level section '{other}' (expected board, parts, nets, sim)"
+                        "line {line}:{col}: unknown top-level section '{other}' (expected board, subckt, parts, nets, sim)"
                     ));
                 }
             }
             self.skip_semis();
+        }
+
+        // Expand hierarchical `use` subcircuit instances deterministically into flat parts & nets
+        for u in &top_uses {
+            expand_subckt_use(
+                &subckts,
+                u,
+                "",
+                None,
+                &mut parts,
+                &mut part_index,
+                &mut raw_nets,
+                0,
+            )?;
         }
 
         if parts.is_empty() {
@@ -574,21 +602,124 @@ impl Parser {
         Ok(())
     }
 
+    fn parse_subckt(&mut self, subckts: &mut HashMap<String, SubcktDef>) -> Result<(), String> {
+        let (name, line, col) = self.expect_atom()?;
+        let ports = if matches!(self.peek().kind, TokKind::LParen) {
+            self.parse_name_list_parens()?
+        } else {
+            Vec::new()
+        };
+        self.expect(&TokKind::LBrace)?;
+        self.skip_semis();
+
+        let mut parts = Vec::new();
+        let mut part_index = HashMap::new();
+        let mut nets = Vec::new();
+        let mut uses = Vec::new();
+
+        while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
+            let (kw, sline, scol) = self.expect_atom()?;
+            match kw.to_ascii_lowercase().as_str() {
+                "parts" => self.parse_parts(&mut parts, &mut part_index, &mut uses)?,
+                "nets" => self.parse_nets(&mut nets)?,
+                "use" => uses.push(self.parse_use_stmt(sline, scol)?),
+                other => {
+                    return Err(format!(
+                        "line {sline}:{scol}: unknown section '{other}' inside subckt '{name}'"
+                    ));
+                }
+            }
+            self.skip_semis();
+        }
+        self.expect(&TokKind::RBrace)?;
+
+        let key = name.to_ascii_lowercase();
+        if subckts.contains_key(&key) {
+            return Err(format!("line {line}:{col}: duplicate subckt '{name}'"));
+        }
+        subckts.insert(
+            key,
+            SubcktDef {
+                ports,
+                parts,
+                nets,
+                uses,
+            },
+        );
+        Ok(())
+    }
+
+    fn parse_use_stmt(&mut self, line: usize, col: usize) -> Result<SubcktUse, String> {
+        // use S1: rc_stage(IN=VIN, OUT=N1, GND=GND) [@ (x, y)]
+        let (inst_name, _, _) = self.expect_atom()?;
+        self.expect(&TokKind::Colon)?;
+        let (subckt_name, _, _) = self.expect_atom()?;
+        let port_map = if matches!(self.peek().kind, TokKind::LParen) {
+            self.parse_kv_parens()?
+        } else {
+            BTreeMap::new()
+        };
+        let mut offset = None;
+        if matches!(self.peek().kind, TokKind::At) {
+            self.bump();
+            self.expect(&TokKind::LParen)?;
+            let ox = self.expect_eng()?;
+            self.expect(&TokKind::Comma)?;
+            let oy = self.expect_eng()?;
+            self.expect(&TokKind::RParen)?;
+            offset = Some((ox, oy));
+        }
+        Ok(SubcktUse {
+            inst_name,
+            subckt_name,
+            port_map,
+            offset,
+            line,
+            col,
+        })
+    }
+
     fn parse_parts(
         &mut self,
         parts: &mut Vec<PartInstance>,
         part_index: &mut HashMap<String, usize>,
+        uses: &mut Vec<SubcktUse>,
     ) -> Result<(), String> {
         self.expect(&TokKind::LBrace)?;
         self.skip_semis();
         while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
             let (designator, line, col) = self.expect_atom()?;
+            if designator.eq_ignore_ascii_case("use") {
+                uses.push(self.parse_use_stmt(line, col)?);
+                self.skip_semis();
+                continue;
+            }
             self.expect(&TokKind::Colon)?;
             let (part_type, tline, tcol) = self.expect_atom()?;
-            let Some(spec) = lookup_component(&part_type) else {
-                return Err(format!(
-                    "line {tline}:{tcol}: unknown component type '{part_type}'"
-                ));
+            let spec = if part_type.eq_ignore_ascii_case("footprint")
+                && matches!(self.peek().kind, TokKind::LParen)
+            {
+                self.bump();
+                let (fp_raw, fline, fcol) = self.expect_atom()?;
+                self.expect(&TokKind::RParen)?;
+                let mut fp_path = PathBuf::from(&fp_raw);
+                if fp_path.is_relative()
+                    && let Some(ref base) = self.base_dir
+                {
+                    let joined = base.join(&fp_path);
+                    if joined.exists() {
+                        fp_path = joined;
+                    }
+                }
+                load_kicad_mod(&fp_path)
+                    .map_err(|e| format!("line {fline}:{fcol}: {e}"))?
+            } else {
+                let Some(found) = lookup_component(&part_type) else {
+                    return Err(format!(
+                        "line {tline}:{tcol}: unknown component type '{part_type}'"
+                    ));
+                };
+                found
             };
 
             let key_upper = designator.to_ascii_uppercase();
@@ -1027,6 +1158,52 @@ impl Parser {
                         probes,
                     });
                 }
+                "noise" => {
+                    let f_start = self.expect_eng()?;
+                    self.expect(&TokKind::DotDot)?;
+                    let f_stop = self.expect_eng()?;
+                    let mut points = 120usize;
+                    let mut output_net = String::new();
+                    let mut ref_signal_vrms = 1.0_f64;
+                    loop {
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
+                            match next_kw.to_ascii_lowercase().as_str() {
+                                "pts" | "points" => {
+                                    self.bump();
+                                    points = self.expect_eng()? as usize;
+                                    continue;
+                                }
+                                "output" | "out" | "probe" => {
+                                    self.bump();
+                                    let list = self.parse_name_list_parens()?;
+                                    if let Some(s) = list.first() {
+                                        output_net = s.clone();
+                                    }
+                                    continue;
+                                }
+                                "ref" | "vref" => {
+                                    self.bump();
+                                    self.expect(&TokKind::LParen)?;
+                                    ref_signal_vrms = self.expect_eng()?.abs().max(1e-6);
+                                    self.expect(&TokKind::RParen)?;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    if output_net.is_empty() {
+                        return Err(format!("line {line}:{col}: noise analysis requires output(NET)"));
+                    }
+                    sim.analyses.push(AnalysisSpec::Noise {
+                        f_start,
+                        f_stop,
+                        points: points.clamp(16, 2000),
+                        output_net,
+                        ref_signal_vrms,
+                    });
+                }
                 "assert" => {
                     let (mode, mline, mcol) = self.expect_atom()?;
                     match mode.to_ascii_lowercase().as_str() {
@@ -1069,6 +1246,26 @@ impl Parser {
                             let max_hz = self.expect_eng()?;
                             sim.assertions
                                 .push(SimAssertion::AcCutoffRange { net, min_hz, max_hz });
+                        }
+                        "noise" => {
+                            let (fn_name, _, _) = self.expect_atom()?;
+                            if !fn_name.eq_ignore_ascii_case("rms") {
+                                return Err(format!("line {mline}:{mcol}: expected rms(net) in assert noise"));
+                            }
+                            let nets = self.parse_name_list_parens()?;
+                            let net = nets
+                                .first()
+                                .ok_or_else(|| format!("line {mline}:{mcol}: missing net name"))?
+                                .clone();
+                            let (in_kw, _, _) = self.expect_atom()?;
+                            if !in_kw.eq_ignore_ascii_case("in") {
+                                return Err(format!("line {mline}:{mcol}: expected 'in' range in assert"));
+                            }
+                            let min_v = self.expect_eng()?;
+                            self.expect(&TokKind::DotDot)?;
+                            let max_v = self.expect_eng()?;
+                            sim.assertions
+                                .push(SimAssertion::NoiseRmsRange { net, min_v, max_v });
                         }
                         other => {
                             return Err(format!("line {mline}:{mcol}: unknown assert mode '{other}'"));
@@ -1202,12 +1399,137 @@ impl Parser {
     }
 }
 
+#[derive(Clone)]
 struct RawNet {
     name: String,
     pin_refs: Vec<(String, String, usize, usize)>,
     class: NetClass,
     is_pour: bool,
     target_impedance_ohm: Option<f64>,
+}
+
+struct SubcktDef {
+    ports: Vec<String>,
+    parts: Vec<PartInstance>,
+    nets: Vec<RawNet>,
+    uses: Vec<SubcktUse>,
+}
+
+#[derive(Clone)]
+struct SubcktUse {
+    inst_name: String,
+    subckt_name: String,
+    port_map: BTreeMap<String, String>,
+    offset: Option<(f64, f64)>,
+    line: usize,
+    col: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_subckt_use(
+    subckts: &HashMap<String, SubcktDef>,
+    use_stmt: &SubcktUse,
+    prefix: &str,
+    parent_port_map: Option<&BTreeMap<String, String>>,
+    out_parts: &mut Vec<PartInstance>,
+    part_index: &mut HashMap<String, usize>,
+    out_nets: &mut Vec<RawNet>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth >= 8 {
+        return Err(format!(
+            "line {}:{}: subckt nesting depth limit exceeded at '{}'",
+            use_stmt.line, use_stmt.col, use_stmt.subckt_name
+        ));
+    }
+    let key = use_stmt.subckt_name.to_ascii_lowercase();
+    let Some(def) = subckts.get(&key) else {
+        return Err(format!(
+            "line {}:{}: unknown subckt '{}'",
+            use_stmt.line, use_stmt.col, use_stmt.subckt_name
+        ));
+    };
+
+    let inst_prefix = if prefix.is_empty() {
+        use_stmt.inst_name.clone()
+    } else {
+        format!("{prefix}_{}", use_stmt.inst_name)
+    };
+
+    // Resolve port map through parent mapping when nested
+    let mut resolved_ports: BTreeMap<String, String> = BTreeMap::new();
+    for (pk, pv) in &use_stmt.port_map {
+        let mapped = if let Some(pm) = parent_port_map {
+            pm.get(&pv.to_ascii_lowercase()).cloned().unwrap_or_else(|| pv.clone())
+        } else {
+            pv.clone()
+        };
+        resolved_ports.insert(pk.to_ascii_lowercase(), mapped);
+    }
+
+    // Emit flat hierarchical parts (`S1_R1`, `S1_C1`, ...)
+    for p in &def.parts {
+        let mut cloned = p.clone();
+        cloned.designator = format!("{inst_prefix}_{}", p.designator);
+        if let Some((ox, oy)) = use_stmt.offset {
+            if let Some((px, py, rot)) = cloned.fixed_placement {
+                cloned.fixed_placement = Some((px + ox, py + oy, rot));
+            }
+        } else {
+            cloned.fixed_placement = None;
+        }
+        let upper = cloned.designator.to_ascii_uppercase();
+        if part_index.contains_key(&upper) {
+            return Err(format!(
+                "line {}:{}: duplicate expanded designator '{}'",
+                use_stmt.line, use_stmt.col, cloned.designator
+            ));
+        }
+        let idx = out_parts.len();
+        part_index.insert(upper, idx);
+        out_parts.push(cloned);
+    }
+
+    // Emit flat nets mapping ports to caller nets and keeping internal nets instance-private
+    for rn in &def.nets {
+        let low = rn.name.to_ascii_lowercase();
+        let is_port = def.ports.iter().any(|p| p.eq_ignore_ascii_case(&rn.name));
+        let net_name = if let Some(ext) = resolved_ports.get(&low) {
+            ext.clone()
+        } else if !is_port && is_ground_net_name(&rn.name) {
+            rn.name.clone()
+        } else {
+            format!("{inst_prefix}_{}", rn.name)
+        };
+        let pin_refs = rn
+            .pin_refs
+            .iter()
+            .map(|(pdes, pin, l, c)| (format!("{inst_prefix}_{pdes}"), pin.clone(), *l, *c))
+            .collect();
+        out_nets.push(RawNet {
+            name: net_name,
+            pin_refs,
+            class: rn.class.clone(),
+            is_pour: rn.is_pour,
+            target_impedance_ohm: rn.target_impedance_ohm,
+        });
+    }
+
+    // Recursively expand nested `use` statements
+    for child in &def.uses {
+        expand_subckt_use(
+            subckts,
+            child,
+            &inst_prefix,
+            Some(&resolved_ports),
+            out_parts,
+            part_index,
+            out_nets,
+            depth + 1,
+        )?;
+    }
+
+    Ok(())
 }
 
 pub fn is_ground_net_name(name: &str) -> bool {
@@ -1217,11 +1539,16 @@ pub fn is_ground_net_name(name: &str) -> bool {
     )
 }
 
+/// Compile `.kirch` DSL source text into a strongly-typed `Circuit` IR (with optional base directory for relative `.kicad_mod` paths).
+pub fn parse_kirch_with_base_dir(src: &str, base_dir: Option<&Path>) -> Result<Circuit, String> {
+    let tokens = tokenize(src)?;
+    let mut parser = Parser::new(tokens, base_dir.map(Path::to_path_buf));
+    parser.parse_circuit()
+}
+
 /// Compile `.kirch` DSL source text into a strongly-typed `Circuit` IR.
 pub fn parse_kirch(src: &str) -> Result<Circuit, String> {
-    let tokens = tokenize(src)?;
-    let mut parser = Parser::new(tokens);
-    parser.parse_circuit()
+    parse_kirch_with_base_dir(src, None)
 }
 
 #[cfg(test)]
