@@ -166,6 +166,51 @@ impl Canvas {
         }
     }
 
+    /// SDF anti-aliased filled convex quad (used for PCB teardrop transitions).
+    pub fn fill_convex_quad(&mut self, pts: [(f32, f32); 4], color: Color) {
+        let min_x = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        let max_x = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+        let x0 = (min_x - 1.5).floor().max(0.0) as i32;
+        let y0 = (min_y - 1.5).floor().max(0.0) as i32;
+        let x1 = (max_x + 1.5).ceil().min(self.width as f32) as i32;
+        let y1 = (max_y + 1.5).ceil().min(self.height as f32) as i32;
+
+        // Compute signed area to normalize winding
+        let area2 = (pts[1].0 - pts[0].0) * (pts[2].1 - pts[0].1)
+            - (pts[1].1 - pts[0].1) * (pts[2].0 - pts[0].0);
+        let sign = if area2 >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let mut max_sd = f32::NEG_INFINITY;
+                for e in 0..4 {
+                    let a = pts[e];
+                    let b = pts[(e + 1) % 4];
+                    let ex = b.0 - a.0;
+                    let ey = b.1 - a.1;
+                    let elen = ex.hypot(ey);
+                    if elen < 1e-5 {
+                        continue;
+                    }
+                    // Signed distance outside edge (negative inside)
+                    let cross = (fx - a.0) * ey - (fy - a.1) * ex;
+                    let sd = (cross * sign) / elen;
+                    if sd > max_sd {
+                        max_sd = sd;
+                    }
+                }
+                let cov = (0.5 - max_sd).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, cov);
+                }
+            }
+        }
+    }
+
     /// SDF anti-aliased filled circle.
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
         let x0 = (cx - radius - 1.5).floor().max(0.0) as i32;

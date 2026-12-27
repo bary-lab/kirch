@@ -1,0 +1,403 @@
+//! High-Speed PCB Signal Integrity (SI) engine:
+//! IPC-2141 / Hammerstad-Jensen microstrip & stripline characteristic impedance (`Z0`, `Zdiff`),
+//! trace-width synthesis, propagation delay, and differential pair intra-pair skew auditing.
+
+use std::collections::BTreeMap;
+
+use crate::circuit::{BoardSpec, Circuit, NetClass};
+use crate::pcb::{CopperLayer, PcbBoard};
+
+const ETA0: f64 = 376.730_313_668; // Free-space wave impedance (Ohms)
+const C0_MM_PER_NS: f64 = 299.792_458; // Speed of light in mm/ns
+
+/// Single-ended microstrip impedance & effective permittivity (Hammerstad-Jensen 1980).
+/// All dimensions in mm (`w` = trace width, `h` = dielectric height, `t` = copper thickness).
+#[derive(Debug, Clone, Copy)]
+pub struct MicrostripResult {
+    pub z0_ohm: f64,
+    pub er_eff: f64,
+    pub delay_ps_per_mm: f64,
+}
+
+/// Edge-coupled differential pair impedance result.
+#[derive(Debug, Clone, Copy)]
+pub struct DiffImpedanceResult {
+    pub z0_ohm: f64,
+    pub z_diff_ohm: f64,
+    pub z_odd_ohm: f64,
+    pub z_even_ohm: f64,
+    pub er_eff: f64,
+    pub delay_ps_per_mm: f64,
+}
+
+/// Compute Hammerstad-Jensen microstrip single-ended characteristic impedance `Z0` and `ε_eff`.
+pub fn microstrip_z0(w_mm: f64, h_mm: f64, t_mm: f64, er: f64) -> MicrostripResult {
+    let h = h_mm.max(0.02);
+    let w = w_mm.max(0.02);
+    let t = t_mm.max(0.0);
+    let er_c = er.max(1.0);
+
+    let u = w / h;
+    // Finite copper thickness width correction (Hammerstad-Jensen 1980)
+    let u_eff = if t > 1e-6 {
+        let th = t / h;
+        let coth_arg = (6.517 * u).sqrt().clamp(1e-4, 50.0);
+        let coth = coth_arg.cosh() / coth_arg.sinh();
+        let du1 = (th / std::f64::consts::PI)
+            * (1.0 + (4.0 * std::f64::consts::E) / (th * coth * coth)).ln();
+        let dur = 0.5 * (1.0 + 1.0 / (er_c - 1.0).max(0.0).sqrt().cosh()) * du1;
+        (u + dur).max(1e-4)
+    } else {
+        u
+    };
+
+    // Effective permittivity ε_eff(u_eff, ε_r)
+    let u4 = u_eff.powi(4);
+    let a = 1.0
+        + (1.0 / 49.0) * ((u4 + (u_eff / 52.0).powi(2)) / (u4 + 0.432)).ln()
+        + (1.0 / 18.7) * (1.0 + (u_eff / 18.1).powi(3)).ln();
+    let b = 0.564 * ((er_c - 0.9) / (er_c + 3.0)).powf(0.053);
+    let er_eff = 0.5 * (er_c + 1.0)
+        + 0.5 * (er_c - 1.0) * (1.0 + 10.0 / u_eff).powf(-a * b);
+
+    // Free-space microstrip impedance Z01(u_eff)
+    let f_u = 6.0 + (2.0 * std::f64::consts::PI - 6.0) * (-(30.666 / u_eff).powf(0.7528)).exp();
+    let z01 = (ETA0 / (2.0 * std::f64::consts::PI))
+        * (f_u / u_eff + (1.0 + (2.0 / u_eff).powi(2)).sqrt()).ln();
+
+    let z0_ohm = z01 / er_eff.sqrt();
+    let delay_ps_per_mm = (er_eff.sqrt() / C0_MM_PER_NS) * 1000.0;
+    MicrostripResult {
+        z0_ohm,
+        er_eff,
+        delay_ps_per_mm,
+    }
+}
+
+/// Edge-coupled differential microstrip impedance (IPC-2141 / Hammerstad-Jensen).
+pub fn microstrip_diff(w_mm: f64, gap_mm: f64, h_mm: f64, t_mm: f64, er: f64) -> DiffImpedanceResult {
+    let single = microstrip_z0(w_mm, h_mm, t_mm, er);
+    let h = h_mm.max(0.02);
+    let s = gap_mm.max(0.02);
+    let coupling = 1.0 - 0.48 * (-0.96 * s / h).exp();
+    let z_diff = (2.0 * single.z0_ohm * coupling).max(1.0);
+    let z_odd = 0.5 * z_diff;
+    let z_even = (single.z0_ohm * single.z0_ohm) / z_odd.max(1e-6);
+    DiffImpedanceResult {
+        z0_ohm: single.z0_ohm,
+        z_diff_ohm: z_diff,
+        z_odd_ohm: z_odd,
+        z_even_ohm: z_even,
+        er_eff: single.er_eff,
+        delay_ps_per_mm: single.delay_ps_per_mm,
+    }
+}
+
+/// Symmetric stripline single-ended characteristic impedance `Z0` (IPC-2141 / Cohn).
+/// `b_mm` is the total dielectric spacing between the two reference planes.
+pub fn stripline_z0(w_mm: f64, b_mm: f64, t_mm: f64, er: f64) -> MicrostripResult {
+    let b = b_mm.max(0.10);
+    let w = w_mm.max(0.02);
+    let t = t_mm.clamp(0.0, b * 0.4);
+    let er_c = er.max(1.0);
+
+    // IPC-2141 / Cohn formula blended smoothly with wide-trace Wheeler approximation
+    let ratio = w / (b - t);
+    let z0 = if ratio < 0.35 {
+        let denom = (0.67 * std::f64::consts::PI * (0.8 * w + t)).max(1e-6);
+        (60.0 / er_c.sqrt()) * ((4.0 * b) / denom).max(1.05).ln()
+    } else {
+        let cf = (2.0 / std::f64::consts::PI)
+            * ((1.0 / (1.0 - t / b)).ln() * 2.0
+                - (t / b) * ((1.0 / (1.0 - t / b).powi(2)) - 1.0).max(1e-9).ln().abs() * 0.25);
+        let w_eff = w + ((b - t) / std::f64::consts::PI) * cf.max(0.0);
+        (30.0 * std::f64::consts::PI / er_c.sqrt()) / (w_eff / (b - t) + 0.441)
+    };
+    let delay_ps_per_mm = (er_c.sqrt() / C0_MM_PER_NS) * 1000.0;
+    MicrostripResult {
+        z0_ohm: z0.max(1.0),
+        er_eff: er_c,
+        delay_ps_per_mm,
+    }
+}
+
+/// Edge-coupled differential stripline impedance (IPC-2141).
+pub fn stripline_diff(w_mm: f64, gap_mm: f64, b_mm: f64, t_mm: f64, er: f64) -> DiffImpedanceResult {
+    let single = stripline_z0(w_mm, b_mm, t_mm, er);
+    let b = b_mm.max(0.10);
+    let s = gap_mm.max(0.02);
+    let coupling = 1.0 - 0.347 * (-2.9 * s / b).exp();
+    let z_diff = (2.0 * single.z0_ohm * coupling).max(1.0);
+    let z_odd = 0.5 * z_diff;
+    let z_even = (single.z0_ohm * single.z0_ohm) / z_odd.max(1e-6);
+    DiffImpedanceResult {
+        z0_ohm: single.z0_ohm,
+        z_diff_ohm: z_diff,
+        z_odd_ohm: z_odd,
+        z_even_ohm: z_even,
+        er_eff: single.er_eff,
+        delay_ps_per_mm: single.delay_ps_per_mm,
+    }
+}
+
+/// Synthesize microstrip trace width (mm) to achieve target single-ended `Z0` (Ohms) via monotonic bisection.
+pub fn synthesize_microstrip_width(target_z0: f64, h_mm: f64, t_mm: f64, er: f64) -> f64 {
+    let mut lo = 0.03_f64;
+    let mut hi = (h_mm * 12.0).max(5.0);
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        let z = microstrip_z0(mid, h_mm, t_mm, er).z0_ohm;
+        if z > target_z0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Synthesize edge-coupled differential microstrip trace width (mm) for target `Zdiff` at given `gap_mm`.
+pub fn synthesize_diff_width(target_zdiff: f64, gap_mm: f64, h_mm: f64, t_mm: f64, er: f64) -> f64 {
+    let mut lo = 0.03_f64;
+    let mut hi = (h_mm * 10.0).max(4.0);
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        let zd = microstrip_diff(mid, gap_mm, h_mm, t_mm, er).z_diff_ohm;
+        if zd > target_zdiff {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+#[derive(Debug, Clone)]
+pub struct StackupSummary {
+    pub layers: u8,
+    pub thickness_mm: f64,
+    pub substrate_er: f64,
+    pub copper_oz: f64,
+    pub outer_h_mm: f64,
+    pub default_microstrip_z0_ohm: f64,
+    pub default_diff_z_ohm: f64,
+    pub inner_stripline_z0_ohm: Option<f64>,
+    pub recommended_50ohm_width_mm: f64,
+    pub recommended_90ohm_diff_width_mm: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NetImpedanceReport {
+    pub net_name: String,
+    pub topology: String, // "microstrip" | "stripline" | "diff_microstrip" | "diff_stripline"
+    pub trace_width_mm: f64,
+    pub diff_gap_mm: Option<f64>,
+    pub computed_z_ohm: f64,
+    pub target_z_ohm: Option<f64>,
+    pub deviation_pct: Option<f64>,
+    pub recommended_width_mm: Option<f64>,
+    pub routed_length_mm: f64,
+    pub prop_delay_ps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffPairSkewReport {
+    pub pair_name: String,
+    pub net_p: String,
+    pub net_n: String,
+    pub length_p_mm: f64,
+    pub length_n_mm: f64,
+    pub skew_mm: f64,
+    pub skew_ps: f64,
+    pub z_diff_ohm: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SignalIntegrityReport {
+    pub stackup: StackupSummary,
+    pub nets: Vec<NetImpedanceReport>,
+    pub diff_pairs: Vec<DiffPairSkewReport>,
+}
+
+/// Compute stackup impedance summary from `BoardSpec`.
+pub fn compute_stackup_summary(board: &BoardSpec) -> StackupSummary {
+    let h = board.outer_dielectric_h_mm();
+    let t = board.copper_thickness_mm();
+    let er = board.substrate_er;
+    let ms = microstrip_z0(board.rules.trace_mm, h, t, er);
+    let diff = microstrip_diff(board.rules.diff_width_mm, board.rules.diff_gap_mm, h, t, er);
+    let sl = if board.layers >= 4 {
+        Some(stripline_z0(board.rules.trace_mm, board.inner_dielectric_b_mm(), t, er).z0_ohm)
+    } else {
+        None
+    };
+    StackupSummary {
+        layers: board.layers,
+        thickness_mm: board.thickness_mm,
+        substrate_er: er,
+        copper_oz: board.copper_oz,
+        outer_h_mm: h,
+        default_microstrip_z0_ohm: ms.z0_ohm,
+        default_diff_z_ohm: diff.z_diff_ohm,
+        inner_stripline_z0_ohm: sl,
+        recommended_50ohm_width_mm: synthesize_microstrip_width(50.0, h, t, er),
+        recommended_90ohm_diff_width_mm: synthesize_diff_width(90.0, board.rules.diff_gap_mm, h, t, er),
+    }
+}
+
+/// Run full Signal Integrity impedance & differential skew analysis on a routed board.
+pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIntegrityReport {
+    let bspec = &circuit.board;
+    let stackup = compute_stackup_summary(bspec);
+    let h = bspec.outer_dielectric_h_mm();
+    let b = bspec.inner_dielectric_b_mm();
+    let t = bspec.copper_thickness_mm();
+    let er = bspec.substrate_er;
+
+    // Accumulate routed length & inner-layer fraction per net
+    let mut net_len = vec![0.0_f64; circuit.nets.len()];
+    let mut net_inner_len = vec![0.0_f64; circuit.nets.len()];
+    for tr in &board.traces {
+        if tr.net_idx < net_len.len() {
+            let l = tr.length();
+            net_len[tr.net_idx] += l;
+            if matches!(tr.layer, CopperLayer::In1Cu | CopperLayer::In2Cu) {
+                net_inner_len[tr.net_idx] += l;
+            }
+        }
+    }
+
+    let mut net_reports = Vec::new();
+    let mut diff_groups: BTreeMap<String, Vec<(usize, f64, f64)>> = BTreeMap::new();
+
+    for (ni, net) in circuit.nets.iter().enumerate() {
+        let is_diff = matches!(net.class, NetClass::DiffPair { .. });
+        if !is_diff && net.target_impedance_ohm.is_none() {
+            continue;
+        }
+        let len = net_len[ni];
+        let mostly_inner = bspec.layers >= 4 && len > 0.0 && (net_inner_len[ni] / len) > 0.5;
+        let width = net.trace_width(&bspec.rules);
+
+        match &net.class {
+            NetClass::DiffPair { pair, width_mm, gap_mm } => {
+                let res = if mostly_inner {
+                    stripline_diff(*width_mm, *gap_mm, b, t, er)
+                } else {
+                    microstrip_diff(*width_mm, *gap_mm, h, t, er)
+                };
+                let dev = net
+                    .target_impedance_ohm
+                    .map(|tz| ((res.z_diff_ohm - tz) / tz) * 100.0);
+                let rec_w = net
+                    .target_impedance_ohm
+                    .map(|tz| synthesize_diff_width(tz, *gap_mm, h, t, er));
+                net_reports.push(NetImpedanceReport {
+                    net_name: net.name.clone(),
+                    topology: if mostly_inner { "diff_stripline" } else { "diff_microstrip" }.to_string(),
+                    trace_width_mm: *width_mm,
+                    diff_gap_mm: Some(*gap_mm),
+                    computed_z_ohm: res.z_diff_ohm,
+                    target_z_ohm: net.target_impedance_ohm,
+                    deviation_pct: dev,
+                    recommended_width_mm: rec_w,
+                    routed_length_mm: len,
+                    prop_delay_ps: len * res.delay_ps_per_mm,
+                });
+                diff_groups
+                    .entry(pair.clone())
+                    .or_default()
+                    .push((ni, res.z_diff_ohm, res.delay_ps_per_mm));
+            }
+            _ => {
+                let res = if mostly_inner {
+                    stripline_z0(width, b, t, er)
+                } else {
+                    microstrip_z0(width, h, t, er)
+                };
+                let dev = net
+                    .target_impedance_ohm
+                    .map(|tz| ((res.z0_ohm - tz) / tz) * 100.0);
+                let rec_w = net
+                    .target_impedance_ohm
+                    .map(|tz| synthesize_microstrip_width(tz, h, t, er));
+                net_reports.push(NetImpedanceReport {
+                    net_name: net.name.clone(),
+                    topology: if mostly_inner { "stripline" } else { "microstrip" }.to_string(),
+                    trace_width_mm: width,
+                    diff_gap_mm: None,
+                    computed_z_ohm: res.z0_ohm,
+                    target_z_ohm: net.target_impedance_ohm,
+                    deviation_pct: dev,
+                    recommended_width_mm: rec_w,
+                    routed_length_mm: len,
+                    prop_delay_ps: len * res.delay_ps_per_mm,
+                });
+            }
+        }
+    }
+
+    let mut diff_pairs = Vec::new();
+    for (pair_name, members) in diff_groups {
+        if members.len() >= 2 {
+            let (i0, zd, delay_per_mm) = members[0];
+            let (i1, _, _) = members[1];
+            let lp = net_len[i0];
+            let ln = net_len[i1];
+            let skew_mm = (lp - ln).abs();
+            diff_pairs.push(DiffPairSkewReport {
+                pair_name,
+                net_p: circuit.nets[i0].name.clone(),
+                net_n: circuit.nets[i1].name.clone(),
+                length_p_mm: lp,
+                length_n_mm: ln,
+                skew_mm,
+                skew_ps: skew_mm * delay_per_mm,
+                z_diff_ohm: zd,
+            });
+        }
+    }
+
+    SignalIntegrityReport {
+        stackup,
+        nets: net_reports,
+        diff_pairs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hammerstad_jensen_50ohm_microstrip_accuracy() {
+        // Classic FR-4 4-layer outer prepreg: er=4.4, h=0.20mm, t=0.035mm (1oz), w=0.35mm -> Z0 ≈ 50 Ohm
+        let r = microstrip_z0(0.35, 0.20, 0.035, 4.4);
+        assert!(
+            (r.z0_ohm - 50.0).abs() < 3.0,
+            "expected ~50 Ohm microstrip, got {:.2} Ohm",
+            r.z0_ohm
+        );
+        assert!(r.er_eff > 3.0 && r.er_eff < 4.0);
+        // Synthesize exact 50 Ohm width and verify roundtrip < 0.05 Ohm
+        let w50 = synthesize_microstrip_width(50.0, 0.20, 0.035, 4.4);
+        let r2 = microstrip_z0(w50, 0.20, 0.035, 4.4);
+        assert!((r2.z0_ohm - 50.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_diff_microstrip_and_stripline_impedance() {
+        // 4L FR-4 USB 90-Ohm differential pair: h=0.20mm, gap=0.20mm, t=0.035mm, er=4.4
+        let w90 = synthesize_diff_width(90.0, 0.20, 0.20, 0.035, 4.4);
+        let d = microstrip_diff(w90, 0.20, 0.20, 0.035, 4.4);
+        assert!((d.z_diff_ohm - 90.0).abs() < 0.1);
+        assert!(d.z_diff_ohm < 2.0 * d.z0_ohm, "edge coupling must reduce Zdiff below 2*Z0");
+
+        // Stripline Z0 monotonic decrease with trace width
+        let sl_narrow = stripline_z0(0.15, 1.0, 0.035, 4.4);
+        let sl_wide = stripline_z0(0.45, 1.0, 0.035, 4.4);
+        assert!(sl_narrow.z0_ohm > sl_wide.z0_ohm);
+        let sl_diff = stripline_diff(0.20, 0.20, 1.0, 0.035, 4.4);
+        assert!(sl_diff.z_diff_ohm < 2.0 * sl_diff.z0_ohm);
+    }
+}

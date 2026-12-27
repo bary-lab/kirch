@@ -6,6 +6,7 @@ use crate::math::{Point, point_to_segment_dist, segment_to_rect_dist, segment_to
 use crate::pcb::{CopperLayer, PcbBoard, auto_place_pcb};
 use crate::pcb_render::{generate_copper_pours, place_silkscreen_labels};
 use crate::router::route_pcb;
+use crate::si::{SignalIntegrityReport, analyze_signal_integrity};
 use crate::spice::{PartPower, run_dc_op};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +36,8 @@ pub struct EvalReport {
     pub erc: Vec<Diagnostic>,
     pub drc: Vec<Diagnostic>,
     pub thermal: Vec<Diagnostic>,
+    pub si_diags: Vec<Diagnostic>,
+    pub si: SignalIntegrityReport,
     pub part_powers: Vec<PartPower>,
     pub total_power_w: f64,
     pub autofix_attempts: usize,
@@ -218,14 +221,15 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
     }
 
     // 2. Minimum trace width & board edge clearance
+    let min_allowed_w = rules.trace_mm.min(rules.diff_width_mm);
     for (ti, tr) in board.traces.iter().enumerate() {
-        if tr.width < rules.trace_mm - 1e-4 {
+        if tr.width < min_allowed_w - 1e-4 {
             diags.push(Diagnostic {
                 code: "DRC-002".to_string(),
                 severity: Severity::Error,
                 message: format!(
                     "Trace #{ti} width {:.3}mm is below minimum {:.3}mm",
-                    tr.width, rules.trace_mm
+                    tr.width, min_allowed_w
                 ),
             });
         }
@@ -425,6 +429,53 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
         }
     }
 
+    // 8. Board keepout zone violations (traces, vias, and non-fixed part courtyards)
+    for ko in &circuit.board.keepouts {
+        for (ti, tr) in board.traces.iter().enumerate() {
+            let d = segment_to_rect_dist(Point::new(tr.x0, tr.y0), Point::new(tr.x1, tr.y1), ko.rect);
+            if d < tr.width * 0.5 + clr - tol {
+                diags.push(Diagnostic {
+                    code: "DRC-009".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Trace #{ti} ('{}') on {} violates keepout zone '{}'",
+                        circuit.nets[tr.net_idx].name,
+                        tr.layer.kicad_name(),
+                        ko.name
+                    ),
+                });
+            }
+        }
+        for (vi, v) in board.vias.iter().enumerate() {
+            let d = ko.rect.dist_to_point(Point::new(v.x, v.y));
+            if d < v.size * 0.5 + clr - tol {
+                diags.push(Diagnostic {
+                    code: "DRC-009".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Via #{vi} ('{}') violates keepout zone '{}'",
+                        circuit.nets[v.net_idx].name, ko.name
+                    ),
+                });
+            }
+        }
+        for pl in &board.placements {
+            if pl.fixed {
+                continue;
+            }
+            if pl.courtyard(circuit).intersects(ko.rect) {
+                diags.push(Diagnostic {
+                    code: "DRC-009".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Component {} courtyard intrudes into keepout zone '{}'",
+                        circuit.parts[pl.part_idx].designator, ko.name
+                    ),
+                });
+            }
+        }
+    }
+
     diags
 }
 
@@ -507,10 +558,46 @@ pub fn evaluate_hardware(
         part_powers = op.part_powers;
     }
 
+    // Signal Integrity impedance & differential skew audit
+    let si = analyze_signal_integrity(circuit, board);
+    let mut si_diags = Vec::new();
+    for nr in &si.nets {
+        if let (Some(target), Some(dev)) = (nr.target_z_ohm, nr.deviation_pct)
+            && dev.abs() > 15.0
+        {
+            let rec_str = nr
+                .recommended_width_mm
+                .map(|w| format!("; recommended trace width ≈ {w:.3}mm"))
+                .unwrap_or_default();
+            si_diags.push(Diagnostic {
+                code: "SI-001".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "Net '{}' ({}) computed {:.1}Ω vs target {:.1}Ω ({:+.1}%){rec_str}",
+                    nr.net_name, nr.topology, nr.computed_z_ohm, target, dev
+                ),
+            });
+        }
+    }
+    for dp in &si.diff_pairs {
+        if dp.skew_mm > 3.5 {
+            si_diags.push(Diagnostic {
+                code: "SI-002".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "Diff pair '{}' ({}/{}) intra-pair skew {:.2}mm ({:.1}ps)",
+                    dp.pair_name, dp.net_p, dp.net_n, dp.skew_mm, dp.skew_ps
+                ),
+            });
+        }
+    }
+
     EvalReport {
         erc,
         drc,
         thermal,
+        si_diags,
+        si,
         part_powers,
         total_power_w,
         autofix_attempts,

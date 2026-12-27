@@ -3,6 +3,11 @@ board "ESP32-C3 4-Layer IoT Node" {
   size: 64mm x 40mm
   layers: 4
   mask: blue
+  thickness: 1.6mm
+  substrate_er: 4.4
+  copper_oz: 1oz
+  prepreg: 0.20mm
+  keepout "RF_ANTENNA" rect(52mm, 2mm, 62mm, 10mm)
   rules {
     trace: 0.25mm
     power_trace: 0.50mm
@@ -39,8 +44,8 @@ nets {
   VBUS  { J1.VBUS, C1.1, U1.IN }                                          @power(width=0.50mm)
   CC1   { J1.CC1, R1.1 }
   CC2   { J1.CC2, R2.1 }
-  DP    { J1.DP, U2.USB_DP }                                              @diff(pair=USB, width=0.25mm, gap=0.20mm)
-  DN    { J1.DN, U2.USB_DN }                                              @diff(pair=USB, width=0.25mm, gap=0.20mm)
+  DP    { J1.DP, U2.USB_DP }                                              @diff_pair(pair=USB, width=0.25mm, gap=0.20mm, impedance=90ohm)
+  DN    { J1.DN, U2.USB_DN }                                              @diff_pair(pair=USB, width=0.25mm, gap=0.20mm, impedance=90ohm)
   V3V3  { U1.OUT, C2.1, C3.1, U2.VDD, R3.1, U3.VDD, C4.1, R4.1, R5.1, J2.1 } @power(width=0.50mm)
   EN    { R3.2, SW1.1, U2.EN }
   SCL   { U2.SCL, U3.SCL, R4.2 }
@@ -56,6 +61,8 @@ sim {
   supply VBUS = step(v1=0V, v2=5.0V, at=0.15ms, rise=0.35ms)
   op
   tran 0s..2.5ms step 15us uic probe(VBUS, V3V3, LED_A)
+  temp -40C..85C step 25C probe(V3V3, LED_A)
+  mc runs=25 tol=5% probe(V3V3)
   assert op V(V3V3) in 3.20V..3.38V
   assert op V(LED_A) in 1.90V..2.30V
 }

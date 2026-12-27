@@ -9,7 +9,30 @@ use crate::library::PartKind;
 use crate::math::solve_linear_real;
 
 const VT: f64 = 0.025_851_99; // Thermal voltage kT/q at 300 K (V)
+const T_NOM_K: f64 = 300.0; // Nominal SPICE reference temperature (26.85 °C)
+const K_B_OVER_Q: f64 = 8.617_333_262e-5; // Boltzmann constant / elementary charge (V/K)
 const GMIN_DEFAULT: f64 = 1e-12;
+
+/// Thermal voltage `V_T = k_B * T / q` at temperature `temp_c` (°C).
+#[inline]
+pub fn thermal_voltage(temp_c: f64) -> f64 {
+    let t_k = (temp_c + 273.15).max(50.0);
+    K_B_OVER_Q * t_k
+}
+
+/// SPICE temperature scaling for diode/BJT reverse saturation current `I_S(T)`.
+#[inline]
+pub fn scale_is_for_temp(is_nom: f64, n_id: f64, eg_ev: f64, temp_c: f64) -> f64 {
+    let t_k = (temp_c + 273.15).max(50.0);
+    if (t_k - T_NOM_K).abs() < 1e-4 {
+        return is_nom;
+    }
+    let ratio = t_k / T_NOM_K;
+    let vt_nom = K_B_OVER_Q * T_NOM_K;
+    let xti = 3.0;
+    let expo = ((eg_ev / (n_id * vt_nom)) * (1.0 - T_NOM_K / t_k)).clamp(-60.0, 60.0);
+    (is_nom * ratio.powf(xti / n_id) * expo.exp()).max(1e-30)
+}
 
 /// Compiled MNA simulation netlist with internal nodes and branch currents.
 #[derive(Debug, Clone)]
@@ -23,6 +46,8 @@ pub(crate) struct SpiceNetlist {
     pub net_to_node: BTreeMap<String, usize>,
     /// Original display name for each node `1..=num_nodes`.
     pub node_names: Vec<String>,
+    /// Operating temperature in °C (default 26.85 °C = 300 K).
+    pub temp_c: f64,
     pub elements: Vec<SpiceElem>,
 }
 
@@ -81,6 +106,7 @@ pub(crate) enum SpiceElem {
         n_k: usize,
         is: f64,
         n_id: f64,
+        eg: f64,
         vz: Option<f64>,
     },
     Bjt {
@@ -211,12 +237,40 @@ pub struct AssertionOutcome {
     pub actual: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct TempSweepResult {
+    pub temps_c: Vec<f64>,
+    pub traces: BTreeMap<String, Vec<f64>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct McChannelStats {
+    pub nominal: f64,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+    pub std_dev: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonteCarloResult {
+    pub runs: usize,
+    pub seed: u64,
+    pub tol_pct: f64,
+    pub channels: BTreeMap<String, McChannelStats>,
+    pub ac_cutoff_hz: Option<McChannelStats>,
+    pub assertions_passed: usize,
+    pub assertions_total: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
     pub dc_sweeps: Vec<DcSweepResult>,
     pub ac: Vec<AcResult>,
     pub transients: Vec<TransientResult>,
+    pub temp_sweeps: Vec<TempSweepResult>,
+    pub monte_carlo: Vec<MonteCarloResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -331,6 +385,11 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
                     let is = part.param("is").unwrap_or(def_is);
                     let n_id = part.param("n").unwrap_or(def_n);
                     let vz = part.param("vz").or(def_vz);
+                    let eg = match part.spec.kind {
+                        PartKind::Schottky => 0.69,
+                        PartKind::Led => 1.95,
+                        _ => 1.11,
+                    };
                     elements.push(SpiceElem::Diode {
                         name: des,
                         part_idx: Some(p_idx),
@@ -338,6 +397,7 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
                         n_k: nk,
                         is,
                         n_id,
+                        eg,
                         vz,
                     });
                 }
@@ -560,8 +620,39 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
         num_branches: next_branch,
         net_to_node,
         node_names,
+        temp_c: T_NOM_K - 273.15,
         elements,
     })
+}
+
+/// Produce a temperature-scaled copy of `base` at operating temperature `temp_c` (°C).
+pub(crate) fn netlist_at_temp(base: &SpiceNetlist, circuit: &Circuit, temp_c: f64) -> SpiceNetlist {
+    let dt = temp_c - (T_NOM_K - 273.15);
+    let mut nl = base.clone();
+    nl.temp_c = temp_c;
+    for elem in &mut nl.elements {
+        match elem {
+            SpiceElem::Resistor { part_idx, r, .. } => {
+                let tc1 = part_idx
+                    .and_then(|idx| circuit.parts.get(idx))
+                    .and_then(|p| p.param("tc1"))
+                    .unwrap_or(100e-6); // 100 ppm/°C typical thick-film resistor
+                *r = (*r * (1.0 + tc1 * dt)).max(1e-6);
+            }
+            SpiceElem::Diode { is, n_id, eg, .. } => {
+                *is = scale_is_for_temp(*is, *n_id, *eg, temp_c);
+            }
+            SpiceElem::Bjt { is, bf, .. } => {
+                *is = scale_is_for_temp(*is, 1.0, 1.11, temp_c);
+                *bf = (*bf * (1.0 + 0.005 * dt)).clamp(5.0, 2000.0);
+            }
+            SpiceElem::Ldo { v_ref, .. } => {
+                *v_ref *= 1.0 + 50e-6 * dt;
+            }
+            _ => {}
+        }
+    }
+    nl
 }
 
 /// SPICE3 `pnjlim`: logarithmic voltage step limiter preventing Newton-Raphson overflow on PN junctions.
@@ -634,11 +725,10 @@ fn stamp_rhs(b: &mut [f64], n_pos: usize, n_neg: usize, current_from_pos_to_neg:
     }
 }
 
-/// Evaluate diode current `I(vd)` and dynamic conductance `dI/dvd` (including optional Zener reverse breakdown).
-/// Uses C1-continuous linear continuation above `EXP_LIMIT` so high-Vf LEDs (tiny `I_s`) never saturate or stall NR.
-pub(crate) fn diode_iv(vd: f64, is: f64, n_id: f64, vz: Option<f64>) -> (f64, f64) {
+/// Evaluate diode current `I(vd)` and dynamic conductance `dI/dvd` at thermal voltage `vt`.
+pub(crate) fn diode_iv_vt(vd: f64, is: f64, n_id: f64, vz: Option<f64>, vt: f64) -> (f64, f64) {
     const EXP_LIMIT: f64 = 65.0;
-    let nvt = n_id * VT;
+    let nvt = n_id * vt;
     let arg = vd / nvt;
     let (id_fwd, gd_fwd) = if arg > EXP_LIMIT {
         let e = EXP_LIMIT.exp();
@@ -655,19 +745,24 @@ pub(crate) fn diode_iv(vd: f64, is: f64, n_id: f64, vz: Option<f64>) -> (f64, f6
     let mut gd = gd_fwd + GMIN_DEFAULT;
 
     if let Some(v_zener) = vz {
-        let rev_arg = -(vd + v_zener) / (1.5 * VT);
+        let rev_arg = -(vd + v_zener) / (1.5 * vt);
         let ibv = 1e-3;
         if rev_arg > 45.0 {
             let er = 45.0_f64.exp();
             id -= ibv * er * (1.0 + (rev_arg - 45.0));
-            gd += (ibv / (1.5 * VT)) * er;
+            gd += (ibv / (1.5 * vt)) * er;
         } else if rev_arg > -80.0 {
             let er = rev_arg.exp();
             id -= ibv * er;
-            gd += (ibv / (1.5 * VT)) * er;
+            gd += (ibv / (1.5 * vt)) * er;
         }
     }
     (id, gd)
+}
+
+/// Evaluate diode current `I(vd)` and dynamic conductance `dI/dvd` at nominal 300 K.
+pub(crate) fn diode_iv(vd: f64, is: f64, n_id: f64, vz: Option<f64>) -> (f64, f64) {
+    diode_iv_vt(vd, is, n_id, vz, VT)
 }
 
 /// Smooth soft-minimum `min(a, b)` with smoothness parameter `k` (V), continuously differentiable.
@@ -777,6 +872,7 @@ fn solve_nr_dc(
     // Track limited junction voltages across NR iterations for `pnjlim`
     let mut junc_prev: Vec<f64> = Vec::new();
     let max_iters = 120usize;
+    let vt = thermal_voltage(netlist.temp_c);
 
     for iter in 0..max_iters {
         let mut a = vec![0.0_f64; dim * dim];
@@ -836,7 +932,7 @@ fn solve_nr_dc(
                 }
                 SpiceElem::Diode { n_a, n_k, is, n_id, vz, .. } => {
                     let vd_raw = node_v(&x, *n_a) - node_v(&x, *n_k);
-                    let nvt = *n_id * VT;
+                    let nvt = *n_id * vt;
                     let vcrit = nvt * (nvt / (std::f64::consts::SQRT_2 * (*is).max(1e-30))).max(1.0).ln();
                     let vd = if iter == 0 {
                         vd_raw.clamp(-1.0, vcrit.min(1.6))
@@ -853,7 +949,7 @@ fn solve_nr_dc(
                     }
                     j_idx += 1;
 
-                    let (id, gd) = diode_iv(vd, *is, *n_id, *vz);
+                    let (id, gd) = diode_iv_vt(vd, *is, *n_id, *vz, vt);
                     let ieq = id - gd * vd;
                     stamp_g(&mut a, dim, *n_a, *n_k, gd);
                     stamp_rhs(&mut b, *n_a, *n_k, ieq);
@@ -862,12 +958,12 @@ fn solve_nr_dc(
                     let sign = if *is_npn { 1.0 } else { -1.0 };
                     let vbe_raw = sign * (node_v(&x, *n_b) - node_v(&x, *n_e));
                     let vbc_raw = sign * (node_v(&x, *n_b) - node_v(&x, *n_c));
-                    let vcrit = VT * (VT / (std::f64::consts::SQRT_2 * (*is).max(1e-30))).max(1.0).ln();
+                    let vcrit = vt * (vt / (std::f64::consts::SQRT_2 * (*is).max(1e-30))).max(1.0).ln();
 
                     let vbe = if iter == 0 {
                         vbe_raw.clamp(-1.0, 0.6)
                     } else {
-                        pnjlim(vbe_raw, junc_prev[j_idx], VT, vcrit)
+                        pnjlim(vbe_raw, junc_prev[j_idx], vt, vcrit)
                     };
                     if (vbe - vbe_raw).abs() > 1e-5 {
                         noncon = true;
@@ -882,7 +978,7 @@ fn solve_nr_dc(
                     let vbc = if iter == 0 {
                         vbc_raw.clamp(-1.0, 0.5)
                     } else {
-                        pnjlim(vbc_raw, junc_prev[j_idx], VT, vcrit)
+                        pnjlim(vbc_raw, junc_prev[j_idx], vt, vcrit)
                     };
                     if (vbc - vbc_raw).abs() > 1e-5 {
                         noncon = true;
@@ -894,12 +990,12 @@ fn solve_nr_dc(
                     }
                     j_idx += 1;
 
-                    let ef = (vbe / VT).clamp(-80.0, 40.0).exp();
-                    let er = (vbc / VT).clamp(-80.0, 40.0).exp();
+                    let ef = (vbe / vt).clamp(-80.0, 40.0).exp();
+                    let er = (vbc / vt).clamp(-80.0, 40.0).exp();
                     let ifwd = *is * (ef - 1.0);
                     let irev = *is * (er - 1.0);
-                    let gf = (*is / VT) * ef + gmin;
-                    let gr = (*is / VT) * er + gmin;
+                    let gf = (*is / vt) * ef + gmin;
+                    let gr = (*is / vt) * er + gmin;
 
                     let ic = sign * (ifwd - irev * (1.0 + 1.0 / *br));
                     let ib = sign * (ifwd / *bf + irev / *br);
@@ -1254,7 +1350,9 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     sweep_values.push(val);
                     for p in &probe_nets {
                         let v = netlist.node_id(p).map(|nid| node_v(&sol, nid)).unwrap_or(0.0);
-                        traces.get_mut(p).unwrap().push(v);
+                        if let Some(vec) = traces.get_mut(p) {
+                            vec.push(v);
+                        }
                     }
                     prev_x = Some(sol);
                 }
@@ -1302,6 +1400,59 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 )?;
                 report.transients.push(res);
             }
+            AnalysisSpec::TempSweep {
+                t_start_c,
+                t_stop_c,
+                step_c,
+                probes,
+            } => {
+                let probe_nets: Vec<String> = if probes.is_empty() {
+                    circuit
+                        .nets
+                        .iter()
+                        .filter(|n| !n.is_ground)
+                        .take(4)
+                        .map(|n| n.name.clone())
+                        .collect()
+                } else {
+                    probes.clone()
+                };
+                let mut temps_c = Vec::new();
+                let mut traces: BTreeMap<String, Vec<f64>> = probe_nets
+                    .iter()
+                    .map(|p| (p.clone(), Vec::new()))
+                    .collect();
+
+                let dir = if *t_stop_c >= *t_start_c { 1.0 } else { -1.0 };
+                let s = step_c.abs().max(0.5);
+                let n_steps = (((t_stop_c - t_start_c).abs() / s).round() as usize).clamp(1, 200);
+                let mut prev_x: Option<Vec<f64>> = Some(x_op.clone());
+
+                for k in 0..=n_steps {
+                    let tc = if k == n_steps { *t_stop_c } else { t_start_c + dir * (k as f64) * s };
+                    let nl_t = netlist_at_temp(&netlist, circuit, tc);
+                    let (sol, _) = solve_dc_point(&nl_t, None, prev_x.as_deref())?;
+                    temps_c.push(tc);
+                    for p in &probe_nets {
+                        let v = nl_t.node_id(p).map(|nid| node_v(&sol, nid)).unwrap_or(0.0);
+                        if let Some(vec) = traces.get_mut(p) {
+                            vec.push(v);
+                        }
+                    }
+                    prev_x = Some(sol);
+                }
+
+                report.temp_sweeps.push(TempSweepResult { temps_c, traces });
+            }
+            AnalysisSpec::MonteCarlo {
+                runs,
+                tol_override,
+                seed,
+                probes,
+            } => {
+                let mc = run_monte_carlo(circuit, &netlist, &x_op, *runs, *tol_override, *seed, probes)?;
+                report.monte_carlo.push(mc);
+            }
         }
     }
 
@@ -1344,6 +1495,209 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
     }
 
     Ok(report)
+}
+
+/// Deterministic Box-Muller Gaussian PRNG for reproducible Monte Carlo tolerance analysis.
+struct McRng(u64);
+impl McRng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1) ^ 0x9E37_79B9_7F4A_7C15)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn next_uniform(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)).clamp(1e-12, 1.0 - 1e-12)
+    }
+    /// Standard normal sample clamped to `[-3.0, +3.0]` sigma (3-sigma tolerance band).
+    fn next_gauss_clamped(&mut self) -> f64 {
+        let u1 = self.next_uniform();
+        let u2 = self.next_uniform();
+        let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+        z.clamp(-3.0, 3.0) / 3.0 // Normalized to [-1, +1] where ±1 corresponds to ±tol
+    }
+}
+
+fn summarize_samples(nominal: f64, samples: &[f64]) -> McChannelStats {
+    if samples.is_empty() {
+        return McChannelStats {
+            nominal,
+            min: nominal,
+            max: nominal,
+            mean: nominal,
+            std_dev: 0.0,
+        };
+    }
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut sum = 0.0;
+    for &v in samples {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+        sum += v;
+    }
+    let mean = sum / (samples.len() as f64);
+    let var = samples.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (samples.len() as f64);
+    McChannelStats {
+        nominal,
+        min: min_v,
+        max: max_v,
+        mean,
+        std_dev: var.sqrt(),
+    }
+}
+
+fn run_monte_carlo(
+    circuit: &Circuit,
+    base: &SpiceNetlist,
+    x_nom: &[f64],
+    runs: usize,
+    tol_override: Option<f64>,
+    seed: u64,
+    probes: &[String],
+) -> Result<MonteCarloResult, String> {
+    let probe_nets: Vec<String> = if probes.is_empty() {
+        circuit
+            .nets
+            .iter()
+            .filter(|n| !n.is_ground)
+            .take(4)
+            .map(|n| n.name.clone())
+            .collect()
+    } else {
+        probes.to_vec()
+    };
+
+    let mut samples: BTreeMap<String, Vec<f64>> = probe_nets
+        .iter()
+        .map(|p| (p.clone(), Vec::with_capacity(runs)))
+        .collect();
+
+    // Check if an AC analysis is also configured so MC can report cutoff-frequency spread!
+    let first_ac = circuit.sim.analyses.iter().find_map(|a| {
+        if let AnalysisSpec::Ac { f_start, f_stop, points, input_source, output_net } = a {
+            Some((*f_start, *f_stop, (*points).min(80), input_source.clone(), output_net.clone()))
+        } else {
+            None
+        }
+    });
+    let mut ac_fc_samples: Vec<f64> = Vec::new();
+    let nom_ac_fc = if let Some((fs, fe, pts, ref inp, ref outn)) = first_ac {
+        crate::spice_ac::run_ac_analysis(base, x_nom, fs, fe, pts, inp, outn)
+            .ok()
+            .and_then(|a| a.cutoff_3db_hz)
+    } else {
+        None
+    };
+
+    let mut rng = McRng::new(seed);
+    let mut assertions_passed = 0usize;
+    let mut assertions_total = 0usize;
+
+    for _run in 0..runs {
+        let mut nl = base.clone();
+        for elem in &mut nl.elements {
+            match elem {
+                SpiceElem::Resistor { part_idx, r, .. } => {
+                    let tol = part_idx
+                        .and_then(|idx| circuit.parts.get(idx))
+                        .and_then(|p| p.param("tol"))
+                        .or(tol_override)
+                        .unwrap_or(0.01); // 1% default resistor tolerance
+                    let factor = 1.0 + rng.next_gauss_clamped() * tol;
+                    *r = (*r * factor).max(1e-6);
+                }
+                SpiceElem::Capacitor { part_idx, c, .. } => {
+                    let tol = part_idx
+                        .and_then(|idx| circuit.parts.get(idx))
+                        .and_then(|p| p.param("tol"))
+                        .or(tol_override)
+                        .unwrap_or(0.05); // 5% default C0G/X7R tolerance
+                    let factor = 1.0 + rng.next_gauss_clamped() * tol;
+                    *c = (*c * factor).max(1e-15);
+                }
+                SpiceElem::Inductor { part_idx, l, .. } => {
+                    let tol = part_idx
+                        .and_then(|idx| circuit.parts.get(idx))
+                        .and_then(|p| p.param("tol"))
+                        .or(tol_override)
+                        .unwrap_or(0.10);
+                    let factor = 1.0 + rng.next_gauss_clamped() * tol;
+                    *l = (*l * factor).max(1e-12);
+                }
+                SpiceElem::Ldo { part_idx, v_ref, .. } => {
+                    let tol = part_idx
+                        .and_then(|idx| circuit.parts.get(idx))
+                        .and_then(|p| p.param("tol"))
+                        .or(tol_override.map(|t| t.min(0.02)))
+                        .unwrap_or(0.01);
+                    let factor = 1.0 + rng.next_gauss_clamped() * tol;
+                    *v_ref = (*v_ref * factor).max(0.5);
+                }
+                _ => {}
+            }
+        }
+
+        let (sol, _) = solve_dc_point(&nl, None, Some(x_nom))?;
+        for p in &probe_nets {
+            let v = nl.node_id(p).map(|nid| node_v(&sol, nid)).unwrap_or(0.0);
+            if let Some(vec) = samples.get_mut(p) {
+                vec.push(v);
+            }
+        }
+
+        let run_ac_fc = if let Some((fs, fe, pts, ref inp, ref outn)) = first_ac {
+            let fc = crate::spice_ac::run_ac_analysis(&nl, &sol, fs, fe, pts, inp, outn)
+                .ok()
+                .and_then(|a| a.cutoff_3db_hz);
+            if let Some(f) = fc {
+                ac_fc_samples.push(f);
+            }
+            fc
+        } else {
+            None
+        };
+
+        for a in &circuit.sim.assertions {
+            assertions_total += 1;
+            let ok = match a {
+                SimAssertion::OpVoltageRange { net, min_v, max_v } => {
+                    let v = nl.node_id(net).map(|nid| node_v(&sol, nid)).unwrap_or(f64::NAN);
+                    v.is_finite() && v >= *min_v && v <= *max_v
+                }
+                SimAssertion::AcCutoffRange { min_hz, max_hz, .. } => {
+                    run_ac_fc.is_some_and(|f| f >= *min_hz && f <= *max_hz)
+                }
+            };
+            if ok {
+                assertions_passed += 1;
+            }
+        }
+    }
+
+    let mut channels = BTreeMap::new();
+    for p in &probe_nets {
+        let nom = base.node_id(p).map(|nid| node_v(x_nom, nid)).unwrap_or(0.0);
+        let vals = samples.get(p).map(Vec::as_slice).unwrap_or(&[]);
+        channels.insert(p.clone(), summarize_samples(nom, vals));
+    }
+
+    let ac_cutoff_hz = nom_ac_fc.map(|nom| summarize_samples(nom, &ac_fc_samples));
+
+    Ok(MonteCarloResult {
+        runs,
+        seed,
+        tol_pct: tol_override.unwrap_or(0.05) * 100.0,
+        channels,
+        ac_cutoff_hz,
+        assertions_passed,
+        assertions_total,
+    })
 }
 
 #[cfg(test)]

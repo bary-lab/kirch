@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::library::ComponentSpec;
+use crate::math::Rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskColor {
@@ -52,6 +53,13 @@ impl Default for DesignRules {
     }
 }
 
+/// Rectangular board keepout zone (honored by placement, router, copper pour, DRC, and KiCad export).
+#[derive(Debug, Clone)]
+pub struct KeepoutZone {
+    pub name: String,
+    pub rect: Rect,
+}
+
 #[derive(Debug, Clone)]
 pub struct BoardSpec {
     pub name: String,
@@ -59,7 +67,38 @@ pub struct BoardSpec {
     pub height_mm: f64,
     pub layers: u8,
     pub mask: MaskColor,
+    /// Total PCB laminate thickness in mm (default 1.6 mm).
+    pub thickness_mm: f64,
+    /// Substrate relative dielectric constant ε_r (FR-4 default 4.4).
+    pub substrate_er: f64,
+    /// Outer copper weight in oz/ft² (1.0 oz ≈ 0.035 mm).
+    pub copper_oz: f64,
+    /// Outer-to-inner prepreg height in mm for 4-layer stackups (default 0.20 mm).
+    pub prepreg_mm: Option<f64>,
+    pub keepouts: Vec<KeepoutZone>,
     pub rules: DesignRules,
+}
+
+impl BoardSpec {
+    /// Physical copper thickness in millimeters (`1 oz ≈ 0.035 mm`).
+    pub fn copper_thickness_mm(&self) -> f64 {
+        (self.copper_oz * 0.035).clamp(0.012, 0.28)
+    }
+
+    /// Dielectric height `h` beneath outer microstrip traces (F.Cu / B.Cu) in mm.
+    pub fn outer_dielectric_h_mm(&self) -> f64 {
+        if self.layers >= 4 {
+            self.prepreg_mm.unwrap_or(0.20).clamp(0.05, self.thickness_mm * 0.45)
+        } else {
+            self.thickness_mm.clamp(0.2, 6.0)
+        }
+    }
+
+    /// Total reference-plane spacing `b` for inner stripline layers on 4-layer stackups in mm.
+    pub fn inner_dielectric_b_mm(&self) -> f64 {
+        let h_out = self.outer_dielectric_h_mm();
+        (self.thickness_mm - 2.0 * h_out).max(0.25)
+    }
 }
 
 impl Default for BoardSpec {
@@ -70,6 +109,11 @@ impl Default for BoardSpec {
             height_mm: 35.0,
             layers: 2,
             mask: MaskColor::Green,
+            thickness_mm: 1.6,
+            substrate_er: 4.4,
+            copper_oz: 1.0,
+            prepreg_mm: None,
+            keepouts: Vec::new(),
             rules: DesignRules::default(),
         }
     }
@@ -118,6 +162,8 @@ pub struct Net {
     pub class: NetClass,
     pub is_pour: bool,
     pub is_ground: bool,
+    /// Optional target impedance in Ohms (`Z0` for single-ended, `Zdiff` for differential pair).
+    pub target_impedance_ohm: Option<f64>,
 }
 
 impl Net {
@@ -271,6 +317,18 @@ pub enum AnalysisSpec {
         t_stop: f64,
         t_step: f64,
         uic: bool,
+        probes: Vec<String>,
+    },
+    TempSweep {
+        t_start_c: f64,
+        t_stop_c: f64,
+        step_c: f64,
+        probes: Vec<String>,
+    },
+    MonteCarlo {
+        runs: usize,
+        tol_override: Option<f64>,
+        seed: u64,
         probes: Vec<String>,
     },
 }

@@ -182,7 +182,16 @@ pub struct CopperPour {
     pub thermal_spokes: Vec<TraceSegment>,
 }
 
-/// Complete physical PCB board layout, routing, copper pours, and silkscreen labels.
+/// Tapered copper teardrop fillet at a trace-to-pad or trace-to-via junction.
+#[derive(Debug, Clone)]
+pub struct Teardrop {
+    pub net_idx: usize,
+    pub layer: CopperLayer,
+    /// 4 corners in board mm coordinates forming a convex trapezoid fillet.
+    pub pts: [(f64, f64); 4],
+}
+
+/// Complete physical PCB board layout, routing, copper pours, teardrops, and silkscreen labels.
 #[derive(Debug, Clone)]
 pub struct PcbBoard {
     pub width_mm: f64,
@@ -191,6 +200,7 @@ pub struct PcbBoard {
     pub placements: Vec<PlacedPart>,
     pub pads: Vec<PadWorld>,
     pub traces: Vec<TraceSegment>,
+    pub teardrops: Vec<Teardrop>,
     pub vias: Vec<Via>,
     pub airwires: Vec<Airwire>,
     pub pours: Vec<CopperPour>,
@@ -345,7 +355,7 @@ fn eval_placement_energy(
         }
     }
 
-    // 2. Board boundary margin penalty
+    // 2. Board boundary margin & keepout zone penalty
     let edge_m = (circuit.board.rules.edge_clearance_mm + 1.0).max(1.5);
     let mut bound_pen = 0.0;
     for (i, r) in rects.iter().enumerate() {
@@ -363,6 +373,14 @@ fn eval_placement_energy(
         }
         if r.max_y > bh - edge_m {
             bound_pen += (r.max_y - (bh - edge_m)) * 600.0;
+        }
+        for ko in &circuit.board.keepouts {
+            let ko_exp = ko.rect.expand(0.35);
+            if r.intersects(ko_exp) {
+                let ox = r.max_x.min(ko_exp.max_x) - r.min_x.max(ko_exp.min_x);
+                let oy = r.max_y.min(ko_exp.max_y) - r.min_y.max(ko_exp.min_y);
+                bound_pen += (ox * oy + ox + oy + 1.0) * 1800.0;
+            }
         }
     }
 
@@ -566,6 +584,7 @@ pub fn auto_place_pcb(circuit: &Circuit, seed_offset: u64) -> PcbBoard {
         placements,
         pads: Vec::new(),
         traces: Vec::new(),
+        teardrops: Vec::new(),
         vias: Vec::new(),
         airwires: Vec::new(),
         pours: Vec::new(),
@@ -609,10 +628,10 @@ mod tests {
         let board = auto_place_pcb(&c, 0);
         assert_eq!(board.placements.len(), 9);
         // Verify zero courtyard overlap among all placed parts
-        for i in 0..board.placements.len() {
-            let ri = board.placements[i].courtyard(&c);
-            for j in (i + 1)..board.placements.len() {
-                let rj = board.placements[j].courtyard(&c);
+        for (i, pi) in board.placements.iter().enumerate() {
+            let ri = pi.courtyard(&c);
+            for (j, pj) in board.placements.iter().enumerate().skip(i + 1) {
+                let rj = pj.courtyard(&c);
                 assert!(
                     !ri.intersects(rj),
                     "overlap between {} and {}",

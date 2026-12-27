@@ -13,7 +13,8 @@ use crate::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_lab
 use crate::plot::{render_bode_png, render_dc_sweep_png, render_transient_png};
 use crate::router::route_pcb;
 use crate::schematic::{SchematicLayout, layout_schematic, render_schematic_png, render_schematic_svg};
-use crate::spice::{SimReport, run_all_simulations};
+use crate::si::SignalIntegrityReport;
+use crate::spice::{McChannelStats, SimReport, run_all_simulations};
 
 #[derive(Debug, Clone)]
 pub struct PipelineTimings {
@@ -165,6 +166,87 @@ pub fn diag_to_json(d: &Diagnostic) -> Json {
     ])
 }
 
+pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let st = &si.stackup;
+    let stackup = Json::obj(vec![
+        ("layers", Json::Number(st.layers as f64)),
+        ("thickness_mm", Json::Number(r2(st.thickness_mm))),
+        ("substrate_er", Json::Number(r2(st.substrate_er))),
+        ("copper_oz", Json::Number(r2(st.copper_oz))),
+        ("outer_h_mm", Json::Number(r3(st.outer_h_mm))),
+        ("default_microstrip_z0_ohm", Json::Number(r2(st.default_microstrip_z0_ohm))),
+        ("default_diff_z_ohm", Json::Number(r2(st.default_diff_z_ohm))),
+        (
+            "inner_stripline_z0_ohm",
+            st.inner_stripline_z0_ohm
+                .map(|z| Json::Number(r2(z)))
+                .unwrap_or(Json::Null),
+        ),
+        ("recommended_50ohm_width_mm", Json::Number(r3(st.recommended_50ohm_width_mm))),
+        ("recommended_90ohm_diff_width_mm", Json::Number(r3(st.recommended_90ohm_diff_width_mm))),
+    ]);
+
+    let nets: Vec<Json> = si
+        .nets
+        .iter()
+        .map(|n| {
+            Json::obj(vec![
+                ("net", Json::str_val(&n.net_name)),
+                ("topology", Json::str_val(&n.topology)),
+                ("width_mm", Json::Number(r3(n.trace_width_mm))),
+                ("gap_mm", n.diff_gap_mm.map(|g| Json::Number(r3(g))).unwrap_or(Json::Null)),
+                ("computed_z_ohm", Json::Number(r2(n.computed_z_ohm))),
+                ("target_z_ohm", n.target_z_ohm.map(|z| Json::Number(r2(z))).unwrap_or(Json::Null)),
+                ("deviation_pct", n.deviation_pct.map(|d| Json::Number(r2(d))).unwrap_or(Json::Null)),
+                (
+                    "recommended_width_mm",
+                    n.recommended_width_mm
+                        .map(|w| Json::Number(r3(w)))
+                        .unwrap_or(Json::Null),
+                ),
+                ("routed_length_mm", Json::Number(r2(n.routed_length_mm))),
+                ("prop_delay_ps", Json::Number(r2(n.prop_delay_ps))),
+            ])
+        })
+        .collect();
+
+    let diff_pairs: Vec<Json> = si
+        .diff_pairs
+        .iter()
+        .map(|dp| {
+            Json::obj(vec![
+                ("pair", Json::str_val(&dp.pair_name)),
+                ("net_p", Json::str_val(&dp.net_p)),
+                ("net_n", Json::str_val(&dp.net_n)),
+                ("length_p_mm", Json::Number(r2(dp.length_p_mm))),
+                ("length_n_mm", Json::Number(r2(dp.length_n_mm))),
+                ("skew_mm", Json::Number(r2(dp.skew_mm))),
+                ("skew_ps", Json::Number(r2(dp.skew_ps))),
+                ("z_diff_ohm", Json::Number(r2(dp.z_diff_ohm))),
+            ])
+        })
+        .collect();
+
+    Json::obj(vec![
+        ("stackup", stackup),
+        ("controlled_nets", Json::Array(nets)),
+        ("diff_pairs", Json::Array(diff_pairs)),
+    ])
+}
+
+fn mc_stats_to_json(st: &McChannelStats) -> Json {
+    let r4 = |v: f64| (v * 1e4).round() / 1e4;
+    Json::obj(vec![
+        ("nominal", Json::Number(r4(st.nominal))),
+        ("min", Json::Number(r4(st.min))),
+        ("max", Json::Number(r4(st.max))),
+        ("mean", Json::Number(r4(st.mean))),
+        ("std_dev", Json::Number(r4(st.std_dev))),
+    ])
+}
+
 pub fn sim_to_json(sim: &SimReport) -> Json {
     let op_json = match &sim.op {
         Some(op) => {
@@ -258,10 +340,63 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let temp_sweeps: Vec<Json> = sim
+        .temp_sweeps
+        .iter()
+        .map(|ts| {
+            let traces: Vec<(String, Json)> = ts
+                .traces
+                .iter()
+                .map(|(k, vals)| {
+                    (
+                        k.clone(),
+                        Json::Array(vals.iter().map(|&v| Json::Number((v * 1e4).round() / 1e4)).collect()),
+                    )
+                })
+                .collect();
+            Json::obj(vec![
+                (
+                    "temps_c",
+                    Json::Array(ts.temps_c.iter().map(|&t| Json::Number((t * 100.0).round() / 100.0)).collect()),
+                ),
+                ("traces_v", Json::Object(traces)),
+            ])
+        })
+        .collect();
+
+    let monte_carlo: Vec<Json> = sim
+        .monte_carlo
+        .iter()
+        .map(|mc| {
+            let channels: Vec<(String, Json)> = mc
+                .channels
+                .iter()
+                .map(|(k, st)| (k.clone(), mc_stats_to_json(st)))
+                .collect();
+            Json::obj(vec![
+                ("runs", Json::Number(mc.runs as f64)),
+                ("seed", Json::Number(mc.seed as f64)),
+                ("tol_pct", Json::Number((mc.tol_pct * 100.0).round() / 100.0)),
+                ("channels", Json::Object(channels)),
+                (
+                    "ac_cutoff_hz",
+                    mc.ac_cutoff_hz
+                        .as_ref()
+                        .map(mc_stats_to_json)
+                        .unwrap_or(Json::Null),
+                ),
+                ("assertions_passed", Json::Number(mc.assertions_passed as f64)),
+                ("assertions_total", Json::Number(mc.assertions_total as f64)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
         ("transient", Json::Array(tran_json)),
+        ("temp_sweeps", Json::Array(temp_sweeps)),
+        ("monte_carlo", Json::Array(monte_carlo)),
         ("assertions", Json::Array(assertions)),
     ])
 }
@@ -282,12 +417,15 @@ pub fn outcome_to_json(out: &BuildOutcome) -> Json {
         ("routing_pct", Json::Number((out.board.routing_completion_pct(&out.circuit) * 100.0).round() / 100.0)),
         ("trace_length_mm", Json::Number((out.board.total_trace_length_mm() * 100.0).round() / 100.0)),
         ("vias", Json::Number(out.board.vias.len() as f64)),
+        ("teardrops", Json::Number(out.board.teardrops.len() as f64)),
         ("airwires", Json::Number(out.board.airwires.len() as f64)),
         ("erc_errors", Json::Number(out.eval.erc_errors() as f64)),
         ("drc_errors", Json::Number(out.eval.drc_errors() as f64)),
         ("erc", Json::Array(out.eval.erc.iter().map(diag_to_json).collect())),
         ("drc", Json::Array(out.eval.drc.iter().map(diag_to_json).collect())),
         ("thermal", Json::Array(out.eval.thermal.iter().map(diag_to_json).collect())),
+        ("si_diagnostics", Json::Array(out.eval.si_diags.iter().map(diag_to_json).collect())),
+        ("signal_integrity", si_to_json(&out.eval.si)),
         ("simulation", sim_to_json(&out.sim)),
         (
             "timings_ms",
@@ -312,6 +450,7 @@ pub fn outcome_to_json(out: &BuildOutcome) -> Json {
                 ("cpl_csv", Json::str_val(out.artifacts.export.cpl_file.display().to_string())),
                 ("kicad_sch", Json::str_val(out.artifacts.export.kicad_sch.display().to_string())),
                 ("kicad_pcb", Json::str_val(out.artifacts.export.kicad_pcb.display().to_string())),
+                ("model_3d_glb", Json::str_val(out.artifacts.export.model_3d_glb.display().to_string())),
                 (
                     "gerbers",
                     Json::Array(

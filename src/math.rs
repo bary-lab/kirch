@@ -367,6 +367,8 @@ pub fn parse_eng_value(raw: &str) -> Result<f64, String> {
         "deg" => return Ok(num),
         "rad" => return Ok(num.to_degrees()),
         "%" => return Ok(num * 0.01),
+        "oz" | "OZ" => return Ok(num),
+        "C" | "degC" | "°C" => return Ok(num),
         _ => {}
     }
 
@@ -378,14 +380,16 @@ pub fn parse_eng_value(raw: &str) -> Result<f64, String> {
     // Check base units without prefix first
     if matches!(
         suffix,
-        "V" | "v" | "A" | "a" | "F" | "f" | "H" | "h" | "Hz" | "hz" | "s" | "W" | "w" | "ohm" | "Ohm" | "OHM" | "Ω" | "R"
+        "V" | "v" | "A" | "a" | "F" | "f" | "H" | "h" | "Hz" | "hz" | "s" | "W" | "w" | "ohm" | "Ohm" | "OHM" | "ohms" | "OHMS" | "Ω" | "R"
     ) {
         return Ok(num);
     }
 
     // Extract single-char SI prefix (handle 'µ' / 'μ' UTF-8)
     let mut chars = suffix.chars();
-    let first = chars.next().unwrap();
+    let Some(first) = chars.next() else {
+        return Ok(num);
+    };
     let rest = chars.as_str();
 
     // Ensure rest is empty or a valid electrical unit

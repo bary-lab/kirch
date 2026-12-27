@@ -10,13 +10,14 @@ use kirch::dsl::parse_kirch;
 use kirch::export::{
     export_all_manufacturing, validate_excellon_syntax, validate_gerber_syntax, validate_sexpr_balanced,
 };
+use kirch::export_3d::validate_glb_syntax;
 use kirch::json::Json;
 use kirch::library::{all_canonical_types, lookup_component};
 use kirch::math::format_eng;
 use kirch::mcp::run_mcp_stdio;
 use kirch::pcb::auto_place_pcb;
 use kirch::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
-use kirch::pipeline::{diag_to_json, outcome_to_json, run_full_build, sim_to_json};
+use kirch::pipeline::{diag_to_json, outcome_to_json, run_full_build, si_to_json, sim_to_json};
 use kirch::plot::{render_bode_png, render_dc_sweep_png, render_transient_png};
 use kirch::router::route_pcb;
 use kirch::schematic::layout_schematic;
@@ -150,6 +151,8 @@ fn run() -> Result<(), String> {
                 validate_sexpr_balanced(&kpcb)?;
                 let ksch = fs::read_to_string(&out.artifacts.export.kicad_sch).map_err(|e| e.to_string())?;
                 validate_sexpr_balanced(&ksch)?;
+                let glb = fs::read(&out.artifacts.export.model_3d_glb).map_err(|e| e.to_string())?;
+                validate_glb_syntax(&glb)?;
                 println!(
                     "{:<30} {:>3}L {:>5} {:>7.2} {:>8.2} {:>8.2} {:>8.2} {:>5.1}% {:>5} {:>4} {:>2}/{} OK",
                     out.circuit.board.name,
@@ -244,19 +247,45 @@ fn run() -> Result<(), String> {
                     );
                 }
                 println!(
-                    "PCB Route: {:.1}% routed | {:.1}mm total trace | {} vias | {} airwires",
+                    "PCB Route: {:.1}% routed | {:.1}mm total trace | {} vias | {} teardrops | {} airwires",
                     out.board.routing_completion_pct(&out.circuit),
                     out.board.total_trace_length_mm(),
                     out.board.vias.len(),
+                    out.board.teardrops.len(),
                     out.board.airwires.len()
                 );
+                let st = &out.eval.si.stackup;
                 println!(
-                    "Health: ERC errors={} | DRC errors={} | Thermal alerts={}",
+                    "Stackup SI: {}L {:.1}mm εr={:.1} {:.1}oz | Z0(ms)={:.1}Ω | Zdiff={:.1}Ω | w50={:.3}mm",
+                    st.layers,
+                    st.thickness_mm,
+                    st.substrate_er,
+                    st.copper_oz,
+                    st.default_microstrip_z0_ohm,
+                    st.default_diff_z_ohm,
+                    st.recommended_50ohm_width_mm
+                );
+                for dp in &out.eval.si.diff_pairs {
+                    println!(
+                        "  DiffPair {}: {}/{} = {:.2}/{:.2}mm (skew {:.2}mm / {:.1}ps, Zdiff={:.1}Ω)",
+                        dp.pair_name, dp.net_p, dp.net_n, dp.length_p_mm, dp.length_n_mm, dp.skew_mm, dp.skew_ps, dp.z_diff_ohm
+                    );
+                }
+                println!(
+                    "Health: ERC errors={} | DRC errors={} | Thermal alerts={} | SI notices={}",
                     out.eval.erc_errors(),
                     out.eval.drc_errors(),
-                    out.eval.thermal.len()
+                    out.eval.thermal.len(),
+                    out.eval.si_diags.len()
                 );
-                for d in out.eval.erc.iter().chain(out.eval.drc.iter()).chain(out.eval.thermal.iter()) {
+                for d in out
+                    .eval
+                    .erc
+                    .iter()
+                    .chain(out.eval.drc.iter())
+                    .chain(out.eval.thermal.iter())
+                    .chain(out.eval.si_diags.iter())
+                {
                     println!("  [{} {}] {}", d.severity.as_str().to_uppercase(), d.code, d.message);
                 }
                 println!(
@@ -353,18 +382,27 @@ fn run() -> Result<(), String> {
                     ("erc", Json::Array(ev.erc.iter().map(diag_to_json).collect())),
                     ("drc", Json::Array(ev.drc.iter().map(diag_to_json).collect())),
                     ("thermal", Json::Array(ev.thermal.iter().map(diag_to_json).collect())),
+                    ("si_diagnostics", Json::Array(ev.si_diags.iter().map(diag_to_json).collect())),
+                    ("signal_integrity", si_to_json(&ev.si)),
                 ]);
                 println!("{}", j.to_pretty_string());
             } else {
                 println!(
-                    "Eval ({}): ERC errors={} | DRC errors={} | Power={:.2}mW | Autofix passes={}",
+                    "Eval ({}): ERC errors={} | DRC errors={} | Power={:.2}mW | Z0(ms)={:.1}Ω | Autofix passes={}",
                     circuit.board.name,
                     ev.erc_errors(),
                     ev.drc_errors(),
                     ev.total_power_w * 1000.0,
+                    ev.si.stackup.default_microstrip_z0_ohm,
                     ev.autofix_attempts
                 );
-                for d in ev.erc.iter().chain(ev.drc.iter()).chain(ev.thermal.iter()) {
+                for d in ev
+                    .erc
+                    .iter()
+                    .chain(ev.drc.iter())
+                    .chain(ev.thermal.iter())
+                    .chain(ev.si_diags.iter())
+                {
                     println!("  [{} {}] {}", d.severity.as_str().to_uppercase(), d.code, d.message);
                 }
             }
@@ -386,7 +424,7 @@ fn run() -> Result<(), String> {
             let ev = evaluate_hardware(&circuit, &mut board, opts.autofix);
             let manifest = export_all_manufacturing(&circuit, &sch, &board, &opts.out_dir)?;
             println!(
-                "Exported {} Gerbers + Excellon + BOM/CPL + KiCad (DRC errors={}) -> {}",
+                "Exported {} Gerbers + Excellon + BOM/CPL + KiCad + 3D GLB (DRC errors={}) -> {}",
                 manifest.gerber_files.len(),
                 ev.drc_errors(),
                 opts.out_dir.display()

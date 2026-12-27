@@ -338,7 +338,7 @@ fn compute_pin_positions(part_idx: usize, circuit: &Circuit, cx: f64, cy: f64, b
             place_horiz(&top_ids, cy - bh * 0.5, cy - bh * 0.5 - lead, SchSide::Top, &mut map);
             place_horiz(&bot_ids, cy + bh * 0.5, cy + bh * 0.5 + lead, SchSide::Bottom, &mut map);
 
-            for i in 0..spec.pins.len() {
+            for (i, pin) in spec.pins.iter().enumerate() {
                 if let Some(pos) = map.remove(&i) {
                     out.push(pos);
                 } else {
@@ -348,7 +348,7 @@ fn compute_pin_positions(part_idx: usize, circuit: &Circuit, cx: f64, cy: f64, b
                         body_y: cy,
                         x: cx,
                         y: cy,
-                        side: spec.pins[i].sch_side,
+                        side: pin.sch_side,
                     });
                 }
             }
@@ -448,7 +448,7 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
         cur_x += col_widths[ci] + col_gap;
     }
 
-    let parts: Vec<SchPartLayout> = part_layouts.into_iter().map(|o| o.unwrap()).collect();
+    let parts: Vec<SchPartLayout> = part_layouts.into_iter().flatten().collect();
 
     // Protect symbol bodies AND their top/bottom text labels from wire crossings
     let obstacles: Vec<Rect> = parts
@@ -518,8 +518,8 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
             let side = pts[0].2;
             if pts.len() >= 2 && matches!(side, SchSide::Left | SchSide::Right) {
                 let bus_x = if side == SchSide::Left { pts[0].0 - 12.0 } else { pts[0].0 + 12.0 };
-                let y_top = pts.first().unwrap().1;
-                let y_bot = pts.last().unwrap().1;
+                let y_top = pts[0].1;
+                let y_bot = pts[pts.len() - 1].1;
                 for &(px, py, _) in &pts {
                     wires.push(SchWire { net_idx, points: vec![(px, py), (bus_x, py)] });
                 }
@@ -671,7 +671,10 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
     }
     // Check T-junctions on orthogonal segments of the same net
     for (i, wi) in wires.iter().enumerate() {
-        for &(px, py) in &[wi.points[0], *wi.points.last().unwrap()] {
+        let (Some(&first_pt), Some(&last_pt)) = (wi.points.first(), wi.points.last()) else {
+            continue;
+        };
+        for &(px, py) in &[first_pt, last_pt] {
             for (j, wj) in wires.iter().enumerate() {
                 if i == j || wi.net_idx != wj.net_idx {
                     continue;
@@ -828,7 +831,7 @@ fn simplify_orthogonal(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
     }
     let mut out = vec![pts[0]];
     for i in 1..(pts.len() - 1) {
-        let prev = *out.last().unwrap();
+        let prev = out[out.len() - 1];
         let cur = pts[i];
         let next = pts[i + 1];
         if (cur.0 - prev.0).abs() < 0.5 && (cur.1 - prev.1).abs() < 0.5 {
@@ -840,7 +843,7 @@ fn simplify_orthogonal(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
             out.push(cur);
         }
     }
-    out.push(*pts.last().unwrap());
+    out.push(pts[pts.len() - 1]);
     out
 }
 

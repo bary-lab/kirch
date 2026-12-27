@@ -230,7 +230,9 @@ pub(crate) fn run_transient_analysis(
             time_vec.push(t);
             for p in &probe_nets {
                 let v = netlist.node_id(p).map(|nid| node_v(x_cur, nid)).unwrap_or(0.0);
-                trace_map.get_mut(p).unwrap().push(v);
+                if let Some(vec) = trace_map.get_mut(p) {
+                    vec.push(v);
+                }
             }
         }
     };

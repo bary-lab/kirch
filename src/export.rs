@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::circuit::Circuit;
+use crate::export_3d::export_pcb_glb;
 use crate::library::{PadShape, PartKind};
 use crate::math::Point;
 use crate::pcb::{CopperLayer, CopperPour, PcbBoard};
@@ -22,6 +23,7 @@ pub struct ExportManifest {
     pub kicad_sch: PathBuf,
     pub kicad_pcb: PathBuf,
     pub kicad_pro: PathBuf,
+    pub model_3d_glb: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -193,6 +195,10 @@ pub fn export_all_manufacturing(
     fs::write(&kicad_pcb, generate_kicad_pcb(circuit, board))
         .map_err(|e| format!("write kicad_pcb: {e}"))?;
 
+    // 8. Pure-Rust 3D PCB assembly model (glTF 2.0 binary `.glb`)
+    let model_3d_glb = out_dir.join(format!("{slug}.glb"));
+    export_pcb_glb(circuit, board, &model_3d_glb)?;
+
     Ok(ExportManifest {
         out_dir: out_dir.to_path_buf(),
         gerber_files,
@@ -202,6 +208,7 @@ pub fn export_all_manufacturing(
         kicad_sch,
         kicad_pcb,
         kicad_pro,
+        model_3d_glb,
     })
 }
 
@@ -241,7 +248,35 @@ fn generate_copper_gerber(
         }
     }
 
-    // 2. Routed copper traces on this layer
+    // 2. Routed copper traces & teardrop transitions on this layer
+    for td in &board.teardrops {
+        if td.layer != layer {
+            continue;
+        }
+        let _ = writeln!(body, "G36*");
+        let _ = writeln!(
+            body,
+            "X{}Y{}D02*",
+            mm_to_gerber_coord(td.pts[0].0),
+            mm_to_gerber_coord(flip_y(td.pts[0].1))
+        );
+        for &(px, py) in td.pts.iter().skip(1) {
+            let _ = writeln!(
+                body,
+                "X{}Y{}D01*",
+                mm_to_gerber_coord(px),
+                mm_to_gerber_coord(flip_y(py))
+            );
+        }
+        let _ = writeln!(
+            body,
+            "X{}Y{}D01*",
+            mm_to_gerber_coord(td.pts[0].0),
+            mm_to_gerber_coord(flip_y(td.pts[0].1))
+        );
+        let _ = writeln!(body, "G37*");
+    }
+
     for tr in &board.traces {
         if tr.layer != layer {
             continue;
@@ -568,7 +603,7 @@ pub fn generate_kicad_pcb(circuit: &Circuit, board: &PcbBoard) -> String {
     let _ = writeln!(s, "  (version 20240108)");
     let _ = writeln!(s, "  (generator \"kirch\")");
     let _ = writeln!(s, "  (generator_version \"{}\")", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(s, "  (general (thickness 1.6))");
+    let _ = writeln!(s, "  (general (thickness {:.2}))", circuit.board.thickness_mm);
     let _ = writeln!(s, "  (paper \"A4\")");
     let _ = writeln!(s, "  (layers");
     let _ = writeln!(s, "    (0 \"F.Cu\" signal)");
@@ -649,7 +684,7 @@ pub fn generate_kicad_pcb(circuit: &Circuit, board: &PcbBoard) -> String {
                 .unwrap_or_default();
             let _ = writeln!(
                 s,
-                "    (pad \"{}\" {} {} (at {:.4} {:.4}) (size {:.4} {:.4}){} (layers {}) (net {} \"{}\") (uuid \"{}\"))",
+                "    (pad \"{}\" {} {} (at {:.4} {:.4}) (size {:.4} {:.4}){} (layers {}) (net {} \"{}\") (teardrops (best_length_ratio 0.5) (max_length 1.0) (best_width_ratio 1.0) (max_width 2.0) (curved_edges no) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes)) (uuid \"{}\"))",
                 kicad_escape(&pin.number),
                 ptype,
                 pshape,
@@ -720,6 +755,25 @@ pub fn generate_kicad_pcb(circuit: &Circuit, board: &PcbBoard) -> String {
                 oy + board.height_mm - em,
             );
         }
+    }
+
+    // Board keepout zones (KiCad rule areas forbidding tracks, vias, pads, pours, and footprints)
+    for (ki, ko) in circuit.board.keepouts.iter().enumerate() {
+        let r = ko.rect;
+        let _ = writeln!(
+            s,
+            "  (zone (net 0) (net_name \"\") (layers \"F.Cu\" \"B.Cu\") (uuid \"{}\") (name \"{}\") (keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints not_allowed)) (polygon (pts (xy {:.3} {:.3}) (xy {:.3} {:.3}) (xy {:.3} {:.3}) (xy {:.3} {:.3}))))",
+            det_uuid(1300, ki),
+            kicad_escape(&ko.name),
+            ox + r.min_x,
+            oy + r.min_y,
+            ox + r.max_x,
+            oy + r.min_y,
+            ox + r.max_x,
+            oy + r.max_y,
+            ox + r.min_x,
+            oy + r.max_y,
+        );
     }
 
     let _ = writeln!(s, ")");
@@ -816,6 +870,25 @@ pub fn generate_kicad_sch(circuit: &Circuit, sch: &SchematicLayout) -> String {
             sy
         );
         let _ = writeln!(s, "  )");
+    }
+
+    // Board keepout zones (KiCad rule areas forbidding tracks, vias, pads, pours, and footprints)
+    for (ki, ko) in circuit.board.keepouts.iter().enumerate() {
+        let r = ko.rect;
+        let _ = writeln!(
+            s,
+            "  (zone (net 0) (net_name \"\") (layers \"F.Cu\" \"B.Cu\") (uuid \"{}\") (name \"{}\") (keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints not_allowed)) (polygon (pts (xy {:.3} {:.3}) (xy {:.3} {:.3}) (xy {:.3} {:.3}) (xy {:.3} {:.3}))))",
+            det_uuid(1300, ki),
+            kicad_escape(&ko.name),
+            ox + r.min_x,
+            oy + r.min_y,
+            ox + r.max_x,
+            oy + r.min_y,
+            ox + r.max_x,
+            oy + r.max_y,
+            ox + r.min_x,
+            oy + r.max_y,
+        );
     }
 
     let _ = writeln!(s, ")");

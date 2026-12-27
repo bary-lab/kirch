@@ -933,11 +933,9 @@ mod tests {
         for &ty in all_canonical_types() {
             let spec = lookup_component(ty).unwrap_or_else(|| panic!("missing component {ty}"));
             assert!(!spec.pins.is_empty(), "{ty} has no pins");
-            for i in 0..spec.pins.len() {
-                let a = &spec.pins[i];
+            for (i, a) in spec.pins.iter().enumerate() {
                 let ra = Rect::from_center(a.pad_x, a.pad_y, a.pad_w, a.pad_h);
-                for j in (i + 1)..spec.pins.len() {
-                    let b = &spec.pins[j];
+                for b in spec.pins.iter().skip(i + 1) {
                     let rb = Rect::from_center(b.pad_x, b.pad_y, b.pad_w, b.pad_h);
                     let d = ra.dist_to_rect(rb);
                     assert!(

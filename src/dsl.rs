@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::circuit::{
-    AnalysisSpec, BoardSpec, Circuit, DesignRules, MaskColor, Net, NetClass, PartInstance, PinRef,
-    SimAssertion, SimSpec, SourceKind, SourceSpec, Waveform,
+    AnalysisSpec, BoardSpec, Circuit, DesignRules, KeepoutZone, MaskColor, Net, NetClass,
+    PartInstance, PinRef, SimAssertion, SimSpec, SourceKind, SourceSpec, Waveform,
 };
 use crate::library::lookup_component;
-use crate::math::parse_eng_value;
+use crate::math::{Rect, parse_eng_value};
 
 #[derive(Debug, Clone, PartialEq)]
 enum TokKind {
@@ -143,14 +143,18 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 let mut s = String::new();
                 let mut closed = false;
                 while i < n {
-                    let ch = src[i..].chars().next().unwrap();
+                    let Some(ch) = src[i..].chars().next() else {
+                        break;
+                    };
                     i += ch.len_utf8();
                     col += 1;
                     if ch == '"' {
                         closed = true;
                         break;
                     } else if ch == '\\' && i < n {
-                        let esc = src[i..].chars().next().unwrap();
+                        let Some(esc) = src[i..].chars().next() else {
+                            break;
+                        };
                         i += esc.len_utf8();
                         col += 1;
                         match esc {
@@ -173,7 +177,9 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 // Atom: identifier, number-with-unit (e.g. "4.7uF", "-3.3V", "AMS1117-3.3", "IN+", "IN-")
                 let start = i;
                 while i < n {
-                    let ch = src[i..].chars().next().unwrap();
+                    let Some(ch) = src[i..].chars().next() else {
+                        break;
+                    };
                     if ch.is_whitespace()
                         || matches!(ch, '{' | '}' | '(' | ')' | ':' | ',' | ';' | '=' | '@' | '"' | '#')
                     {
@@ -207,7 +213,8 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     col += 1;
                 }
                 if i == start {
-                    return Err(format!("line {line}:{start_col}: unexpected character '{}'", src[i..].chars().next().unwrap()));
+                    let bad = src[i..].chars().next().unwrap_or('?');
+                    return Err(format!("line {line}:{start_col}: unexpected character '{bad}'"));
                 }
                 let word = src[start..i].to_string();
                 tokens.push(Token { kind: TokKind::Ident(word), line, col: start_col });
@@ -277,7 +284,11 @@ impl Parser {
 
     fn expect_eng(&mut self) -> Result<f64, String> {
         let (raw, line, col) = self.expect_atom()?;
-        parse_eng_value(&raw).map_err(|e| format!("line {line}:{col}: {e}"))
+        let v = parse_eng_value(&raw).map_err(|e| format!("line {line}:{col}: {e}"))?;
+        if !v.is_finite() {
+            return Err(format!("line {line}:{col}: non-finite numeric value '{raw}'"));
+        }
+        Ok(v)
     }
 
     fn parse_circuit(&mut self) -> Result<Circuit, String> {
@@ -322,6 +333,9 @@ impl Parser {
                 if rn.class != NetClass::Signal {
                     nets[existing].class = rn.class.clone();
                 }
+                if rn.target_impedance_ohm.is_some() {
+                    nets[existing].target_impedance_ohm = rn.target_impedance_ohm;
+                }
                 existing
             } else {
                 let idx = nets.len();
@@ -332,6 +346,7 @@ impl Parser {
                     class: rn.class.clone(),
                     is_pour: rn.is_pour || is_ground,
                     is_ground,
+                    target_impedance_ohm: rn.target_impedance_ohm,
                 });
                 idx
             };
@@ -385,6 +400,7 @@ impl Parser {
                             class: NetClass::Signal,
                             is_pour: true,
                             is_ground: true,
+                            target_impedance_ohm: None,
                         });
                     } else {
                         return Err(format!(
@@ -460,6 +476,69 @@ impl Parser {
                 }
                 "rules" => {
                     self.parse_rules(&mut board.rules)?;
+                }
+                "thickness" | "thickness_mm" => {
+                    self.expect(&TokKind::Colon)?;
+                    let v = self.expect_eng()?;
+                    if !(0.2..=6.0).contains(&v) {
+                        return Err(format!("line {line}:{col}: board thickness {v}mm out of range (0.2..6.0mm)"));
+                    }
+                    board.thickness_mm = v;
+                }
+                "substrate_er" | "er" | "dk" => {
+                    self.expect(&TokKind::Colon)?;
+                    let v = self.expect_eng()?;
+                    if !(1.0..=30.0).contains(&v) {
+                        return Err(format!("line {line}:{col}: substrate_er {v} out of range (1.0..30.0)"));
+                    }
+                    board.substrate_er = v;
+                }
+                "copper_oz" | "copper" => {
+                    self.expect(&TokKind::Colon)?;
+                    let v = self.expect_eng()?;
+                    if !(0.25..=6.0).contains(&v) {
+                        return Err(format!("line {line}:{col}: copper_oz {v} out of range (0.25..6.0 oz)"));
+                    }
+                    board.copper_oz = v;
+                }
+                "prepreg" | "prepreg_mm" => {
+                    self.expect(&TokKind::Colon)?;
+                    let v = self.expect_eng()?;
+                    if !(0.05..=2.0).contains(&v) {
+                        return Err(format!("line {line}:{col}: prepreg {v}mm out of range (0.05..2.0mm)"));
+                    }
+                    board.prepreg_mm = Some(v);
+                }
+                "keepout" => {
+                    // Optional colon or label, then `rect(x0, y0, x1, y1)`
+                    if matches!(self.peek().kind, TokKind::Colon) {
+                        self.bump();
+                    }
+                    let mut ko_name = format!("KO{}", board.keepouts.len() + 1);
+                    if let TokKind::Str(s) = self.peek().kind.clone() {
+                        self.bump();
+                        ko_name = s;
+                    }
+                    let (shape_kw, sline, scol) = self.expect_atom()?;
+                    if !shape_kw.eq_ignore_ascii_case("rect") {
+                        return Err(format!("line {sline}:{scol}: expected 'rect(x0, y0, x1, y1)' in keepout, found '{shape_kw}'"));
+                    }
+                    self.expect(&TokKind::LParen)?;
+                    let x0 = self.expect_eng()?;
+                    self.expect(&TokKind::Comma)?;
+                    let y0 = self.expect_eng()?;
+                    self.expect(&TokKind::Comma)?;
+                    let x1 = self.expect_eng()?;
+                    self.expect(&TokKind::Comma)?;
+                    let y1 = self.expect_eng()?;
+                    self.expect(&TokKind::RParen)?;
+                    if (x1 - x0).abs() < 0.1 || (y1 - y0).abs() < 0.1 {
+                        return Err(format!("line {line}:{col}: keepout rect has degenerate zero area"));
+                    }
+                    board.keepouts.push(KeepoutZone {
+                        name: ko_name,
+                        rect: Rect::new(x0, y0, x1, y1),
+                    });
                 }
                 other => {
                     return Err(format!("line {line}:{col}: unknown board property '{other}'"));
@@ -602,6 +681,7 @@ impl Parser {
 
             let mut class = NetClass::Signal;
             let mut is_pour = false;
+            let mut target_impedance_ohm: Option<f64> = None;
 
             while matches!(self.peek().kind, TokKind::At) {
                 self.bump();
@@ -620,7 +700,7 @@ impl Parser {
                         }
                         class = NetClass::Power { width_mm: width };
                     }
-                    "diff" | "diffpair" => {
+                    "diff" | "diffpair" | "diff_pair" => {
                         let mut pair = name.clone();
                         let mut width = 0.25;
                         let mut gap = 0.20;
@@ -635,12 +715,44 @@ impl Parser {
                             if let Some(g) = kv.get("gap").and_then(|s| parse_eng_value(s).ok()) {
                                 gap = g;
                             }
+                            if let Some(z) = kv
+                                .get("impedance")
+                                .or_else(|| kv.get("zdiff"))
+                                .or_else(|| kv.get("z0"))
+                                .and_then(|s| parse_eng_value(s).ok())
+                            {
+                                target_impedance_ohm = Some(z);
+                            }
                         }
                         class = NetClass::DiffPair {
                             pair,
                             width_mm: width,
                             gap_mm: gap,
                         };
+                    }
+                    "impedance" | "z0" => {
+                        if matches!(self.peek().kind, TokKind::LParen) {
+                            self.bump();
+                            if matches!(self.peek_offset(1).kind, TokKind::Eq) {
+                                while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
+                                    let (k, _, _) = self.expect_atom()?;
+                                    self.expect(&TokKind::Eq)?;
+                                    let v = self.expect_eng()?;
+                                    if matches!(k.to_ascii_lowercase().as_str(), "z0" | "impedance" | "target" | "zdiff") {
+                                        target_impedance_ohm = Some(v);
+                                    }
+                                    if matches!(self.peek().kind, TokKind::Comma) {
+                                        self.bump();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                let v = self.expect_eng()?;
+                                target_impedance_ohm = Some(v);
+                            }
+                            self.expect(&TokKind::RParen)?;
+                        }
                     }
                     other => {
                         return Err(format!("line {line}:{col}: unknown net attribute '@{other}'"));
@@ -653,6 +765,7 @@ impl Parser {
                 pin_refs,
                 class,
                 is_pour,
+                target_impedance_ohm,
             });
             self.skip_semis();
         }
@@ -847,6 +960,73 @@ impl Parser {
                         probes,
                     });
                 }
+                "temp" => {
+                    let t_start_c = self.expect_eng()?;
+                    self.expect(&TokKind::DotDot)?;
+                    let t_stop_c = self.expect_eng()?;
+                    let mut step_c = ((t_stop_c - t_start_c).abs() / 5.0).max(5.0);
+                    let mut probes = Vec::new();
+                    loop {
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
+                            match next_kw.to_ascii_lowercase().as_str() {
+                                "step" => {
+                                    self.bump();
+                                    step_c = self.expect_eng()?.abs().max(0.5);
+                                    continue;
+                                }
+                                "probe" => {
+                                    self.bump();
+                                    probes = self.parse_name_list_parens()?;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    sim.analyses.push(AnalysisSpec::TempSweep {
+                        t_start_c: t_start_c.clamp(-100.0, 250.0),
+                        t_stop_c: t_stop_c.clamp(-100.0, 250.0),
+                        step_c,
+                        probes,
+                    });
+                }
+                "mc" | "montecarlo" => {
+                    let mut runs = 30usize;
+                    let mut tol_override: Option<f64> = None;
+                    let mut seed = 42u64;
+                    let mut probes = Vec::new();
+                    loop {
+                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
+                            && let TokKind::Ident(k) = self.peek().kind.clone()
+                        {
+                            self.bump();
+                            self.expect(&TokKind::Eq)?;
+                            let v = self.expect_eng()?;
+                            match k.to_ascii_lowercase().as_str() {
+                                "runs" | "n" => runs = (v.round() as usize).clamp(2, 500),
+                                "tol" | "tolerance" => tol_override = Some(v.clamp(0.0001, 0.5)),
+                                "seed" => seed = v.abs().round() as u64,
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone()
+                            && next_kw.eq_ignore_ascii_case("probe")
+                        {
+                            self.bump();
+                            probes = self.parse_name_list_parens()?;
+                            continue;
+                        }
+                        break;
+                    }
+                    sim.analyses.push(AnalysisSpec::MonteCarlo {
+                        runs,
+                        tol_override,
+                        seed,
+                        probes,
+                    });
+                }
                 "assert" => {
                     let (mode, mline, mcol) = self.expect_atom()?;
                     match mode.to_ascii_lowercase().as_str() {
@@ -1027,6 +1207,7 @@ struct RawNet {
     pin_refs: Vec<(String, String, usize, usize)>,
     class: NetClass,
     is_pour: bool,
+    target_impedance_ohm: Option<f64>,
 }
 
 pub fn is_ground_net_name(name: &str) -> bool {

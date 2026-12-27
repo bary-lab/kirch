@@ -126,7 +126,9 @@ pub fn render_transient_png(
     }
 
     let t_min = tran.time_s[0];
-    let t_max = *tran.time_s.last().unwrap();
+    let Some(&t_max) = tran.time_s.last() else {
+        return c.save_png(path);
+    };
     let mut y_min_raw = f64::INFINITY;
     let mut y_max_raw = f64::NEG_INFINITY;
     for vals in tran.traces.values() {
@@ -343,8 +345,11 @@ pub fn render_bode_png(title: &str, ac: &AcResult, path: &Path) -> Result<(), St
     c.fill_rounded_rect(px, ph_y, pw, ph_h, 6.0, BG_PLOT);
     c.stroke_rounded_rect(px, ph_y, pw, ph_h, 6.0, 1.5, BORDER_COL);
 
-    let log_f0 = ac.freqs_hz[0].log10();
-    let log_f1 = ac.freqs_hz.last().unwrap().log10();
+    let log_f0 = ac.freqs_hz[0].max(1e-3).log10();
+    let Some(&last_f) = ac.freqs_hz.last() else {
+        return c.save_png(path);
+    };
+    let log_f1 = last_f.max(1e-3).log10();
     let map_f = |f: f64| -> f32 {
         px + (((f.log10() - log_f0) / (log_f1 - log_f0).max(1e-9)) as f32) * pw
     };
@@ -531,8 +536,11 @@ pub fn render_dc_sweep_png(title: &str, dc: &DcSweepResult, path: &Path) -> Resu
         return c.save_png(path);
     }
 
-    let x_min = dc.sweep_values[0].min(*dc.sweep_values.last().unwrap());
-    let x_max = dc.sweep_values[0].max(*dc.sweep_values.last().unwrap());
+    let Some(&last_x) = dc.sweep_values.last() else {
+        return c.save_png(path);
+    };
+    let x_min = dc.sweep_values[0].min(last_x);
+    let x_max = dc.sweep_values[0].max(last_x);
     let mut y_min_raw = f64::INFINITY;
     let mut y_max_raw = f64::NEG_INFINITY;
     for vals in dc.traces.values() {

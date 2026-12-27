@@ -168,10 +168,13 @@ fn write_escaped_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -180,6 +183,7 @@ impl<'a> Parser<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -222,7 +226,9 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let mut out = String::new();
         while self.pos < self.bytes.len() {
-            let ch = self.src[self.pos..].chars().next().unwrap();
+            let Some(ch) = self.src[self.pos..].chars().next() else {
+                break;
+            };
             self.pos += ch.len_utf8();
             match ch {
                 '"' => return Ok(out),
@@ -292,11 +298,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth limit exceeded".to_string());
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         self.skip_ws();
         let mut items = Vec::new();
         if self.bytes.get(self.pos) == Some(&b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Array(items));
         }
         loop {
@@ -306,6 +317,7 @@ impl<'a> Parser<'a> {
                 Some(&b',') => self.pos += 1,
                 Some(&b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Array(items));
                 }
                 _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
@@ -314,11 +326,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth limit exceeded".to_string());
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         self.skip_ws();
         let mut entries = Vec::new();
         if self.bytes.get(self.pos) == Some(&b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Object(entries));
         }
         loop {
@@ -336,6 +353,7 @@ impl<'a> Parser<'a> {
                 Some(&b',') => self.pos += 1,
                 Some(&b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Object(entries));
                 }
                 _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),

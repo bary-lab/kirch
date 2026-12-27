@@ -162,3 +162,21 @@
   - 使用最终 `v2.0.0` `release-lite` 单二进制重新生成全部 4 大真实硬件作品终版产物并完成最终全绿验证。
 - **总版本数**：累计 **24 个本地迭代版本**（`v0.1.0`..`v0.15.0` → `v1.0.0`..`v1.7.0` → `v2.0.0`），全程本地 Git 历史与 Tag 管理，无任何远程推送。
 - **验证状态**：37/37 全部测试 + `RUSTFLAGS="-D warnings"` + `clippy --all-targets -- -D warnings` 全绿，`release-lite` 二进制体积 **~654 KB（<< 3.0 MB）**。
+
+---
+
+### `v2.1.0` — 高速 PCB 信号完整性、等长/禁布区/泪滴、SPICE 温漂与蒙特卡洛、纯 Rust 3D GLB 与全量健壮性加固
+- **CI 与 Rust 1.101 兼容修复**：
+  - 移除 `Cargo.toml` 冗余 `homepage` 字段以消除 `cargo::redundant_homepage` 告警，版本号升级至 `2.1.0`。
+  - 修复 `src/schematic.rs:341` 及 `src/library.rs` / `src/pcb.rs` 中全部 `clippy::needless_range_loop` 模式。
+- **高速 PCB 与信号完整性 (`src/si.rs`, `src/router.rs`, `src/pcb.rs`, `src/pcb_render.rs`, `src/check.rs`, `src/export.rs`)**：
+  - 实现 **IPC-2141 / Hammerstad-Jensen** 微带线与带状线单端 $Z_0$ 及边沿耦合差分阻抗 $Z_{\text{diff}}$ 计算器与目标线宽反算，支持 `thickness`/`substrate_er`/`copper_oz`/`prepreg` 叠层参数与 `@impedance(50ohm)` / `@diff_pair(..., impedance=90ohm)` 约束，并接入 `eval` / JSON / MCP 信号完整性审计。
+  - 在 `src/router.rs` 实现面向 `@diff` / `@diff_pair` 网络的 **DRC 安全 45° 倒角蛇形/长号（Trombone）差分等长绕线**，以及焊盘/过孔**铜皮泪滴过渡（Teardrops）**（同步渲染至 PNG 并导出至 Gerber `G36/G37` 与 KiCad `(teardrops ...)`）。
+  - 贯通 **`keepout rect(...)` 板级禁布区**：布局惩罚避让、A* 路由器硬阻断、铜皮铺铜挖空、精确欧氏 `DRC-009` 体检、PCB 视觉高亮标注与 KiCad Keepout Zone 导出。
+- **SPICE 深度分析与 3D 互操作 (`src/spice.rs`, `src/export_3d.rs`)**：
+  - 新增 **SPICE 温度扫描（`temp -40C..85C`）**（$V_T = k_B T/q$ 与硅/肖特基/LED 带隙 $I_S(T)$ 物理缩放）与 **蒙特卡洛容差分析（`mc runs=N`）**（3σ 高斯 R/C/L/LDO 容差抽样与 AC 截止频率分布统计）。
+  - 新增零依赖纯 Rust **二进制 glTF 2.0 (`.glb`) 3D PCB 装配体导出器**（FR-4 阻焊基材、ENIG 沉金焊盘/过孔、铜走线及多材质 3D 拉伸元器件封装），并内置 `validate_glb_syntax` 严格校验。
+- **健壮性加固与 GitHub 展示完善**：
+  - 全面清理非测试代码路径中的 `.unwrap()` / `.expect()`，为 JSON 解析器增加 128 层递归深度防护、为 MCP 增加 16 MiB `Content-Length` 防护，新增 `tests/v21_features.rs` 畸形输入/模糊健壮性与新特性集成测试。
+  - 生成 4 张高清水印级作品预览图至 `docs/previews/`（合计仅 **700 KB** << 2 MB）并嵌入中英文双语 README。
+- **验证状态**：**45/45** 全部单元、物理、高速 SI、3D GLB、健壮性与 MCP 集成测试 100% 通过；`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零告警；`release-lite` 体积 **719,936 B (703.1 KB < 850 KB)**，0 外部依赖，0 `unsafe`。

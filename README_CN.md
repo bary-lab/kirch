@@ -1,35 +1,45 @@
 # `kirch` — 纯 Rust AI 原生全闭环硬件 EDA 引擎
 
-> **一个仅 `654 KB`、零第三方依赖的纯 Rust 单二进制文件**，一站打通：**声明式电路原理图 → 真 MNA SPICE 直流/交流/瞬态仿真 → 2/4 层 PCB 自动布局与 45° 自动布线 → GND 铺铜灌地与丝印避让 → ERC/DRC 体检自修复 → 直出送厂 Gerber/Excellon/BOM/CPL 与原生 KiCad 工程**。
+> **一个仅 `703 KB`、零第三方依赖、零 `unsafe` 的纯 Rust 单二进制文件**，一站打通：**声明式电路原理图 → 真 MNA SPICE 仿真（DC/AC/瞬态/温漂/蒙特卡洛） → 2/4 层 PCB 自动布局、45° 蛇形等长布线、禁布区与泪滴过渡 → IPC-2141 / Hammerstad-Jensen 特征阻抗计算 → GND 铺铜与丝印避让 → ERC/DRC 体检自修复 → 直出送厂 Gerber/Excellon/BOM/CPL、原生 KiCad 工程与 3D `.glb` 装配模型**。
 
 [English README](README.md) · [竞品深度调研 (COMPETITOR_ANALYSIS.md)](COMPETITOR_ANALYSIS.md) · [性能与精度基准报告 (BENCHMARK_REPORT.md)](BENCHMARK_REPORT.md) · [全版本迭代日志 (ITERATION_LOG.md)](ITERATION_LOG.md)
 
 ---
 
+## 实机渲染作品预览（100% 由 `kirch v2.1.0` 零依赖内置引擎生成）
+
+| 4 层 ESP32-C3 IoT 节点（蓝油沉金 + `RF_ANTENNA` 禁布区 + 泪滴） | 2 层 RP2040 + BME280 开发板（绿油沉金 + USB 差分对） |
+| :---: | :---: |
+| ![ESP32-C3 4层PCB](docs/previews/esp32_4layer_pcb.png) | ![RP2040 2层PCB](docs/previews/rp2040_pcb_top.png) |
+
+| 二阶 Sallen-Key 1kHz 巴特沃斯波特图（`999.6 Hz @ -90.0°`） | 分层自动布线原理图（`Sallen-Key 1kHz Audio LPF`） |
+| :---: | :---: |
+| ![Sallen-Key 波特图](docs/previews/sallen_key_bode.png) | ![Sallen-Key 原理图](docs/previews/sallen_key_schematic.png) |
+
+---
+
 ## 核心特性与杀手级优势
 
-传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、自动布线、光学渲染和制造导出全部用纯 Rust 标准库从零实现，编译成 **654.2 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **300 毫秒内**一次性闭环验证电路“能不能通电、波形对不对、板子能不能直接打出来”。
+传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、高速信号完整性、自动布线、光学渲染和 3D/制造导出全部用纯 Rust 标准库从零实现，编译成 **703.1 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **320–354 毫秒内**一次性闭环验证电路“能不能通电、温漂容差稳不稳、阻抗等长达不达标、板子能不能直接打出来”。
 
-- **极致轻量化零外部依赖**：`release-lite` (`fat LTO + strip`) 仅 **`654.2 KB`**（严格远低于 `<= 3.0 MB` 门槛），无 C++/ngspice/JVM/Python/Node/第三方 crate 依赖。
-- **内置 40 种 IPC-7351 标准元件与物理封装库**：0402/0603/0805/1206 阻容、电解电容、电感、保险丝、普通/肖特基/齐纳二极管、LED、NPN/PNP/NMOS/PMOS、TO-252 功率管、运放、NE555、SOT-223/SOT-23-5 LDO、RP2040/ESP32/STM32 模块、BME280 I2C 传感器、USB-C、3.5mm 音频口、3225 晶振、轻触开关及多规格排针。
-- **真物理 MNA SPICE 仿真内核**（拒绝一切模拟假数据）：
-  - **DC 工作点与 DC 扫描**：Newton-Raphson + SPICE3 `pnjlim`（含严格 `NONCON` 收敛锁）+ Gmin/Source stepping；内置真实 Shockley 二极管/LED/齐纳、Ebers-Moll BJT、Shichman-Hodges Level-1 MOSFET、单极点轨钳位 OpAmp、压差与功率守恒 LDO 及 NE555 锁存振荡器物理模型。
-  - **AC 频域小信号分析**：工作点线性化 + 复数 LU 求解 + 连续相位展开 + `-3 dB` 截止频率与相移精准提取（一阶 RC 与二阶 Sallen-Key 巴特沃斯误差 **< 0.1%**）。
-  - **瞬态时域仿真**：后向欧拉 + 梯形法自适应步长积分，直接输出 Keysight 示波器风格多通道波形 PNG 与双联 Bode 图 PNG。
-- **多层自动 PCB 布局、45° A* 拆线重布与阻焊渲染**：
-  - 模拟退火低交叉布局（含 0°/90°/180°/270° 自动寻优与板边固定约束）。
-  - 2 层/4 层 8 方向（45° octilinear）A* 自动布线器，严禁锐角转弯，支持电源宽线、USB 差分对并行引导、PathFinder 协商拥堵拆线重布与 DRC 校验的 90°→45° 倒角平滑。
-  - GND 铺铜灌地（热焊盘十字桥 + 死铜孤岛清除）+ 丝印防压焊盘自动排布 + 激光平滑 SDF 绿油/黑油/蓝油沉金双面 PCB 渲染图 PNG。
-- **完整工业制造与 AI 闭环**：
-  - 直出标准 **RS-274X Gerber**、**Excellon `.drl` 钻孔**、JLCPCB 兼容 **BOM/CPL CSV**、以及原生 **`.kicad_sch` / `.kicad_pcb` / `.kicad_pro`**。
-  - `eval --autofix` 硬件健康体检（ERC + 欧氏几何精确 DRC + SPICE 功耗与结温升估算 + 自动重布修复）。
-  - **Slim 5 工具 MCP Server**（`kirch mcp`）：`kirch_compile`、`kirch_simulate`、`kirch_layout_route`、`kirch_eval`、`kirch_export`。
+- **极致轻量化零外部依赖**：`release-lite` (`fat LTO + strip`) 仅 **`703.1 KB`**（远低于 `< 850 KB` 紧凑门槛），**0 外部 crate、0 `unsafe`**。
+- **高速 PCB 与信号完整性（v2.1.0 核心升级）**：
+  - **IPC-2141 / Hammerstad-Jensen 微带线与带状线特征阻抗求解器**：依据叠层参数（`substrate_er`、`copper_oz`、`thickness`、`prepreg`）精确计算单端 $Z_0$ 与边沿耦合差分阻抗 $Z_{\text{diff}}$，支持 DSL `@impedance(50ohm)` / `@diff_pair(..., impedance=90ohm)` 约束并在 `eval` / JSON 报告中给出推荐线宽。
+  - **真蛇形 / 长号（Trombone）差分对等长布线**：自动在较短差分线上插入经全量 DRC 校验的 45° 倒角蛇形绕线，将板内差分偏斜（skew）压低至亚毫米级（如 ESP32 USB `DP/DN` 偏斜仅 `0.23 mm / 1.4 ps`）。
+  - **板级禁布区（`keepout rect(...)`）全链路贯通**：自动布局、45° A* 路由器、GND 铺铜挖空、精确欧氏 `DRC-009` 体检、PCB 预览渲染与原生 KiCad Keepout Zone 导出全链路一致。
+  - **铜皮泪滴过渡（Teardrops）**：在走线-焊盘与走线-过孔交界自动生成 DRC 安全的泪滴过渡，同步输出至 PCB PNG 渲染、RS-274X Gerber `G36/G37` 铜皮区与 KiCad 8/9 原生 `(teardrops ...)`。
+- **真物理 MNA SPICE 深度仿真内核**：
+  - **DC 工作点 / DC 扫描 / AC 波特图 / 自适应瞬态**：Newton-Raphson + SPICE3 `pnjlim`（`NONCON` 收敛锁）+ Gmin/Source stepping；完整建模二极管/LED/齐纳、Ebers-Moll BJT、Level-1 MOSFET、单极点运放、压差 LDO 与 NE555。
+  - **温度扫描（`temp -40C..85C`）与蒙特卡洛容差分析（`mc runs=N`）**：真实建模 $V_T(T)=k_B T/q$、半导体带隙 $I_S(T)$ 缩放（硅管天然呈现 $-2\text{ mV}/^\circ\text{C}$ 温漂）与阻容感/基准 3σ 高斯容差分布。
+- **纯 Rust 3D PCB 装配体导出与全栈制造**：
+  - 直接生成标准二进制 **glTF 2.0 (`.glb`)** 3D PCB 模型（含 PBR 阻焊基材、ENIG 沉金焊盘/过孔、铜走线与 3D 拉伸元器件封装），无缝对接 `bary` 与 `voigt`。
+  - 直出 **RS-274X Gerber**、**Excellon `.drl`**、JLCPCB **BOM/CPL CSV**、原生 **`.kicad_sch`/`.kicad_pcb`/`.kicad_pro`** 及 **Slim 5 工具 MCP Server**（`kirch mcp`）。
 
 ---
 
 ## 快速上手
 
-### 1. 编译超轻单二进制（`654 KB`）
+### 1. 编译超轻单二进制（`703 KB`）
 
 ```bash
 cargo build --profile release-lite
@@ -48,44 +58,44 @@ ls -lh target/release-lite/kirch
 # 作品 3：RP2040 最小系统 + BME280 I2C 传感器 + 状态 LED 开发板（绿油沉金 2 层板）
 ./target/release-lite/kirch build examples/03_rp2040_i2c_devboard.kirch -o out/03_rp2040_i2c_devboard --autofix
 
-# 作品 4：ESP32-C3 4 层 IoT 传感器节点（蓝油沉金 4 层板，含 In1.Cu/In2.Cu 内电层）
+# 作品 4：ESP32-C3 4 层 IoT 传感器节点（蓝油沉金 4 层板，含 RF 禁布区、90Ω USB 差分对、温漂与蒙特卡洛）
 ./target/release-lite/kirch build examples/04_esp32_4layer_iot.kirch -o out/04_esp32_4layer_iot --autofix
 ```
 
 ### 3. CLI 子命令一览
 
 ```bash
-kirch build  <file.kirch> [-o <dir>] [--autofix] [--json]  # 全闭环一键生成全部图纸、波形、PCB 与制造包
-kirch sim    <file.kirch> [-o <dir>] [--json]              # 运行 SPICE 仿真并输出示波器/Bode 图
-kirch route  <file.kirch> [-o <dir>] [--json]              # 自动布局布线铺铜并输出双面 PCB 渲染图
-kirch eval   <file.kirch> [--autofix] [--json]             # ERC + 欧氏 DRC + 功耗温升体检与自修复
-kirch export <file.kirch> [-o <dir>] [--autofix]           # 导出 Gerber / Excellon / BOM / CPL / KiCad
-kirch bench                                                # 全套实测性能、合规率与二进制体积基准
+kirch build  <file.kirch> [-o <dir>] [--autofix] [--json]  # 全闭环一键生成图纸、波形、PCB、3D GLB 与制造包
+kirch sim    <file.kirch> [-o <dir>] [--json]              # 运行 SPICE（含温漂与蒙特卡洛）并输出波形/Bode 图
+kirch route  <file.kirch> [-o <dir>] [--json]              # 自动布局布线、等长、泪滴、铺铜并渲染 PCB PNG
+kirch eval   <file.kirch> [--autofix] [--json]             # ERC + 精确 DRC + 热分析 + 信号完整性阻抗审计
+kirch export <file.kirch> [-o <dir>] [--autofix]           # 导出 Gerber / Excellon / BOM / CPL / KiCad / 3D GLB
+kirch bench                                                # 全套实测性能、合规率、GLB 校验与二进制体积基准
 kirch parts                                                # 列出全部 40 种内置标准元件与封装
 kirch mcp                                                  # 启动 Slim 5 工具 MCP JSON-RPC 2.0 服务
 ```
 
 ---
 
-## 四大硬件作品端到端实测结果
+## 四大硬件作品端到端实测结果（`v2.1.0`）
 
-| 硬件作品 | 层数与阻焊 | SPICE 核心指标 | 布通率 / 过孔 | ERC / DRC | Gerber 合规 | 总耗时 (`release`) |
+| 硬件作品 | 层数与阻焊 | SPICE 与高速 SI 核心指标 | 布通率 / 过孔 | ERC / DRC | Gerber & 3D GLB | 总耗时 (`release`) |
 | :--- | :---: | :--- | :---: | :---: | :---: | ---: |
-| **USB-C 5V→3.3V 低噪 LDO** | 2L 绿油沉金 | `V3V3=3.2986V`, `LED_A=1.9947V`, 106.5mW | 100.0% / 4 过孔 | **0 / 0** | **6/6 PASS** | **301 ms** |
-| **Sallen-Key 1kHz 音频滤波** | 2L 黑油沉金 | `fc(-3dB)=999.6Hz @ -90.0°`, 15kHz 衰减 >40dB | 100.0% / 7 过孔 | **0 / 0** | **6/6 PASS** | **310 ms** |
-| **RP2040 + I2C 传感器开发板** | 2L 绿油沉金 | `V3V3=3.2977V`, `LED_A=2.0291V`, USB 差分对 | 100.0% / 21 过孔 | **0 / 0** | **6/6 PASS** | **336 ms** |
-| **ESP32-C3 4 层 IoT 节点** | 4L 蓝油沉金 | `V3V3=3.2977V`, 167.4mW, 内电层完整导出 | 100.0% / 19 过孔 | **0 / 0** | **8/8 PASS** | **304 ms** |
+| **USB-C 5V→3.3V 低噪 LDO** | 2L 绿油沉金 | `V3V3=3.2986V`, `LED_A=1.9947V`, 106.5mW | 100.0% / 4 过孔 | **0 / 0** | **6/6 + GLB PASS** | **333 ms** |
+| **Sallen-Key 1kHz 音频滤波** | 2L 黑油沉金 | `fc(-3dB)=999.6Hz @ -90.0°`, 43 处泪滴 | 100.0% / 7 过孔 | **0 / 0** | **6/6 + GLB PASS** | **337 ms** |
+| **RP2040 + I2C 传感器开发板** | 2L 绿油沉金 | `V3V3=3.2977V`, `LED_A=2.0291V`, 106 处泪滴 | 100.0% / 21 过孔 | **0 / 0** | **6/6 + GLB PASS** | **354 ms** |
+| **ESP32-C3 4 层 IoT 节点** | 4L 蓝油沉金 | `Zdiff=97.6Ω`, USB skew `0.23mm`, RF 禁布区, Temp+MC | 100.0% / 19 过孔 | **0 / 0** | **8/8 + GLB PASS** | **320 ms** |
 
 ---
 
 ## 质量验证门禁
 
 ```bash
+RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings
 RUSTFLAGS="-D warnings" cargo test
-cargo clippy --all-targets -- -D warnings
 ```
 
-全部 **37 项单元、SPICE 理论解析解、三大/四大硬件端到端、以及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
+全部 **45 项单元、SPICE 理论解析解、高速 SI/禁布区/泪滴/3D-GLB、畸形输入健壮性测试、四大硬件端到端、以及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
 
 ## 许可协议
 

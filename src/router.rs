@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::circuit::{Circuit, NetClass};
-use crate::math::{Point, Rect, point_to_segment_dist, segment_to_rect_dist};
-use crate::pcb::{Airwire, CopperLayer, PadWorld, PcbBoard, TraceSegment, Via};
+use crate::math::{Point, Rect, point_to_segment_dist, segment_to_rect_dist, segment_to_segment_dist};
+use crate::pcb::{Airwire, CopperLayer, PadWorld, PcbBoard, Teardrop, TraceSegment, Via};
 
 const GRID_MM: f64 = 0.20;
 const SAFETY_MM: f64 = 0.06;
@@ -239,6 +239,12 @@ pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usiz
 
     // Post-route geometric polish: chamfer eligible 90-degree corners into smooth 45-degree miters
     chamfer_traces(circuit, board);
+
+    // High-speed differential pair serpentine/trombone intra-pair length matching
+    match_diff_pair_lengths(circuit, board);
+
+    // Generate DRC-safe teardrop transitions at trace-to-pad and trace-to-via junctions
+    generate_teardrops(circuit, board);
 }
 
 /// Replace sharp 90-degree elbows along traces with smooth 45-degree miters whenever DRC clearance is preserved.
@@ -292,10 +298,13 @@ fn chamfer_traces(circuit: &Circuit, board: &mut PcbBoard) {
                         >= hw + v.size * 0.5 + clr
             });
         let trace_safe = via_safe
+            && circuit.board.keepouts.iter().all(|ko| {
+                segment_to_rect_dist(p_cut_a, p_cut_b, ko.rect) >= hw + clr
+            })
             && board.traces.iter().all(|tr| {
                 tr.net_idx == a.net_idx
                     || tr.layer != a.layer
-                    || crate::math::segment_to_segment_dist(
+                    || segment_to_segment_dist(
                         p_cut_a,
                         p_cut_b,
                         Point::new(tr.x0, tr.y0),
@@ -323,6 +332,299 @@ fn chamfer_traces(circuit: &Circuit, board: &mut PcbBoard) {
             i += 2;
         } else {
             i += 1;
+        }
+    }
+}
+
+/// Check if a candidate segment on `net_idx`/`layer` is completely DRC-safe against
+/// board boundaries, keepouts, foreign pads/vias/traces, and non-adjacent same-net traces.
+#[allow(clippy::too_many_arguments)]
+fn is_meander_seg_safe(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    net_idx: usize,
+    layer: CopperLayer,
+    width: f64,
+    p0: Point,
+    p1: Point,
+    ignore_trace_idx: usize,
+) -> bool {
+    let rules = &circuit.board.rules;
+    let clr = rules.clearance_mm + 0.03;
+    let hw = width * 0.5;
+    let edge_m = rules.edge_clearance_mm + hw + 0.03;
+
+    if p0.x.min(p1.x) < edge_m
+        || p0.x.max(p1.x) > board.width_mm - edge_m
+        || p0.y.min(p1.y) < edge_m
+        || p0.y.max(p1.y) > board.height_mm - edge_m
+    {
+        return false;
+    }
+
+    for ko in &circuit.board.keepouts {
+        if segment_to_rect_dist(p0, p1, ko.rect) < hw + clr {
+            return false;
+        }
+    }
+
+    for pad in &board.pads {
+        if pad.net_idx == Some(net_idx) || !pad.on_layer(layer) {
+            continue;
+        }
+        if segment_to_rect_dist(p0, p1, pad.rect()) < hw + clr {
+            return false;
+        }
+    }
+
+    for v in &board.vias {
+        if v.net_idx == net_idx {
+            continue;
+        }
+        if point_to_segment_dist(Point::new(v.x, v.y), p0, p1) < hw + v.size * 0.5 + clr {
+            return false;
+        }
+    }
+
+    for (ti, tr) in board.traces.iter().enumerate() {
+        if ti == ignore_trace_idx || tr.layer != layer {
+            continue;
+        }
+        let q0 = Point::new(tr.x0, tr.y0);
+        let q1 = Point::new(tr.x1, tr.y1);
+        if tr.net_idx == net_idx {
+            // Allow touching at endpoints of adjacent segments, forbid intersecting/crowding elsewhere
+            let shares_end = q0.dist(p0) < 0.05
+                || q0.dist(p1) < 0.05
+                || q1.dist(p0) < 0.05
+                || q1.dist(p1) < 0.05;
+            if !shares_end && segment_to_segment_dist(p0, p1, q0, q1) < hw + tr.width * 0.5 + clr {
+                return false;
+            }
+        } else if segment_to_segment_dist(p0, p1, q0, q1) < hw + tr.width * 0.5 + clr {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// True serpentine / trombone length-matching for `@diff` / `@diff_pair` nets:
+/// inserts DRC-verified 45°-chamfered trombone meanders on the shorter net to reduce intra-pair skew.
+fn match_diff_pair_lengths(circuit: &Circuit, board: &mut PcbBoard) {
+    let mut pairs: HashMap<String, Vec<usize>> = HashMap::new();
+    for (ni, net) in circuit.nets.iter().enumerate() {
+        if let NetClass::DiffPair { pair, .. } = &net.class {
+            pairs.entry(pair.clone()).or_default().push(ni);
+        }
+    }
+
+    let clr = circuit.board.rules.clearance_mm;
+
+    for (_pair_name, members) in pairs {
+        if members.len() < 2 {
+            continue;
+        }
+        let n0 = members[0];
+        let n1 = members[1];
+
+        for _pass in 0..8 {
+            let l0: f64 = board.traces.iter().filter(|t| t.net_idx == n0).map(TraceSegment::length).sum();
+            let l1: f64 = board.traces.iter().filter(|t| t.net_idx == n1).map(TraceSegment::length).sum();
+            let skew = (l0 - l1).abs();
+            if skew < 0.25 {
+                break;
+            }
+            let short_net = if l0 < l1 { n0 } else { n1 };
+
+            // Collect candidate straight segments on the shorter net, longest first
+            let mut candidates: Vec<(usize, f64)> = board
+                .traces
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.net_idx == short_net && t.length() >= 1.8)
+                .map(|(idx, t)| (idx, t.length()))
+                .collect();
+            candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+
+            let mut applied = false;
+            for (seg_idx, seg_len) in candidates {
+                let seg = board.traces[seg_idx].clone();
+                let ux = (seg.x1 - seg.x0) / seg_len;
+                let uy = (seg.y1 - seg.y0) / seg_len;
+                // Prefer axis-aligned segments for crisp serpentine trombones
+                if ux.abs() > 0.05 && uy.abs() > 0.05 {
+                    continue;
+                }
+                let nx = -uy;
+                let ny = ux;
+                let min_span = (seg.width + clr + 0.30).max(0.85);
+                if seg_len < min_span + 0.9 {
+                    continue;
+                }
+                let span = (seg_len * 0.48).clamp(min_span, min_span.max(2.2));
+                let margin_start = (seg_len - span) * 0.5;
+                let max_amp = (skew * 0.5).clamp(0.35, 2.4);
+
+                // Try decreasing amplitudes on both normal sides (+n and -n)
+                'try_meander: for &side in &[1.0_f64, -1.0_f64] {
+                    for &frac in &[1.0_f64, 0.75, 0.5, 0.35] {
+                        let amp = max_amp * frac;
+                        if amp < 0.25 {
+                            continue;
+                        }
+                        // Build 45°-chamfered trombone: p_a -> p_b -> p_c -> p_d -> p_e -> p_f
+                        let ch = (amp * 0.35).min(span * 0.25).min(0.35);
+                        let p0 = Point::new(seg.x0, seg.y0);
+                        let p1 = Point::new(seg.x1, seg.y1);
+                        let a = Point::new(p0.x + ux * margin_start, p0.y + uy * margin_start);
+                        let b = Point::new(a.x + ux * ch + nx * side * ch, a.y + uy * ch + ny * side * ch);
+                        let c = Point::new(a.x + ux * ch + nx * side * amp, a.y + uy * ch + ny * side * amp);
+                        let d = Point::new(a.x + ux * (span - ch) + nx * side * amp, a.y + uy * (span - ch) + ny * side * amp);
+                        let e = Point::new(a.x + ux * (span - ch) + nx * side * ch, a.y + uy * (span - ch) + ny * side * ch);
+                        let f = Point::new(a.x + ux * span, a.y + uy * span);
+
+                        let pts = [p0, a, b, c, d, e, f, p1];
+                        // Ensure internal parallel legs maintain self-clearance
+                        let leg_gap = (span - 2.0 * ch).abs();
+                        if leg_gap < seg.width + clr + 0.04 {
+                            continue;
+                        }
+
+                        // Verify every new segment is strictly DRC-safe
+                        let mut all_safe = true;
+                        for w in pts.windows(2) {
+                            if w[0].dist(w[1]) < 1e-4 {
+                                continue;
+                            }
+                            if !is_meander_seg_safe(
+                                circuit,
+                                board,
+                                seg.net_idx,
+                                seg.layer,
+                                seg.width,
+                                w[0],
+                                w[1],
+                                seg_idx,
+                            ) {
+                                all_safe = false;
+                                break;
+                            }
+                        }
+
+                        if all_safe {
+                            let new_segs: Vec<TraceSegment> = pts
+                                .windows(2)
+                                .filter(|w| w[0].dist(w[1]) >= 1e-4)
+                                .map(|w| TraceSegment {
+                                    net_idx: seg.net_idx,
+                                    layer: seg.layer,
+                                    x0: w[0].x,
+                                    y0: w[0].y,
+                                    x1: w[1].x,
+                                    y1: w[1].y,
+                                    width: seg.width,
+                                })
+                                .collect();
+                            board.traces.splice(seg_idx..=seg_idx, new_segs);
+                            applied = true;
+                            break 'try_meander;
+                        }
+                    }
+                }
+                if applied {
+                    break;
+                }
+            }
+            if !applied {
+                break;
+            }
+        }
+    }
+}
+
+/// Generate DRC-verified copper teardrop fillets at trace-to-pad and trace-to-via junctions.
+pub fn generate_teardrops(circuit: &Circuit, board: &mut PcbBoard) {
+    board.teardrops.clear();
+    let clr = circuit.board.rules.clearance_mm + 0.02;
+
+    for tr in &board.traces {
+        let len = tr.length();
+        if len < 0.50 {
+            continue;
+        }
+        let ux = (tr.x1 - tr.x0) / len;
+        let uy = (tr.y1 - tr.y0) / len;
+        let hw = tr.width * 0.5;
+
+        // Check both ends of the trace segment
+        for &(ex, ey, dir_x, dir_y) in &[(tr.x0, tr.y0, ux, uy), (tr.x1, tr.y1, -ux, -uy)] {
+            let ep = Point::new(ex, ey);
+            let mut target_r: Option<f64> = None;
+
+            // Match pad center on same net & layer
+            for pad in &board.pads {
+                if pad.net_idx == Some(tr.net_idx)
+                    && pad.on_layer(tr.layer)
+                    && ep.dist(Point::new(pad.x, pad.y)) < 0.12
+                {
+                    let r = pad.w.min(pad.h) * 0.5;
+                    if r > hw * 1.18 {
+                        target_r = Some(r);
+                    }
+                    break;
+                }
+            }
+            // Or match via center on same net
+            if target_r.is_none() {
+                for v in &board.vias {
+                    if v.net_idx == tr.net_idx && ep.dist(Point::new(v.x, v.y)) < 0.12 {
+                        let r = v.size * 0.5;
+                        if r > hw * 1.15 {
+                            target_r = Some(r);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let Some(pr) = target_r else {
+                continue;
+            };
+
+            let nx = -dir_y;
+            let ny = dir_x;
+            let base_half = (pr * 0.78).min(hw * 1.85);
+            let max_tip = (len * 0.42).min(0.75);
+            if max_tip < 0.20 {
+                continue;
+            }
+            let tip_dist = (pr * 1.15).clamp(0.20, max_tip);
+            let base_dist = (pr * 0.25).min(tip_dist * 0.35);
+
+            let p_b0 = Point::new(ex + dir_x * base_dist + nx * base_half, ey + dir_y * base_dist + ny * base_half);
+            let p_b1 = Point::new(ex + dir_x * base_dist - nx * base_half, ey + dir_y * base_dist - ny * base_half);
+            let p_t0 = Point::new(ex + dir_x * tip_dist + nx * hw, ey + dir_y * tip_dist + ny * hw);
+            let p_t1 = Point::new(ex + dir_x * tip_dist - nx * hw, ey + dir_y * tip_dist - ny * hw);
+
+            // Verify teardrop outer edges stay strictly clear of foreign pads & keepouts
+            let safe = board.pads.iter().all(|pad| {
+                pad.net_idx == Some(tr.net_idx)
+                    || !pad.on_layer(tr.layer)
+                    || (segment_to_rect_dist(p_b0, p_t0, pad.rect()) >= clr
+                        && segment_to_rect_dist(p_b1, p_t1, pad.rect()) >= clr)
+            }) && circuit.board.keepouts.iter().all(|ko| {
+                segment_to_rect_dist(p_b0, p_t0, ko.rect) >= clr
+                    && segment_to_rect_dist(p_b1, p_t1, ko.rect) >= clr
+            });
+
+            if safe {
+                board.teardrops.push(Teardrop {
+                    net_idx: tr.net_idx,
+                    layer: tr.layer,
+                    pts: [(p_b0.x, p_b0.y), (p_t0.x, p_t0.y), (p_t1.x, p_t1.y), (p_b1.x, p_b1.y)],
+                });
+            }
         }
     }
 }
@@ -378,7 +680,7 @@ fn route_single_connection(
     let mut via_blocked = vec![false; plane_size];
     let mut same_net_bonus = vec![false; n_layers * plane_size];
 
-    // 1. Board edge keepout margin
+    // 1. Board edge keepout margin & explicit board keepout zones
     let edge_cells = ((rules.edge_clearance_mm + half_w + SAFETY_MM) / GRID_MM).ceil() as usize;
     let via_edge_cells = ((rules.edge_clearance_mm + via_r + SAFETY_MM) / GRID_MM).ceil() as usize;
     for y in 0..rows {
@@ -396,6 +698,19 @@ fn route_single_connection(
                 via_blocked[y * cols + x] = true;
             }
         }
+    }
+    for ko in &circuit.board.keepouts {
+        let ko_trace = ko.rect.expand(clr + half_w + SAFETY_MM);
+        let ko_via = ko.rect.expand(clr + via_r + SAFETY_MM);
+        for l_idx in 0..n_layers {
+            mark_rect_blocked(
+                &mut blocked[l_idx * plane_size..(l_idx + 1) * plane_size],
+                cols,
+                rows,
+                ko_trace,
+            );
+        }
+        mark_rect_blocked(&mut via_blocked, cols, rows, ko_via);
     }
 
     // 2. Mark foreign pads (and own-pad via keepout so vias don't drill into SMD pads)
@@ -757,7 +1072,7 @@ fn route_single_connection(
     }
 
     // Exact pad center tie-in at goal
-    let last = *raw_nodes.last().unwrap();
+    let &last = raw_nodes.last()?;
     let lx = last.1 as f64 * GRID_MM;
     let ly = last.2 as f64 * GRID_MM;
     if (lx - pad_b.x).hypot(ly - pad_b.y) > 0.01 {

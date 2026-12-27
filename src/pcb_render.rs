@@ -132,6 +132,11 @@ pub fn generate_copper_pours(circuit: &Circuit, board: &mut PcbBoard) {
             clear_circle(&mut cells, cols, rows, v.x, v.y, rad);
         }
 
+        // 4b. Subtract board keepout zones from copper pour
+        for ko in &circuit.board.keepouts {
+            clear_rect(&mut cells, cols, rows, ko.rect.expand(clearance));
+        }
+
         // 5. Remove small isolated dead-copper islands (< 2.5 mm^2)
         prune_dead_islands(&mut cells, cols, rows, 62);
 
@@ -318,13 +323,18 @@ pub fn place_silkscreen_labels(circuit: &Circuit, board: &mut PcbBoard) {
                     score += 4_000.0;
                 }
             }
-            // Penalty for leaving board outline
+            // Penalty for leaving board outline or overlapping keepouts
             if bb.min_x < board_inner.min_x
                 || bb.max_x > board_inner.max_x
                 || bb.min_y < board_inner.min_y
                 || bb.max_y > board_inner.max_y
             {
                 score += 6_000.0;
+            }
+            for ko in &circuit.board.keepouts {
+                if bb.intersects(ko.rect) {
+                    score += 5_000.0;
+                }
             }
             // Penalty for overlapping other silkscreen labels
             for ob in &placed_boxes {
@@ -537,6 +547,16 @@ pub fn render_pcb_png(
             }
         }
 
+        // Carve board keepout zones from copper pour
+        for ko in &circuit.board.keepouts {
+            let kr = ko.rect.expand(moat);
+            let kx0 = to_px_x(kr.min_x).min(to_px_x(kr.max_x));
+            let kx1 = to_px_x(kr.min_x).max(to_px_x(kr.max_x));
+            let ky0 = to_px_y(kr.min_y);
+            let ky1 = to_px_y(kr.max_y);
+            c.fill_rect(kx0, ky0, (kx1 - kx0).max(1.0), (ky1 - ky0).max(1.0), pal.substrate);
+        }
+
         // Draw crisp thermal relief spokes bridging GND pads to surrounding pour
         for sp in &pour.thermal_spokes {
             c.draw_line(
@@ -564,8 +584,19 @@ pub fn render_pcb_png(
         }
     }
 
-    // 3. Active-layer copper traces with subtle raised-copper center highlight sheen
+    // 3. Active-layer copper traces + teardrop transitions with subtle raised-copper highlight sheen
     let trace_sheen = Color::rgba(255, 255, 255, 36);
+    for td in &board.teardrops {
+        if td.layer == active_layer {
+            let q = [
+                (to_px_x(td.pts[0].0), to_px_y(td.pts[0].1)),
+                (to_px_x(td.pts[1].0), to_px_y(td.pts[1].1)),
+                (to_px_x(td.pts[2].0), to_px_y(td.pts[2].1)),
+                (to_px_x(td.pts[3].0), to_px_y(td.pts[3].1)),
+            ];
+            c.fill_convex_quad(q, pal.trace);
+        }
+    }
     for tr in &board.traces {
         if tr.layer == active_layer {
             let tw_px = ((tr.width as f32) * sc).max(2.2);
@@ -706,6 +737,31 @@ pub fn render_pcb_png(
                 lbl.rot_deg as f32,
             );
         }
+    }
+
+    // 6b. Render board keepout zones with dashed amber warning border
+    for ko in &circuit.board.keepouts {
+        let kx0 = to_px_x(ko.rect.min_x).min(to_px_x(ko.rect.max_x));
+        let kx1 = to_px_x(ko.rect.min_x).max(to_px_x(ko.rect.max_x));
+        let ky0 = to_px_y(ko.rect.min_y);
+        let ky1 = to_px_y(ko.rect.max_y);
+        let kw = (kx1 - kx0).max(1.0);
+        let kh = (ky1 - ky0).max(1.0);
+        c.fill_rect(kx0, ky0, kw, kh, Color::rgba(230, 140, 40, 28));
+        let ko_col = Color::rgba(245, 178, 66, 200);
+        c.draw_dashed_line(kx0, ky0, kx1, ky0, 1.6, 6.0, 4.0, ko_col);
+        c.draw_dashed_line(kx1, ky0, kx1, ky1, 1.6, 6.0, 4.0, ko_col);
+        c.draw_dashed_line(kx1, ky1, kx0, ky1, 1.6, 6.0, 4.0, ko_col);
+        c.draw_dashed_line(kx0, ky1, kx0, ky0, 1.6, 6.0, 4.0, ko_col);
+        c.draw_text(
+            &format!("KEEPOUT: {}", ko.name),
+            (kx0 + kx1) * 0.5,
+            (ky0 + ky1) * 0.5 - 5.0,
+            10.5,
+            1.2,
+            ko_col,
+            TextAlign::Center,
+        );
     }
 
     // 7. Unrouted airwires in bright magenta (should be ZERO on clean boards!)

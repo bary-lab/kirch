@@ -10,7 +10,7 @@ use crate::export::{export_all_manufacturing, generate_bom_csv};
 use crate::json::Json;
 use crate::pcb::auto_place_pcb;
 use crate::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
-use crate::pipeline::{diag_to_json, outcome_to_json, run_full_build, sim_to_json};
+use crate::pipeline::{diag_to_json, outcome_to_json, run_full_build, si_to_json, sim_to_json};
 use crate::plot::{render_bode_png, render_dc_sweep_png, render_transient_png};
 use crate::router::route_pcb;
 use crate::schematic::{layout_schematic, render_schematic_png, render_schematic_svg};
@@ -41,6 +41,9 @@ pub fn run_mcp_stdio() -> Result<(), String> {
                 .nth(1)
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(0);
+            if len > 16 * 1024 * 1024 {
+                return Err(format!("Content-Length {len} exceeds 16 MiB safety limit"));
+            }
             // Consume empty header line(s)
             loop {
                 let mut hdr = String::new();
@@ -326,6 +329,8 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 ("erc", Json::Array(ev.erc.iter().map(diag_to_json).collect())),
                 ("drc", Json::Array(ev.drc.iter().map(diag_to_json).collect())),
                 ("thermal", Json::Array(ev.thermal.iter().map(diag_to_json).collect())),
+                ("si_diagnostics", Json::Array(ev.si_diags.iter().map(diag_to_json).collect())),
+                ("signal_integrity", si_to_json(&ev.si)),
             ]))
         }
         "kirch_export" => {
