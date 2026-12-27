@@ -417,8 +417,17 @@ fn solve_tran_step(
                         (r + 1e-6, -r * state.ind_i[l_idx])
                     };
                     a[row * dim + row] -= req;
-                    b[row] = veq;
+                    b[row] += veq;
                     l_idx += 1;
+                }
+                SpiceElem::MutualInductance { l1_idx, l2_idx, branch1, branch2, m, .. } => {
+                    let r1 = netlist.num_nodes + *branch1;
+                    let r2 = netlist.num_nodes + *branch2;
+                    let rm = if use_trap { 2.0 * *m / h } else { *m / h };
+                    a[r1 * dim + r2] -= rm;
+                    a[r2 * dim + r1] -= rm;
+                    b[r1] -= rm * state.ind_i[*l2_idx];
+                    b[r2] -= rm * state.ind_i[*l1_idx];
                 }
                 SpiceElem::VSource { n_pos, n_neg, waveform, branch, .. } => {
                     let row = netlist.num_nodes + *branch;

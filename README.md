@@ -1,6 +1,6 @@
 # `kirch` — AI-Native Closed-Loop Hardware EDA Engine in Pure Rust
 
-> **One `784 KB` zero-dependency `#![forbid(unsafe_code)]` pure-Rust binary** taking declarative hierarchical circuits (`subckt` + 42 built-in parts incl. BGA-16/QFN-32 + native KiCad `.kicad_mod` footprints) all the way from **schematic → real MNA SPICE simulation (DC/AC/Transient/Temp/Monte Carlo/Noise PSD/FFT THD+SFDR+ENOB) → multi-layer 45° PCB auto-layout, BGA dog-bone via fanout, trombone length-matching, keepouts & teardrops → IPC-2141 / Hammerstad-Jensen Signal Integrity → GND copper pour → ERC/DRC autofix → 1-click JLCPCB/PCBWay `fab_gerber.zip`, Gerber/Excellon/BOM/CPL, native KiCad projects, binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
+> **One `800 KB` zero-dependency `#![forbid(unsafe_code)]` pure-Rust binary (`wasm32`-ready library)** taking declarative hierarchical circuits (`subckt` + 42 built-in parts incl. BGA-16/QFN-32 + native KiCad `.kicad_mod` footprints) all the way from **schematic → real MNA SPICE simulation (DC/AC/Transient/Temp/Monte Carlo/Noise PSD/FFT THD+SFDR+ENOB/Coupled Inductors `K`/PWL) → multi-layer 45° PCB auto-layout, BGA dog-bone via fanout, trombone length-matching, keepouts & teardrops → IPC-2141 / Hammerstad-Jensen Signal Integrity → multi-board V-score PCB Panelization (`kirch panel`) → 1-click JLCPCB/PCBWay `fab_gerber.zip`, Gerber/Excellon/BOM/CPL, native KiCad projects, binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
 
 [简体中文文档 (README_CN.md)](README_CN.md) · [Competitor Analysis](COMPETITOR_ANALYSIS.md) · [Benchmark Report](BENCHMARK_REPORT.md) · [Iteration Log](ITERATION_LOG.md)
 
@@ -16,25 +16,25 @@
 | :---: | :---: |
 | ![Sallen-Key AC Bode Plot](docs/previews/sallen_key_bode.png) | ![Sallen-Key Schematic](docs/previews/sallen_key_schematic.png) |
 
-| SPICE `.noise` Spectral Density (`2.752 µVrms`, `SNR 111.2 dB`) |
-| :---: |
-| ![Sallen-Key Noise PSD](docs/previews/sallen_key_noise.png) |
+| SPICE `.noise` Spectral Density (`2.752 µVrms`, `SNR 111.2 dB`) | Industrial 2×2 V-Score Panel (`4 Tooling Holes` + `3 Fiducials`) |
+| :---: | :---: |
+| ![Sallen-Key Noise PSD](docs/previews/sallen_key_noise.png) | ![USB-C LDO 2x2 Panel](docs/previews/usbc_ldo_panel_2x2.png) |
 
 ---
 
 ## Why `kirch`?
 
-Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 784 KB Rust binary** with **zero external crates, compiler-enforced `#![forbid(unsafe_code)]`, zero production `.unwrap()/.expect()`, and zero runtime dependencies**:
+Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 800 KB Rust binary** with **zero external crates, compiler-enforced `#![forbid(unsafe_code)]`, zero production `.unwrap()/.expect()`, `wasm32-unknown-unknown` library compatibility, and zero runtime dependencies**:
 
-| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.3.0)** |
+| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.4.0)** |
 | :--- | :--- | :--- | :--- |
-| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **784 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, 0 prod panics** |
+| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **800 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, `wasm32`-ready** |
 | **Circuit DSL & Library** | GUI / verbose netlists | Python / TSX boilerplate | **Hierarchical `subckt` DSL + 42 parts (incl. BGA-16/QFN-32) + native `.kicad_mod`** |
-| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA (DC/AC/Tran/Temp/Monte Carlo/`.noise` PSD/FFT `THD`+`SFDR`+`ENOB`)** |
-| **High-Speed SI & PCB** | Manual / external tools | External handoff or partial | **IPC-2141 `Z0`/`Zdiff` + BGA Dog-Bone Fanout + Trombone Meanders + Keepouts + Teardrops** |
+| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA (DC/AC/Tran/Temp/MC/`.noise`/FFT `THD`/Transformers `K`/`pwl`)** |
+| **High-Speed SI & PCB** | Manual / external tools | External handoff or partial | **IPC-2141 `Z0`/`Zdiff` + BGA Fanout + Trombone Meanders + Keepouts + Teardrops** |
 | **Visual & 3D Interop** | GUI screenshots / STEP | Browser / headless Chrome | **Zero-dep SDF PNG/SVG + Pure-Rust glTF 2.0 `.glb` + Single-File HTML5 Inspector (`--html`)** |
 | **AI Closed Loop** | Manual | Partial | **`eval --autofix` (ERC/DRC/Thermal/SI) + Slim 5-tool MCP stdio server** |
-| **Manufacturing Output** | KiCad / Gerber | Via KiCad or custom | **1-Click `fab_gerber.zip` (`--fab-zip`) + RS-274X Gerber + Excellon + BOM/CPL + KiCad + `.glb`** |
+| **Manufacturing Output** | KiCad / Gerber | Via KiCad or custom | **V-Score PCB Panelizer (`kirch panel`) + `fab_gerber.zip` + Gerber/Excellon/BOM/CPL/KiCad/GLB** |
 
 ---
 
@@ -71,7 +71,7 @@ Existing EDA toolchains force AI agents and engineers into fragmented multi-giga
 
 ## Quick Start
 
-### Build Ultra-Compact Single Binary (`784 KB`)
+### Build Ultra-Compact Single Binary (`800 KB`)
 
 ```bash
 cargo build --profile release-lite
@@ -102,6 +102,7 @@ kirch sim    examples/02_sallen_key_lpf.kirch -o out/sim --json
 kirch route  examples/01_usbc_ldo.kirch -o out/route
 kirch eval   examples/04_esp32_4layer_iot.kirch --autofix --json
 kirch export examples/03_rp2040_i2c_devboard.kirch -o out/fab --autofix --fab-zip
+kirch panel  examples/01_usbc_ldo.kirch --cols 2 --rows 2 --rail 5mm --vscore -o out/panel --fab-zip
 kirch import-footprint path/to/part.kicad_mod --json
 kirch bench                               # Full benchmark suite + binary size + GLB/Gerber check
 kirch parts                               # List all 42 built-in IPC-7351 components (incl. BGA-16/QFN-32)
@@ -156,16 +157,16 @@ sim {
 
 ---
 
-## Verified Benchmark Highlights (`release`, 1.33 MB / `release-lite`, 784.0 KB)
+## Verified Benchmark Highlights (`release`, 1.40 MB / `release-lite`, 800.3 KB)
 
 | Showcase Board | Stackup | SPICE Sim | Layout + Route | Total Build | Routing | ERC / DRC | Gerber & 3D GLB |
 | :--- | :---: | ---: | ---: | ---: | :---: | :---: | :---: |
-| USB-C 5V→3.3V LDO | 2L Green | 1.73 ms | 29.49 ms | 337 ms | 100.0% (4 vias) | 0 / 0 | 6/6 + GLB OK |
-| Sallen-Key 1kHz LPF (AC+Noise+Tran) | 2L Black | 2.17 ms | 11.55 ms | 349 ms | 100.0% (7 vias) | 0 / 0 | 6/6 + GLB OK |
-| RP2040 I2C DevBoard | 2L Green | 0.47 ms | 43.63 ms | 325 ms | 100.0% (21 vias) | 0 / 0 | 6/6 + GLB OK |
-| ESP32-C3 IoT Node | 4L Blue | 0.63 ms | 35.35 ms | 297 ms | 100.0% (19 vias) | 0 / 0 | 8/8 + GLB OK |
+| USB-C 5V→3.3V LDO | 2L Green | 0.58 ms | 13.20 ms | 549 ms | 100.0% (4 vias) | 0 / 0 | 6/6 + GLB OK |
+| Sallen-Key 1kHz LPF (AC+Noise+Tran) | 2L Black | 2.28 ms | 20.18 ms | 630 ms | 100.0% (7 vias) | 0 / 0 | 6/6 + GLB OK |
+| RP2040 I2C DevBoard | 2L Green | 1.02 ms | 65.27 ms | 450 ms | 100.0% (21 vias) | 0 / 0 | 6/6 + GLB OK |
+| ESP32-C3 IoT Node | 4L Blue | 0.67 ms | 60.00 ms | 567 ms | 100.0% (19 vias) | 0 / 0 | 8/8 + GLB OK |
 
-All **57** unit, analytical SPICE physics (`.noise` + Radix-2 FFT `THD`/`SFDR`/`ENOB`), hierarchical `subckt`, native `.kicad_mod`, HTML5 viewer, pure-Rust PKZIP `--fab-zip`, BGA-16 dog-bone fanout + QFN-32, high-speed SI/keepout/teardrop/3D-GLB, fuzz/hardening, E2E hardware, and subprocess MCP tests pass across Linux, macOS, and Windows CI with `#![forbid(unsafe_code)]`, `RUSTFLAGS="-D warnings"`, and `cargo clippy --all-targets -- -D warnings`.
+All **60** unit, analytical SPICE physics (`.noise`, Radix-2 FFT `THD`/`SFDR`/`ENOB`, Coupled-Inductor `K` Transformers & `pwl`), multi-board PCB panelization (`kirch panel`), hierarchical `subckt`, native `.kicad_mod`, HTML5 viewer, PKZIP `--fab-zip`, BGA-16 dog-bone fanout + QFN-32, high-speed SI/keepout/teardrop/3D-GLB, fuzz/hardening, E2E hardware, and subprocess MCP tests pass across Linux, macOS, Windows, and `wasm32-unknown-unknown` CI with `#![forbid(unsafe_code)]`, `RUSTFLAGS="-D warnings"`, and `cargo clippy --all-targets -- -D warnings`.
 
 ## License
 

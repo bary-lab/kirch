@@ -210,3 +210,16 @@
 - **BGA-16 / QFN-32 封装与自动 45° 狗骨过孔扇出 (`src/library.rs`, `src/router.rs`)**：
   - 内置标准封装库扩充至 **42 种**（新增 4×4 `bga_16` 与 32 脚 `qfn_32`），并在自动布线器实现 BGA 内层焊球自动 45° 狗骨过孔扇出（`generate_bga_dogbone_fanout`），自动校验 DRC 间距并直通底层/内层布线，实测 100% 布通且 0 DRC。
 - **验证状态**：**57/57** 全部测试 + `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 全绿；`release-lite` 体积 **802,864 B (784.0 KB <= 850 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.4.0` — 电力电子互感变压器 `K`、任意分段线性 `pwl`、工业级 PCB 多拼板与 WASM32 兼容
+- **SPICE 互感耦合电感/变压器 (`K`) 与 `pwl` 激励 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/spice_tran.rs`)**：
+  - 在 AC 小信号与瞬态 MNA（后向欧拉 + 梯形积分）中原生实现互感矩阵项 $M = k\sqrt{L_1 L_2}$（$|k| < 1$），支持 DSL `couple K1 L1 L2 k=0.98`，实测 1:2 升压与 2:1 降压变压器变比误差均 **`< 1.5%`**。
+  - 新增任意分段线性激励 `pwl((t0, v0), (t1, v1), ...)`，通过三角斜坡 RC 瞬态响应精确解析验证。
+- **工业多拼板 PCB 拼版器 (`src/panel.rs`, `src/main.rs`)**：
+  - 新增 `kirch panel <file.kirch> --cols 2 --rows 2 --rail 5mm --vscore -o out/panel [--fab-zip] [--json]`，自动生成 $M \times N$ 拼板、可配工艺边、4 角落 2.0 mm NPTH 定位孔、3 颗非对称防呆光学 Mark 点（1.0 mm ENIG + 2.0 mm 阻焊开窗）及 V-Score 机械割线。
+  - 完整输出拼板 RS-274X Gerber、Excellon `.drl`、倍增聚合 BOM、精确偏移坐标 CPL、高清 `panel_top.png`（已嵌入 `docs/previews/usbc_ldo_panel_2x2.png`）与一键打板 `panel_fab_gerber.zip`。
+- **浏览器 WASM32 编译兼容与 CI 门禁 (`src/pipeline.rs`, `.github/workflows/ci.yml`)**：
+  - 为 `Timer` 增加 `#[cfg(not(target_arch = "wasm32"))]` 跨平台守卫，`RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown` 零告警通过并写入 GitHub Actions CI。
+- **验证状态**：**60/60** 全部测试 + `clippy --all-targets -- -D warnings` + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **819,552 B (800.3 KB <= 880 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

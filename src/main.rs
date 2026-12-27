@@ -16,8 +16,9 @@ use kirch::export_3d::validate_glb_syntax;
 use kirch::json::Json;
 use kirch::kicad_mod::load_kicad_mod;
 use kirch::library::{all_canonical_types, lookup_component};
-use kirch::math::format_eng;
+use kirch::math::{format_eng, parse_eng_value};
 use kirch::mcp::run_mcp_stdio;
+use kirch::panel::{PanelConfig, export_panel_manufacturing};
 use kirch::pcb::auto_place_pcb;
 use kirch::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
 use kirch::pipeline::{diag_to_json, outcome_to_json, run_full_build, run_full_build_opts, si_to_json, sim_to_json};
@@ -36,6 +37,7 @@ USAGE:
   kirch route  <file.kirch> [-o <dir>] [--json]                                   Auto-place, route, BGA fanout, pour & render PCB
   kirch eval   <file.kirch> [-o <dir>] [--autofix] [--json]                       ERC + DRC + Thermal + SI audit
   kirch export <file.kirch> [-o <dir>] [--autofix] [--fab-zip]                    Export Gerber/Excellon/BOM/CPL/KiCad/GLB (+ZIP)
+  kirch panel  <file.kirch> [--cols 2] [--rows 2] [--rail 5mm] [--vscore] [-o <dir>] [--fab-zip] [--json]  Multi-board PCB panelizer
   kirch import-footprint <file.kicad_mod> [--json]                                Parse native KiCad v6-v9 .kicad_mod footprint
   kirch mcp                                                                       Start Slim 5-tool MCP JSON-RPC 2.0 server
   kirch bench  <file1.kirch> [file2.kirch ...]                                    Benchmark sim, routing, Gerber/GLB & binary size
@@ -196,6 +198,111 @@ fn run() -> Result<(), String> {
                         s.rtheta_ja
                     );
                 }
+            }
+            Ok(())
+        }
+        "panel" => {
+            let mut file: Option<PathBuf> = None;
+            let mut out_dir: Option<PathBuf> = None;
+            let mut cfg = PanelConfig::default();
+            let mut fab_zip = false;
+            let mut json = false;
+            let mut autofix = true;
+
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-o" | "--out" | "--out-dir" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("missing value after -o".to_string());
+                        }
+                        out_dir = Some(PathBuf::from(&args[i]));
+                    }
+                    "--cols" => {
+                        i += 1;
+                        let s = args.get(i).ok_or_else(|| "missing value after --cols".to_string())?;
+                        cfg.cols = s.parse().map_err(|_| format!("invalid --cols '{s}'"))?;
+                    }
+                    "--rows" => {
+                        i += 1;
+                        let s = args.get(i).ok_or_else(|| "missing value after --rows".to_string())?;
+                        cfg.rows = s.parse().map_err(|_| format!("invalid --rows '{s}'"))?;
+                    }
+                    "--rail" => {
+                        i += 1;
+                        let s = args.get(i).ok_or_else(|| "missing value after --rail".to_string())?;
+                        cfg.rail_mm = parse_eng_value(s)?;
+                    }
+                    "--gap" => {
+                        i += 1;
+                        let s = args.get(i).ok_or_else(|| "missing value after --gap".to_string())?;
+                        cfg.gap_mm = parse_eng_value(s)?;
+                    }
+                    "--vscore" => cfg.vscore = true,
+                    "--no-vscore" => cfg.vscore = false,
+                    "--fab-zip" => fab_zip = true,
+                    "--no-autofix" => autofix = false,
+                    "--json" => json = true,
+                    other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
+                    other => return Err(format!("unknown panel flag '{other}'")),
+                }
+                i += 1;
+            }
+
+            let file = file.ok_or_else(|| "missing input .kirch file for panel".to_string())?;
+            let out_dir = out_dir.unwrap_or_else(|| {
+                let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("panel");
+                PathBuf::from("out").join(format!("{stem}_panel"))
+            });
+            let src = fs::read_to_string(&file)
+                .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+            let circuit = parse_kirch_with_base_dir(&src, file.parent())?;
+            let mut board = auto_place_pcb(&circuit, 0);
+            route_pcb(&circuit, &mut board, 8);
+            generate_copper_pours(&circuit, &mut board);
+            place_silkscreen_labels(&circuit, &mut board);
+            let _ = evaluate_hardware(&circuit, &mut board, autofix);
+
+            let manifest = export_panel_manufacturing(&circuit, &board, &cfg, &out_dir, fab_zip)?;
+            let g = &manifest.geometry;
+            if json {
+                let j = Json::obj(vec![
+                    ("cols", Json::Number(g.cols as f64)),
+                    ("rows", Json::Number(g.rows as f64)),
+                    ("panel_w_mm", Json::Number(g.panel_w_mm)),
+                    ("panel_h_mm", Json::Number(g.panel_h_mm)),
+                    ("rail_mm", Json::Number(g.rail_mm)),
+                    ("tooling_holes", Json::Number(g.tooling_holes.len() as f64)),
+                    ("fiducials", Json::Number(g.fiducials.len() as f64)),
+                    ("vscore_lines", Json::Number(g.vscore_lines.len() as f64)),
+                    ("gerbers", Json::Number(manifest.gerber_files.len() as f64)),
+                    ("bom_csv", Json::str_val(manifest.bom_file.display().to_string())),
+                    ("cpl_csv", Json::str_val(manifest.cpl_file.display().to_string())),
+                    ("preview_png", Json::str_val(manifest.preview_png.display().to_string())),
+                    (
+                        "fab_zip",
+                        manifest
+                            .fab_zip
+                            .as_ref()
+                            .map(|p| Json::str_val(p.display().to_string()))
+                            .unwrap_or(Json::Null),
+                    ),
+                ]);
+                println!("{}", j.to_pretty_string());
+            } else {
+                println!(
+                    "Panelized {}x{} ({:.1}x{:.1}mm, rail {:.1}mm, {} tooling holes, {} fiducials, {} V-score lines) -> {}",
+                    g.cols,
+                    g.rows,
+                    g.panel_w_mm,
+                    g.panel_h_mm,
+                    g.rail_mm,
+                    g.tooling_holes.len(),
+                    g.fiducials.len(),
+                    g.vscore_lines.len(),
+                    out_dir.display()
+                );
             }
             Ok(())
         }

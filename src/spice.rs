@@ -86,6 +86,15 @@ pub(crate) enum SpiceElem {
         l: f64,
         branch: usize,
     },
+    /// Mutual inductance coupling `M = k * sqrt(L1 * L2)` between two inductor branches.
+    MutualInductance {
+        name: String,
+        l1_idx: usize,
+        l2_idx: usize,
+        branch1: usize,
+        branch2: usize,
+        m: f64,
+    },
     VSource {
         name: String,
         n_pos: usize,
@@ -666,6 +675,45 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
         }
     }
 
+    // Resolve mutual inductance couplings (`couple K1 L1 L2 k=0.98`)
+    let mut ind_lookup: BTreeMap<String, (usize, usize, f64)> = BTreeMap::new();
+    let mut ind_ord = 0usize;
+    for elem in &elements {
+        if let SpiceElem::Inductor { name, l, branch, .. } = elem {
+            ind_lookup.insert(name.to_ascii_uppercase(), (ind_ord, *branch, *l));
+            ind_ord += 1;
+        }
+    }
+    for cpl in &circuit.sim.couplings {
+        let Some(&(l1_idx, b1, l1_val)) = ind_lookup.get(&cpl.l1.to_ascii_uppercase()) else {
+            return Err(format!(
+                "coupling '{}' references unknown inductor '{}'",
+                cpl.name, cpl.l1
+            ));
+        };
+        let Some(&(l2_idx, b2, l2_val)) = ind_lookup.get(&cpl.l2.to_ascii_uppercase()) else {
+            return Err(format!(
+                "coupling '{}' references unknown inductor '{}'",
+                cpl.name, cpl.l2
+            ));
+        };
+        if l1_idx == l2_idx {
+            return Err(format!(
+                "coupling '{}' cannot couple inductor '{}' to itself",
+                cpl.name, cpl.l1
+            ));
+        }
+        let m = cpl.k.clamp(-0.9999, 0.9999) * (l1_val * l2_val).sqrt();
+        elements.push(SpiceElem::MutualInductance {
+            name: cpl.name.clone(),
+            l1_idx,
+            l2_idx,
+            branch1: b1,
+            branch2: b2,
+            m,
+        });
+    }
+
     Ok(SpiceNetlist {
         num_nodes: next_node - 1,
         num_branches: next_branch,
@@ -958,6 +1006,7 @@ fn solve_nr_dc(
                     }
                     a[row * dim + row] -= 1e-6;
                 }
+                SpiceElem::MutualInductance { .. } => {}
                 SpiceElem::VSource { name, n_pos, n_neg, waveform, branch } => {
                     let row = netlist.num_nodes + *branch;
                     if *n_pos > 0 {

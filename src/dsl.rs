@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::circuit::{
-    AnalysisSpec, BoardSpec, Circuit, DesignRules, KeepoutZone, MaskColor, Net, NetClass,
-    PartInstance, PinRef, SimAssertion, SimSpec, SourceKind, SourceSpec, Waveform,
+    AnalysisSpec, BoardSpec, Circuit, CouplingSpec, DesignRules, KeepoutZone, MaskColor, Net,
+    NetClass, PartInstance, PinRef, SimAssertion, SimSpec, SourceKind, SourceSpec, Waveform,
 };
 use crate::kicad_mod::load_kicad_mod;
 use crate::library::lookup_component;
@@ -329,7 +329,10 @@ impl Parser {
                     let u = self.parse_use_stmt(line, col)?;
                     top_uses.push(u);
                 }
-                "parts" => self.parse_parts(&mut parts, &mut part_index, &mut top_uses)?,
+                "couple" => {
+                    sim.couplings.push(self.parse_couple_stmt(line, col)?);
+                }
+                "parts" => self.parse_parts(&mut parts, &mut part_index, &mut top_uses, &mut sim.couplings)?,
                 "nets" => self.parse_nets(&mut raw_nets)?,
                 "sim" => self.parse_sim(&mut sim)?,
                 other => {
@@ -632,7 +635,10 @@ impl Parser {
         while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
             let (kw, sline, scol) = self.expect_atom()?;
             match kw.to_ascii_lowercase().as_str() {
-                "parts" => self.parse_parts(&mut parts, &mut part_index, &mut uses)?,
+                "parts" => {
+                    let mut dummy_couplings = Vec::new();
+                    self.parse_parts(&mut parts, &mut part_index, &mut uses, &mut dummy_couplings)?;
+                }
                 "nets" => self.parse_nets(&mut nets)?,
                 "use" => uses.push(self.parse_use_stmt(sline, scol)?),
                 other => {
@@ -691,11 +697,35 @@ impl Parser {
         })
     }
 
+    fn parse_couple_stmt(&mut self, line: usize, col: usize) -> Result<CouplingSpec, String> {
+        // couple K1 L1 L2 k=0.98  OR  couple K1 L1 L2 0.98
+        let (name, _, _) = self.expect_atom()?;
+        let (l1, _, _) = self.expect_atom()?;
+        let (l2, _, _) = self.expect_atom()?;
+        let k = if matches!(self.peek_offset(1).kind, TokKind::Eq) {
+            let (kw, kline, kcol) = self.expect_atom()?;
+            if !kw.eq_ignore_ascii_case("k") {
+                return Err(format!("line {kline}:{kcol}: expected 'k=<value>' in couple directive"));
+            }
+            self.expect_tok(&TokKind::Eq)?;
+            self.expect_eng()?
+        } else {
+            self.expect_eng()?
+        };
+        if k.abs() >= 1.0 || k == 0.0 {
+            return Err(format!(
+                "line {line}:{col}: mutual coupling k={k} must satisfy 0 < |k| < 1"
+            ));
+        }
+        Ok(CouplingSpec { name, l1, l2, k })
+    }
+
     fn parse_parts(
         &mut self,
         parts: &mut Vec<PartInstance>,
         part_index: &mut HashMap<String, usize>,
         uses: &mut Vec<SubcktUse>,
+        couplings: &mut Vec<CouplingSpec>,
     ) -> Result<(), String> {
         self.expect_tok(&TokKind::LBrace)?;
         self.skip_semis();
@@ -703,6 +733,11 @@ impl Parser {
             let (designator, line, col) = self.expect_atom()?;
             if designator.eq_ignore_ascii_case("use") {
                 uses.push(self.parse_use_stmt(line, col)?);
+                self.skip_semis();
+                continue;
+            }
+            if designator.eq_ignore_ascii_case("couple") {
+                couplings.push(self.parse_couple_stmt(line, col)?);
                 self.skip_semis();
                 continue;
             }
@@ -979,6 +1014,9 @@ impl Parser {
                         neg_net: n,
                         waveform,
                     });
+                }
+                "couple" => {
+                    sim.couplings.push(self.parse_couple_stmt(line, col)?);
                 }
                 "op" => {
                     sim.analyses.push(AnalysisSpec::Op);
@@ -1455,6 +1493,42 @@ impl Parser {
                     width_s,
                     period_s,
                 })
+            }
+            "pwl" => {
+                // pwl((t0, v0), (t1, v1), ...)  OR  pwl(t0, v0, t1, v1, ...)
+                self.expect_tok(&TokKind::LParen)?;
+                let mut pts: Vec<(f64, f64)> = Vec::new();
+                while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
+                    let (t, v) = if matches!(self.peek().kind, TokKind::LParen) {
+                        self.bump();
+                        let t_val = self.expect_eng()?;
+                        self.expect_tok(&TokKind::Comma)?;
+                        let v_val = self.expect_eng()?;
+                        self.expect_tok(&TokKind::RParen)?;
+                        (t_val, v_val)
+                    } else {
+                        let t_val = self.expect_eng()?;
+                        self.expect_tok(&TokKind::Comma)?;
+                        let v_val = self.expect_eng()?;
+                        (t_val, v_val)
+                    };
+                    if let Some(&(prev_t, _)) = pts.last()
+                        && t < prev_t
+                    {
+                        return Err(format!("line {line}:{col}: pwl timestamps must be non-decreasing ({t} < {prev_t})"));
+                    }
+                    pts.push((t, v));
+                    if matches!(self.peek().kind, TokKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_tok(&TokKind::RParen)?;
+                if pts.len() < 2 {
+                    return Err(format!("line {line}:{col}: pwl waveform requires at least 2 (time, value) points"));
+                }
+                Ok(Waveform::Pwl(pts))
             }
             other => {
                 // Allow bare numeric DC shortcut e.g. `supply VIN = 5V`

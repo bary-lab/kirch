@@ -95,6 +95,13 @@ fn assemble_ac_system(
                 }
                 a[row * dim + row] -= Complex64::new(1e-6, omega * *l);
             }
+            SpiceElem::MutualInductance { branch1, branch2, m, .. } => {
+                let r1 = netlist.num_nodes + *branch1;
+                let r2 = netlist.num_nodes + *branch2;
+                let jm = Complex64::new(0.0, omega * *m);
+                a[r1 * dim + r2] -= jm;
+                a[r2 * dim + r1] -= jm;
+            }
             SpiceElem::VSource { name, n_pos, n_neg, waveform, branch } => {
                 let row = netlist.num_nodes + *branch;
                 if *n_pos > 0 {

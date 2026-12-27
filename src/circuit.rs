@@ -193,6 +193,8 @@ pub enum Waveform {
         period_s: f64,
     },
     Step { v1: f64, v2: f64, t_step_s: f64, rise_s: f64 },
+    /// Arbitrary piecewise-linear `(time_s, value)` waveform sorted by time.
+    Pwl(Vec<(f64, f64)>),
 }
 
 impl Waveform {
@@ -204,6 +206,7 @@ impl Waveform {
             Self::TwoTone { offset, .. } => *offset,
             Self::Pulse { v1, .. } => *v1,
             Self::Step { v2, .. } => *v2,
+            Self::Pwl(pts) => pts.first().map(|p| p.1).unwrap_or(0.0),
         }
     }
 
@@ -216,9 +219,9 @@ impl Waveform {
 
     /// Evaluate instantaneous waveform value at time `t` (seconds).
     pub fn eval_at(&self, t: f64) -> f64 {
-        match *self {
-            Self::Dc(v) => v,
-            Self::Ac { dc, .. } => dc,
+        match self {
+            Self::Dc(v) => *v,
+            Self::Ac { dc, .. } => *dc,
             Self::Sin {
                 offset,
                 amp,
@@ -241,12 +244,12 @@ impl Waveform {
                 t_step_s,
                 rise_s,
             } => {
-                if t <= t_step_s {
-                    v1
-                } else if rise_s > 0.0 && t < t_step_s + rise_s {
-                    v1 + (v2 - v1) * ((t - t_step_s) / rise_s)
+                if t <= *t_step_s {
+                    *v1
+                } else if *rise_s > 0.0 && t < *t_step_s + *rise_s {
+                    *v1 + (*v2 - *v1) * ((t - *t_step_s) / *rise_s)
                 } else {
-                    v2
+                    *v2
                 }
             }
             Self::Pulse {
@@ -258,23 +261,44 @@ impl Waveform {
                 width_s,
                 period_s,
             } => {
-                if t < delay_s {
-                    return v1;
+                if t < *delay_s {
+                    return *v1;
                 }
-                let dt = if period_s > 0.0 {
-                    (t - delay_s) % period_s
+                let dt = if *period_s > 0.0 {
+                    (t - *delay_s) % *period_s
                 } else {
-                    t - delay_s
+                    t - *delay_s
                 };
-                if dt < rise_s && rise_s > 0.0 {
-                    v1 + (v2 - v1) * (dt / rise_s)
-                } else if dt < rise_s + width_s {
-                    v2
-                } else if dt < rise_s + width_s + fall_s && fall_s > 0.0 {
-                    v2 + (v1 - v2) * ((dt - rise_s - width_s) / fall_s)
+                if dt < *rise_s && *rise_s > 0.0 {
+                    *v1 + (*v2 - *v1) * (dt / *rise_s)
+                } else if dt < *rise_s + *width_s {
+                    *v2
+                } else if dt < *rise_s + *width_s + *fall_s && *fall_s > 0.0 {
+                    *v2 + (*v1 - *v2) * ((dt - *rise_s - *width_s) / *fall_s)
                 } else {
-                    v1
+                    *v1
                 }
+            }
+            Self::Pwl(pts) => {
+                if pts.is_empty() {
+                    return 0.0;
+                }
+                if t <= pts[0].0 {
+                    return pts[0].1;
+                }
+                for w in pts.windows(2) {
+                    let (t0, v0) = w[0];
+                    let (t1, v1) = w[1];
+                    if t <= t1 {
+                        let span = t1 - t0;
+                        return if span > 1e-18 {
+                            v0 + (v1 - v0) * ((t - t0) / span)
+                        } else {
+                            v1
+                        };
+                    }
+                }
+                pts[pts.len() - 1].1
             }
         }
     }
@@ -353,9 +377,19 @@ pub enum SimAssertion {
     FftThdRange { net: String, min_thd_pct: f64, max_thd_pct: f64 },
 }
 
+/// Mutual inductance coupling `M = k * sqrt(L1 * L2)` between two inductors (`|k| < 1`).
+#[derive(Debug, Clone)]
+pub struct CouplingSpec {
+    pub name: String,
+    pub l1: String,
+    pub l2: String,
+    pub k: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimSpec {
     pub sources: Vec<SourceSpec>,
+    pub couplings: Vec<CouplingSpec>,
     pub analyses: Vec<AnalysisSpec>,
     pub assertions: Vec<SimAssertion>,
 }

@@ -13,6 +13,7 @@ pub mod kicad_mod;
 pub mod library;
 pub mod math;
 pub mod mcp;
+pub mod panel;
 pub mod pcb;
 pub mod pcb_render;
 pub mod pipeline;

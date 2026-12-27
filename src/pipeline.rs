@@ -1,7 +1,32 @@
 //! End-to-end closed-loop EDA pipeline orchestration and JSON report serialization.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+
+/// Cross-platform monotonic timer safe on both native targets and `wasm32-unknown-unknown`.
+struct Timer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl Timer {
+    fn now() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    fn elapsed_ms(&self) -> f64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_secs_f64() * 1000.0
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0.0
+        }
+    }
+}
 
 use crate::check::{Diagnostic, EvalReport, evaluate_hardware};
 use crate::circuit::Circuit;
@@ -79,32 +104,32 @@ pub fn run_full_build_opts(
     emit_html: bool,
     emit_fab_zip: bool,
 ) -> Result<BuildOutcome, String> {
-    let t_total = Instant::now();
+    let t_total = Timer::now();
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create output directory {}: {e}", out_dir.display()))?;
 
     // 1. Compile DSL & Schematic layout
-    let t0 = Instant::now();
+    let t0 = Timer::now();
     let circuit = parse_kirch_with_base_dir(src, base_dir)?;
     let schematic = layout_schematic(&circuit);
-    let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let compile_ms = t0.elapsed_ms();
 
-    // 2. SPICE Simulation (DC OP / DC Sweep / AC Bode / Transient)
-    let t1 = Instant::now();
+    // 2. SPICE Simulation (DC OP / DC Sweep / AC Bode / Transient / Temp / MC / Noise / FFT)
+    let t1 = Timer::now();
     let sim = run_all_simulations(&circuit)?;
-    let sim_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let sim_ms = t1.elapsed_ms();
 
     // 3. Auto PCB Placement, Multi-layer Routing, Copper Pour, Silkscreen & Eval/Autofix
-    let t2 = Instant::now();
+    let t2 = Timer::now();
     let mut board = auto_place_pcb(&circuit, 0);
     route_pcb(&circuit, &mut board, 8);
     generate_copper_pours(&circuit, &mut board);
     place_silkscreen_labels(&circuit, &mut board);
     let eval = evaluate_hardware(&circuit, &mut board, autofix);
-    let layout_route_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    let layout_route_ms = t2.elapsed_ms();
 
-    // 4. Visual Renderings (Schematic SVG/PNG, Waveforms/Bode PNG, PCB Top/Bottom PNG)
-    let t3 = Instant::now();
+    // 4. Visual Renderings (Schematic SVG/PNG, Waveforms/Bode/Noise/FFT PNG, PCB Top/Bottom PNG)
+    let t3 = Timer::now();
     let schematic_svg = out_dir.join("schematic.svg");
     let schematic_png = out_dir.join("schematic.png");
     render_schematic_svg(&circuit, &schematic, &schematic_svg)?;
@@ -174,10 +199,10 @@ pub fn run_full_build_opts(
     let pcb_bottom_png = out_dir.join("pcb_bottom.png");
     render_pcb_png(&circuit, &board, PcbViewSide::Top, &pcb_top_png)?;
     render_pcb_png(&circuit, &board, PcbViewSide::Bottom, &pcb_bottom_png)?;
-    let render_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    let render_ms = t3.elapsed_ms();
 
     // 5. Industrial Manufacturing, Native KiCad, 3D GLB, Optional Fab ZIP & HTML5 Viewer
-    let t4 = Instant::now();
+    let t4 = Timer::now();
     let export = export_all_manufacturing(&circuit, &schematic, &board, out_dir)?;
     let fab_gerber_zip = if emit_fab_zip {
         Some(export_fab_gerber_zip(&export)?)
@@ -191,9 +216,9 @@ pub fn run_full_build_opts(
     } else {
         None
     };
-    let export_ms = t4.elapsed().as_secs_f64() * 1000.0;
+    let export_ms = t4.elapsed_ms();
 
-    let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = t_total.elapsed_ms();
 
     Ok(BuildOutcome {
         circuit,

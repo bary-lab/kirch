@@ -1,12 +1,12 @@
 # `kirch` — 纯 Rust AI 原生全闭环硬件 EDA 引擎
 
-> **一个仅 `784 KB`、零第三方依赖、编译器级 `#![forbid(unsafe_code)]` 且生产路径 0 `.unwrap()/.expect()` 的纯 Rust 单二进制文件**，一站打通：**层次化 `subckt` 声明式电路 + 42 种内置封装（含 BGA-16/QFN-32）与原生 KiCad `.kicad_mod` 导入 → 真 MNA SPICE 仿真（DC/AC/瞬态/温漂/蒙特卡洛/噪声谱 `.noise`/FFT 谐波失真 `THD`/`SFDR`/`ENOB`） → 2/4 层 PCB 自动布局、BGA 45° 狗骨扇出、蛇形等长、禁布区与泪滴 → IPC-2141 阻抗计算 → ERC/DRC 体检自修复 → 一键打板 `fab_gerber.zip`、Gerber/Excellon/BOM/CPL、KiCad 工程、3D `.glb` 装配模型与零 CDN 交互式 HTML5 浏览器检查器**。
+> **一个仅 `800 KB`、零第三方依赖、编译器级 `#![forbid(unsafe_code)]` 且支持 `wasm32-unknown-unknown` 编译的纯 Rust 单二进制文件**，一站打通：**层次化 `subckt` 电路 + 42 种封装（含 BGA-16/QFN-32）与原生 KiCad `.kicad_mod` 导入 → 真 MNA SPICE 仿真（DC/AC/瞬态/温漂/蒙特卡洛/噪声谱/FFT 失真/互感变压器 `K`/任意分段线性 `pwl`） → 2/4 层 PCB 自动布局、BGA 45° 狗骨扇出、蛇形等长、禁布区与泪滴 → IPC-2141 阻抗计算 → 工业级多拼板 V-Cut 拼版器（`kirch panel`）→ 一键打板 `fab_gerber.zip`、Gerber/Excellon/BOM/CPL、KiCad 工程、3D `.glb` 与零 CDN 交互式 HTML5 浏览器检查器**。
 
 [English README](README.md) · [竞品深度调研 (COMPETITOR_ANALYSIS.md)](COMPETITOR_ANALYSIS.md) · [性能与精度基准报告 (BENCHMARK_REPORT.md)](BENCHMARK_REPORT.md) · [全版本迭代日志 (ITERATION_LOG.md)](ITERATION_LOG.md)
 
 ---
 
-## 实机渲染作品预览（100% 由 `kirch v2.2.0` 零依赖内置引擎生成）
+## 实机渲染作品预览（100% 由 `kirch v2.4.0` 零依赖内置引擎生成）
 
 | 4 层 ESP32-C3 IoT 节点（蓝油沉金 + `RF_ANTENNA` 禁布区 + 泪滴） | 2 层 RP2040 + BME280 开发板（绿油沉金 + USB 差分对） |
 | :---: | :---: |
@@ -16,9 +16,9 @@
 | :---: | :---: |
 | ![Sallen-Key 波特图](docs/previews/sallen_key_bode.png) | ![Sallen-Key 原理图](docs/previews/sallen_key_schematic.png) |
 
-| SPICE `.noise` 噪声功率谱密度（`2.752 µVrms`, `SNR 111.2 dB`） |
-| :---: |
-| ![Sallen-Key 噪声谱密度](docs/previews/sallen_key_noise.png) |
+| SPICE `.noise` 噪声功率谱密度（`2.752 µVrms`, `SNR 111.2 dB`） | 工业 2×2 V-Cut 拼板（4 工艺定位孔 + 3 非对称 Mark 点） |
+| :---: | :---: |
+| ![Sallen-Key 噪声谱密度](docs/previews/sallen_key_noise.png) | ![USB-C LDO 2x2 拼板](docs/previews/usbc_ldo_panel_2x2.png) |
 
 ---
 
@@ -26,7 +26,9 @@
 
 传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、高速信号完整性、自动布线、光学渲染和 3D/制造导出全部用纯 Rust 标准库从零实现，编译成 **703.1 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **320–354 毫秒内**一次性闭环验证电路“能不能通电、温漂容差稳不稳、阻抗等长达不达标、板子能不能直接打出来”。
 
-- **极致轻量化与工业级安全加固（v2.3.0）**：`release-lite` (`fat LTO + strip`) 仅 **`784.0 KB`**（严格低于 `<= 850 KB` 门槛），**0 外部 crate、编译器强制 `#![forbid(unsafe_code)]`、生产路径 0 `.unwrap()/.expect()`**，全面覆盖 Linux / macOS / Windows 跨平台 CI 与 Release 自动化发布。
+- **极致轻量化与工业级安全加固（v2.4.0）**：`release-lite` (`fat LTO + strip`) 仅 **`800.3 KB`**（严格低于 `<= 880 KB` 门槛），**0 外部 crate、编译器强制 `#![forbid(unsafe_code)]`、生产路径 0 `.unwrap()/.expect()`、`wasm32-unknown-unknown` 零告警编译**，全面覆盖 Linux / macOS / Windows 跨平台 CI 与 Release 自动化发布。
+- **电力电子互感变压器 `K` 与任意分段线性 `pwl` 激励（v2.4.0）**：在 AC 小信号与瞬态 MNA 中原生求解互感 $M = k\sqrt{L_1 L_2}$（`couple K1 L1 L2 k=0.98`），精确模拟升压/降压变压器与隔离电源（1:2 与 2:1 匝比误差 `< 1.5%`）；支持 `pwl((t0, v0), (t1, v1), ...)` 任意三角/梯形/自定义激励波形。
+- **工业多拼板 PCB 拼版器（`kirch panel`，v2.4.0）**：一键将任意单板平铺为 $M \times N$ 生产拼板，自动添加可配工艺边（默认 5 mm）、4 角落 2.0 mm NPTH 定位孔、3 颗非对称防呆光学 Mark 点（1.0 mm ENIG + 2.0 mm 开窗）及 V-Score 割线，直出拼板 Gerber/Excellon、倍增聚合 BOM、偏移坐标 CPL、高清 `panel_top.png` 与 `panel_fab_gerber.zip`。
 - **SPICE 瞬态 Radix-2 FFT 频谱失真分析（v2.3.0）**：内置零依赖 Cooley-Tukey Radix-2 FFT + Hann 窗函数与自适应瞬态均匀重采样，精准计算基频、**总谐波失真（THD % / dBc）**、**无杂散动态范围（SFDR dB）**与 **有效位数（ENOB）**，支持 DSL `fft probe(VOUT)` 与 `assert fft thd(VOUT) < 1%` 并直出 `fft_spectrum.png`（1.0V + 0.1V 三次谐波理论 `10.00% THD` 实测误差 `< 0.35%`）。
 - **一键送厂 `fab_gerber.zip` 与 BGA 自动狗骨扇出（v2.3.0）**：内置零依赖纯 Rust PKZIP 打包器（含完整 IEEE CRC-32 校验），`--fab-zip` 一键生成可直接拖拽上传 JLCPCB / PCBWay 的 `fab_gerber.zip`；新增 **`bga_16`**（4×4 BGA）与 **`qfn_32`** 封装并在路由器实现内层 BGA 焊球自动 45° 狗骨过孔扇出（100% 布通、0 DRC）。
 - **层次化子电路与无限封装扩展（v2.2.0）**：
@@ -52,7 +54,7 @@
 
 ## 快速上手
 
-### 1. 编译超轻单二进制（`784 KB`）
+### 1. 编译超轻单二进制（`800 KB`）
 
 ```bash
 cargo build --profile release-lite
@@ -83,6 +85,7 @@ kirch sim    <file.kirch> [-o <dir>] [--json]                                   
 kirch route  <file.kirch> [-o <dir>] [--json]                                   # 自动布局、BGA 扇出、等长、泪滴、铺铜并渲染 PCB
 kirch eval   <file.kirch> [--autofix] [--json]                                  # ERC + 精确 DRC + 热分析 + 信号完整性阻抗审计
 kirch export <file.kirch> [-o <dir>] [--autofix] [--fab-zip]                    # 导出 Gerber/Excellon/BOM/CPL/KiCad/GLB (+fab_gerber.zip)
+kirch panel  <file.kirch> [--cols 2] [--rows 2] [--rail 5mm] [--vscore] [-o <dir>] [--fab-zip]  # 工业多拼板 + V-Score + 定位孔 + Mark 点
 kirch import-footprint <file.kicad_mod> [--json]                                # 解析并检查原生 KiCad v6-v9 .kicad_mod 封装文件
 kirch bench                                                                     # 全套实测性能、合规率、GLB 校验与二进制体积基准
 kirch parts                                                                     # 列出全部 42 种内置标准元件（含 bga_16 / qfn_32）
@@ -109,7 +112,7 @@ RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings
 RUSTFLAGS="-D warnings" cargo test
 ```
 
-全部 **57 项单元、SPICE 解析物理（含 `.noise` 与 Radix-2 FFT `THD`/`SFDR`/`ENOB`）、层次化 `subckt`、KiCad `.kicad_mod`、HTML5 检查器、纯 Rust PKZIP `--fab-zip`、BGA-16 狗骨扇出 + QFN-32、高速 SI/禁布区/泪滴/3D-GLB、畸形输入零崩溃及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
+全部 **60 项单元、SPICE 解析物理（含 `.noise`、Radix-2 FFT `THD`/`SFDR`/`ENOB`、互感变压器 `K` 与 `pwl`）、工业拼板 `kirch panel`、层次化 `subckt`、KiCad `.kicad_mod`、HTML5 检查器、纯 Rust PKZIP `--fab-zip`、BGA-16 狗骨扇出 + QFN-32、高速 SI/禁布区/泪滴/3D-GLB、畸形输入零崩溃、WASM32 编译及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
 
 ## 许可协议
 
