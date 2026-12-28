@@ -31,7 +31,7 @@ impl Timer {
 use crate::check::{
     DeratingSummary, Diagnostic, EvalReport, audit_ac_stability, audit_pdn_impedance,
     audit_trace_fusing, autofix_high_current_net_widths, evaluate_hardware,
-    refresh_derating_with_sim,
+    refresh_derating_with_sim, run_coupled_electro_thermal,
 };
 use crate::circuit::Circuit;
 use crate::dfm::{analyze_dfm, dfm_to_json};
@@ -254,7 +254,7 @@ pub fn run_full_build_opts(
 
     // 2. SPICE Simulation (DC OP / DC Sweep / AC Bode / Transient / Temp / MC / Noise / FFT / ParamSweep)
     let t1 = Timer::now();
-    let sim = run_all_simulations(&circuit)?;
+    let mut sim = run_all_simulations(&circuit)?;
     let sim_ms = t1.elapsed_ms();
 
     // 3. Auto PCB Placement, IPC-2221 Ampacity Autofix, Multi-layer Routing, Copper Pour, Silkscreen & Eval/Autofix
@@ -270,6 +270,7 @@ pub fn run_full_build_opts(
     place_silkscreen_labels(&circuit, &mut board);
     let mut eval = evaluate_hardware(&circuit, &mut board, autofix);
     refresh_derating_with_sim(&circuit, &sim, &mut eval);
+    run_coupled_electro_thermal(&circuit, &board, &mut sim, &mut eval);
     eval.si_diags.extend(audit_ac_stability(&circuit, &sim));
     eval.si_diags.extend(audit_pdn_impedance(&sim));
     eval.drc.extend(audit_trace_fusing(&circuit, &board, &sim));
@@ -466,7 +467,15 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         })
         .collect();
 
-    Json::kv("stackup|controlled_nets|diff_pairs|ampacity|crosstalk|ir_drop|post_route_si|bus_skew|stubs|return_path|diff_coupling|insertion_loss", vec![stackup, Json::Array(nets), Json::Array(diff_pairs), Json::Array(ampacity), Json::Array(crosstalk), Json::Array(ir_drop), Json::Array(post_route_si), Json::Array(bus_skew), Json::Array(stubs), Json::Array(return_path), Json::Array(diff_coupling), Json::Array(insertion_loss)])
+    let via_impedance: Vec<Json> = si
+        .via_impedance
+        .iter()
+        .map(|v| {
+            Json::kv("net|x_mm|y_mm|drill_mm|pad_mm|antipad_mm|l_via_nh|c_via_pf|z_via_ohm|target_z0_ohm|mismatch_pct|gamma_mag|exceeds_limit", vec![Json::str_val(&v.net_name), j_r2(v.x_mm), j_r2(v.y_mm), j_r3(v.drill_mm), j_r3(v.pad_mm), j_r3(v.antipad_mm), j_r3(v.l_via_nh), j_r3(v.c_via_pf), j_r2(v.z_via_ohm), j_r2(v.target_z0_ohm), j_r2(v.mismatch_pct), j_r4(v.gamma_mag), Json::Bool(v.exceeds_limit)])
+        })
+        .collect();
+
+    Json::kv("stackup|controlled_nets|diff_pairs|ampacity|crosstalk|ir_drop|post_route_si|bus_skew|stubs|return_path|diff_coupling|insertion_loss|via_impedance", vec![stackup, Json::Array(nets), Json::Array(diff_pairs), Json::Array(ampacity), Json::Array(crosstalk), Json::Array(ir_drop), Json::Array(post_route_si), Json::Array(bus_skew), Json::Array(stubs), Json::Array(return_path), Json::Array(diff_coupling), Json::Array(insertion_loss), Json::Array(via_impedance)])
 }
 
 fn mc_stats_to_json(st: &McChannelStats) -> Json {
@@ -736,7 +745,20 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
-    Json::kv("op|ac|transient|temp_sweeps|monte_carlo|noise|fft|param_sweeps|sparams|worst_case_corners|pdn_audit|impedances|psrr|sensitivity|transfer_function|efficiency|eye|inrush|power_quality|assertions", vec![op_json, Json::Array(ac_json), Json::Array(tran_json), Json::Array(temp_sweeps), Json::Array(monte_carlo), Json::Array(noise_json), Json::Array(fft_json), Json::Array(param_sweeps), Json::Array(sparams_json), Json::Array(corners_json), Json::Array(pdn_json), Json::Array(imp_json), Json::Array(psrr_json), Json::Array(sens_json), Json::Array(tf_json), Json::Array(eff_json), Json::Array(eye_json), Json::Array(inrush_json), Json::Array(pq_json), Json::Array(assertions)])
+    let et_json = match &sim.electro_thermal {
+        Some(et) => {
+            let pts: Vec<Json> = et
+                .part_temps_c
+                .iter()
+                .map(|(d, t)| Json::kv("designator|temp_c", vec![Json::str_val(d), j_r2(*t)]))
+                .collect();
+            let hist: Vec<Json> = et.t_history_c.iter().map(|&t| j_r2(t)).collect();
+            Json::kv("iterations|converged|runaway|runaway_limit_c|initial_t_max_c|final_t_max_c|initial_total_power_w|final_total_power_w|max_delta_t_c|t_history_c|part_temps_c", vec![Json::Number(et.iterations as f64), Json::Bool(et.converged), Json::Bool(et.runaway), j_r2(et.runaway_limit_c), j_r2(et.initial_t_max_c), j_r2(et.final_t_max_c), j_r4(et.initial_total_power_w), j_r4(et.final_total_power_w), j_r3(et.max_delta_t_c), Json::Array(hist), Json::Array(pts)])
+        }
+        None => Json::Null,
+    };
+
+    Json::kv("op|ac|transient|temp_sweeps|monte_carlo|noise|fft|param_sweeps|sparams|worst_case_corners|pdn_audit|impedances|psrr|sensitivity|transfer_function|efficiency|eye|inrush|power_quality|electro_thermal|assertions", vec![op_json, Json::Array(ac_json), Json::Array(tran_json), Json::Array(temp_sweeps), Json::Array(monte_carlo), Json::Array(noise_json), Json::Array(fft_json), Json::Array(param_sweeps), Json::Array(sparams_json), Json::Array(corners_json), Json::Array(pdn_json), Json::Array(imp_json), Json::Array(psrr_json), Json::Array(sens_json), Json::Array(tf_json), Json::Array(eff_json), Json::Array(eye_json), Json::Array(inrush_json), Json::Array(pq_json), et_json, Json::Array(assertions)])
 }
 
 #[inline(never)]

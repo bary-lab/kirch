@@ -969,6 +969,7 @@ pub(crate) fn simulate_tline_step_overshoot(
         net_to_node,
         node_names: vec!["GND".into(), "VS".into(), "TX".into(), "OUT".into()],
         temp_c: 26.85,
+        part_temps_c: Vec::new(),
         elements: vec![
             SpiceElem::VSource {
                 name: "V_STEP".into(),

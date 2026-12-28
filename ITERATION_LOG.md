@@ -572,3 +572,14 @@
 - **`__DATA_CONST` 与 `__TEXT` 双段跨页瘦身 (`src/json.rs`, `src/pipeline.rs`, `src/dfm.rs`, `src/html_viewer.rs`, `src/diff.rs`, `src/wasm_api.rs`, `src/mcp.rs`, `src/main.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/spice_tran.rs`)**：
   - 新增 `Json::kv("k1|k2|...", vec![...])` 替换 111 处 `Json::obj` 调用消除每键 `&str` 指针与元组膨胀（`__text` 净省 `-6.6 KB`），并将 MNA 印记辅助函数去内联 + `.get_mut()` 消除数百处 24B `core::panic::Location` 静表（`__DATA_CONST` 从 `33,168 B` 降至 `32,160 B / 31.4 KB`），使 `release-lite` 净降 **`-16.1 KB` 回到 `962.2 KB`**！
 - **验证状态**：**126/126** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,248 B (962.2 KB <= 963 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.31` — SPICE ↔ 2D 板级热场双向自洽电-热协同仿真 (`electro_thermal` / `THERM-RUNAWAY`) + 高速过孔 3D 寄生阻抗审计 (`SI-VIA`)
+- **双向自洽电-热协同迭代求解器 (`src/circuit.rs`, `src/dsl.rs`, `src/pcb_render.rs`, `src/spice.rs`, `src/check.rs`, `src/pipeline.rs`, `src/wasm_api.rs`, `src/export.rs`, `src/main.rs`)**：
+  - `sim { ... }` 新增 `electro_thermal [max_iter=6] [tol=0.2] [runaway_c=135]`；扩展 `SpiceNetlist` 支持逐器件独立局部温度 `part_temps_c`（电阻 `tc1`/`tc2`、电容、LDO、二极管/BJT 逐器件独立 $V_T(T_i)$ 与 $I_S(T_i)$）。
+  - `run_electro_thermal_cosim` 耦合 `solve_board_thermal_map_with_traces` 与 SPICE DC OP，按 $T_i = T_{\text{local}}(x_i,y_i) + P_i R_{\theta JC}$ 迭代直至 $\max_i |\Delta T_i| < \text{tol}$ 收敛或发散超限，输出 `simulation.electro_thermal` JSON（含迭代步数、收敛/失控标志、初末峰值温度与功耗、温度历史与逐器件结温），热失控精准触发 **`THERM-RUNAWAY`**（Error）。
+  - **黄金解析验证**：PTC（`tc1 = +0.008 /K`）自发热电阻自洽收敛至解析平衡点 $P(T) = V^2/R(T)$ 且满足 2D PDE 全局能量守恒（误差均 **`< 1.0%`**）；NTC（`tc1 = -0.008 /K`）正反馈电路从低于限值的初始冷态逐轮单调升温并精准触发 **`THERM-RUNAWAY`**。
+- **高速过孔 3D 寄生 L/C 与阻抗不连续审计 (`src/si.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - 实现 Howard Johnson / Bogatin 过孔寄生电感 $L_{\text{via}} = 5.08 h_{\text{in}}(\ln(4 h_{\text{in}}/d_{\text{in}})+1)$、寄生电容 $C_{\text{via}} = \frac{1.41 \varepsilon_r h_{\text{in}} D_{1,\text{in}}}{D_{2,\text{in}} - D_{1,\text{in}}}$、特征阻抗 $Z_{\text{via}} = \sqrt{L_{\text{via}}/C_{\text{via}}}$ 与反射系数 $|\Gamma|$（误差 **`< 0.5%`**），审计全部高速网过孔输出至 `signal_integrity.via_impedance` JSON，阻抗失配超 `35%` 精准触发 **`SI-VIA`** 告警（超大焊盘精准命中、优化焊盘后清零，全部 5 套内置示例板 0 误报）。
+- **验证状态**：**128/128** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,001,776 B (978.3 KB <= 980 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

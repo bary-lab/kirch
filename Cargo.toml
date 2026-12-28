@@ -1,6 +1,6 @@
 [package]
 name = "kirch"
-version = "2.5.30"
+version = "2.5.31"
 edition = "2024"
 rust-version = "1.85"
 description = "AI-native closed-loop hardware EDA engine in pure Rust: declarative schematic, MNA SPICE simulation, auto PCB layout/routing/pour, ERC/DRC autofix, and Gerber/Excellon/KiCad export."

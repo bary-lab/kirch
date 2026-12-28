@@ -5600,3 +5600,221 @@ fn test_v2530_trace_joule_heating_coupled_to_2d_thermal_pde_and_energy_balance()
             .is_some_and(|w| w > 0.8)
     );
 }
+
+#[test]
+fn test_v2531_electro_thermal_ptc_equilibrium_and_ntc_runaway() {
+    // 1. PTC (tc1 = +0.008 /K) self-heating resistor: negative electro-thermal feedback converges
+    //    to exact self-consistent equilibrium P(T) = V^2 / R(T) & 2D PDE energy balance (< 1.0% error).
+    let dsl_ptc = r#"
+        board "PTC Electro-Thermal" { size: 40mm x 30mm; layers: 2 }
+        parts {
+            R1: res_1206 = 25 (tc1=0.008, rth_jc=5) @ (20mm, 15mm, 0deg)
+        }
+        nets {
+            VIN { R1.1 }
+            GND { R1.2 } @pour
+        }
+        sim {
+            supply VIN = dc(5V)
+            op
+            electro_thermal max_iter=12 tol=0.05 runaway_c=135
+        }
+    "#;
+    let c_ptc = parse_kirch(dsl_ptc).expect("parse ptc");
+    let b_ptc = auto_place_pcb(&c_ptc, 0);
+    let (et_ptc, tm_ptc, _) = kirch::spice::run_electro_thermal_cosim(&c_ptc, &b_ptc, &[], 12, 0.05, 135.0)
+        .expect("run ptc cosim");
+    assert!(et_ptc.converged, "PTC electro-thermal must converge: {et_ptc:?}");
+    assert!(!et_ptc.runaway, "PTC must not trigger thermal runaway: {et_ptc:?}");
+    assert!(et_ptc.iterations >= 2);
+    assert!(
+        et_ptc.final_total_power_w < et_ptc.initial_total_power_w,
+        "PTC self-heating must reduce power ({:.4}W -> {:.4}W)",
+        et_ptc.initial_total_power_w,
+        et_ptc.final_total_power_w
+    );
+
+    // Exact analytical equilibrium check: P_final == V^2 / (R0 * (1 + tc1 * (T_R1 - T_nom)))
+    let t_r1 = et_ptc
+        .part_temps_c
+        .iter()
+        .find(|(d, _)| d == "R1")
+        .map(|&(_, t)| t)
+        .expect("R1 temp");
+    let r_exact = 25.0 * (1.0 + 0.008 * (t_r1 - kirch::spice::T_NOM_C));
+    let p_exact = 25.0 / r_exact;
+    let p_err = ((et_ptc.final_total_power_w - p_exact) / p_exact).abs();
+    assert!(
+        p_err < 0.01,
+        "PTC self-consistent power err {:.3}% (got {:.4}W vs exact {:.4}W at T={:.2}°C)",
+        p_err * 100.0,
+        et_ptc.final_total_power_w,
+        p_exact,
+        t_r1
+    );
+
+    // Global 2D PDE energy balance at converged equilibrium (< 1.0% error)
+    let expected_rise = et_ptc.final_total_power_w / (24.0 * 0.040 * 0.030);
+    let actual_rise = tm_ptc.t_avg_c - tm_ptc.t_amb_c;
+    assert!(
+        ((actual_rise - expected_rise) / expected_rise).abs() < 0.01,
+        "converged PDE energy balance rise={actual_rise:.3}°C vs exact {expected_rise:.3}°C"
+    );
+
+    // Verify WASM JSON exposes `simulation.electro_thermal` with zero `THERM-RUNAWAY`
+    let j_ptc = Json::parse(&evaluate_dsl_json(dsl_ptc, false).expect("wasm eval ptc")).expect("json");
+    assert_eq!(
+        j_ptc.get("simulation").and_then(|s| s.get("electro_thermal")).and_then(|e| e.get("converged")),
+        Some(&Json::Bool(true))
+    );
+    assert!(
+        !j_ptc
+            .get("thermal")
+            .and_then(|t| match t { Json::Array(a) => Some(a), _ => None })
+            .is_some_and(|a| a.iter().any(|d| d.get("code") == Some(&Json::str_val("THERM-RUNAWAY"))))
+    );
+
+    // 2. NTC (tc1 = -0.008 /K) strong positive feedback: starts below 135°C in uncoupled SPICE,
+    //    escalates monotonically each electro-thermal iteration and triggers THERM-RUNAWAY!
+    let dsl_ntc = r#"
+        board "NTC Runaway" { size: 40mm x 30mm; layers: 2 }
+        parts {
+            R1: res_1206 = 25 (tc1=-0.008, rth_jc=8) @ (20mm, 15mm, 0deg)
+        }
+        nets {
+            VIN { R1.1 }
+            GND { R1.2 } @pour
+        }
+        sim {
+            supply VIN = dc(5V)
+            op
+            electro_thermal max_iter=8 tol=0.2 runaway_c=135
+        }
+    "#;
+    let c_ntc = parse_kirch(dsl_ntc).expect("parse ntc");
+    let mut sim_ntc = run_all_simulations(&c_ntc).expect("sim ntc");
+    let mut b_ntc = auto_place_pcb(&c_ntc, 0);
+    let mut ev_ntc = evaluate_hardware(&c_ntc, &mut b_ntc, false);
+    kirch::check::run_coupled_electro_thermal(&c_ntc, &b_ntc, &mut sim_ntc, &mut ev_ntc);
+
+    let et_ntc = sim_ntc.electro_thermal.as_ref().expect("electro_thermal result");
+    assert!(et_ntc.runaway, "NTC positive feedback must trigger thermal runaway: {et_ntc:?}");
+    assert!(et_ntc.final_t_max_c > et_ntc.initial_t_max_c, "NTC peak temp must rise");
+    assert!(et_ntc.final_total_power_w > et_ntc.initial_total_power_w, "NTC power must escalate");
+    assert!(et_ntc.t_history_c.len() >= 2);
+    for w in et_ntc.t_history_c.windows(2) {
+        assert!(w[1] > w[0], "NTC temperature history must climb monotonically: {:?}", et_ntc.t_history_c);
+    }
+    assert!(
+        ev_ntc.thermal.iter().any(|d| d.code == "THERM-RUNAWAY" && d.severity == Severity::Error),
+        "expected THERM-RUNAWAY Error diagnostic, got: {:?}",
+        ev_ntc.thermal
+    );
+}
+
+#[test]
+fn test_v2531_via_impedance_johnson_bogatin_exact_si_via_and_examples_clean() {
+    // 1. Analytical Howard Johnson / Bogatin verification (< 0.5% error)
+    let (h_mm, d_mm, d1_mm, d2_mm, er, z0) = (1.6_f64, 0.3_f64, 0.6_f64, 1.1_f64, 4.4_f64, 50.0_f64);
+    let (l_nh, c_pf, z_via, mm_pct, gamma) =
+        kirch::si::calc_via_impedance(h_mm, d_mm, d1_mm, d2_mm, er, z0);
+
+    let h_in = h_mm / 25.4;
+    let d_in = d_mm / 25.4;
+    let d1_in = d1_mm / 25.4;
+    let d2_in = d2_mm / 25.4;
+    let l_exact = 5.08 * h_in * ((4.0 * h_in / d_in).ln() + 1.0);
+    let c_exact = (1.41 * er * h_in * d1_in) / (d2_in - d1_in);
+    let z_exact = (1000.0 * l_exact / c_exact).sqrt();
+    let gamma_exact = (z_exact - z0).abs() / (z_exact + z0);
+    let mm_exact = ((z_exact - z0).abs() / z0) * 100.0;
+
+    assert!(((l_nh - l_exact) / l_exact).abs() < 0.005, "L_via {l_nh:.4} vs {l_exact:.4}");
+    assert!(((c_pf - c_exact) / c_exact).abs() < 0.005, "C_via {c_pf:.4} vs {c_exact:.4}");
+    assert!(((z_via - z_exact) / z_exact).abs() < 0.005, "Z_via {z_via:.4} vs {z_exact:.4}");
+    assert!((gamma - gamma_exact).abs() < 0.002);
+    assert!((mm_pct - mm_exact).abs() < 0.1);
+
+    // 2. Oversized pad / tight clearance high-speed via triggers SI-VIA; optimized pad clears it
+    let dsl = r#"
+        board "HS Via Test" {
+            size: 40mm x 26mm
+            layers: 4
+            thickness: 1.6mm
+            substrate_er: 4.4
+            rules { clearance: 0.15mm; trace: 0.20mm }
+        }
+        parts {
+            R1: res_0603 = 50 @ (10mm, 13mm, 0deg)
+            R2: res_0603 = 50 @ (30mm, 13mm, 0deg)
+        }
+        nets {
+            RF_SIG { R1.1, R2.1 } @impedance(50ohm)
+            GND    { R1.2, R2.2 } @pour
+        }
+    "#;
+    let c = parse_kirch(dsl).expect("parse hs via");
+    let rf_idx = c.nets.iter().position(|n| n.name == "RF_SIG").expect("RF_SIG");
+
+    // Bad via: oversized 1.2mm pad -> high C_via -> Z_via ~ 27.9Ω -> mismatch ~44.2% > 35% -> SI-VIA
+    let mut b_bad = auto_place_pcb(&c, 0);
+    b_bad.vias.push(kirch::pcb::Via {
+        net_idx: rf_idx,
+        x: 20.0,
+        y: 13.0,
+        size: 1.20,
+        drill: 0.30,
+    });
+    let ev_bad = evaluate_hardware(&c, &mut b_bad, false);
+    assert_eq!(ev_bad.si.via_impedance.len(), 1);
+    assert!(ev_bad.si.via_impedance[0].exceeds_limit, "oversized via must exceed 35% mismatch");
+    assert!(
+        ev_bad.si_diags.iter().any(|d| d.code == "SI-VIA"),
+        "expected SI-VIA warning, got: {:?}",
+        ev_bad.si_diags
+    );
+
+    // Verify JSON serialization of `signal_integrity.via_impedance`
+    let si_j = kirch::pipeline::si_to_json(&ev_bad.si);
+    assert!(matches!(si_j.get("via_impedance"), Some(Json::Array(a)) if a.len() == 1));
+
+    // Good via: optimized 0.55mm pad / 0.25mm drill -> Z_via ~ 44.5Ω -> mismatch ~11% < 35% -> 0 SI-VIA
+    let mut b_ok = auto_place_pcb(&c, 0);
+    b_ok.vias.push(kirch::pcb::Via {
+        net_idx: rf_idx,
+        x: 20.0,
+        y: 13.0,
+        size: 0.55,
+        drill: 0.25,
+    });
+    let ev_ok = evaluate_hardware(&c, &mut b_ok, false);
+    assert_eq!(ev_ok.si.via_impedance.len(), 1);
+    assert!(!ev_ok.si.via_impedance[0].exceeds_limit);
+    assert!(!ev_ok.si_diags.iter().any(|d| d.code == "SI-VIA"));
+
+    // 3. Zero SI-VIA / THERM-RUNAWAY false alarms across all 5 built-in example boards
+    for ex in [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ] {
+        let src = fs::read_to_string(ex).expect("read example");
+        let ce = parse_kirch(&src).expect("parse example");
+        let mut be = auto_place_pcb(&ce, 0);
+        route_pcb(&ce, &mut be, 8);
+        generate_copper_pours(&ce, &mut be);
+        place_silkscreen_labels(&ce, &mut be);
+        let ev = evaluate_hardware(&ce, &mut be, false);
+        assert!(
+            !ev.si_diags.iter().any(|d| d.code == "SI-VIA"),
+            "unexpected SI-VIA false positive on {ex}: {:?}",
+            ev.si_diags
+        );
+        assert!(
+            !ev.thermal.iter().any(|d| d.code == "THERM-RUNAWAY"),
+            "unexpected THERM-RUNAWAY false positive on {ex}"
+        );
+    }
+}

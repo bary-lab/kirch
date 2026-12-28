@@ -2138,6 +2138,24 @@ impl Parser {
                         max_thd_pct,
                     });
                 }
+                "electro_thermal" | "electrothermal" | "etherm" => {
+                    let mut max_iter = 6usize;
+                    let mut tol_c = 0.2_f64;
+                    let mut runaway_c = 135.0_f64;
+                    while let Some((k, v)) = self.try_kv_eng()? {
+                        match k.as_str() {
+                            "max_iter" | "iters" | "iter" => max_iter = (v.round() as usize).clamp(2, 32),
+                            "tol" | "tol_c" => tol_c = v.clamp(0.01, 10.0),
+                            "runaway" | "runaway_c" | "max_temp" => runaway_c = v.clamp(50.0, 300.0),
+                            _ => {}
+                        }
+                    }
+                    sim.analyses.push(AnalysisSpec::ElectroThermal {
+                        max_iter,
+                        tol_c,
+                        runaway_c,
+                    });
+                }
                 "assert" => {
                     let (mode, mline, mcol) = self.expect_atom()?;
                     match mode.to_ascii_lowercase().as_str() {

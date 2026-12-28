@@ -1278,6 +1278,42 @@ pub fn solve_board_thermal_map_with_traces(
     }
 }
 
+impl ThermalMapResult {
+    /// Sample average board temperature (°C) across the cells occupied by `part_idx`.
+    pub fn sample_part_temp_c(&self, circuit: &Circuit, board: &PcbBoard, part_idx: usize) -> f64 {
+        if self.cols == 0 || self.rows == 0 || self.temp_grid_c.is_empty() {
+            return self.t_amb_c;
+        }
+        let Some(pl) = board.placements.iter().find(|p| p.part_idx == part_idx) else {
+            return self.t_avg_c;
+        };
+        let br = pl.body_rect(circuit);
+        let c0 = ((br.min_x / board.width_mm) * (self.cols as f64))
+            .floor()
+            .clamp(0.0, (self.cols - 1) as f64) as usize;
+        let c1 = ((br.max_x / board.width_mm) * (self.cols as f64))
+            .floor()
+            .clamp(0.0, (self.cols - 1) as f64) as usize;
+        let r0 = ((br.min_y / board.height_mm) * (self.rows as f64))
+            .floor()
+            .clamp(0.0, (self.rows - 1) as f64) as usize;
+        let r1 = ((br.max_y / board.height_mm) * (self.rows as f64))
+            .floor()
+            .clamp(0.0, (self.rows - 1) as f64) as usize;
+        let mut sum = 0.0_f64;
+        let mut cnt = 0usize;
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                if let Some(&t) = self.temp_grid_c.get(r * self.cols + c) {
+                    sum += t;
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt > 0 { sum / (cnt as f64) } else { self.t_avg_c }
+    }
+}
+
 fn inferno_color(t_norm: f64) -> Color {
     const STOPS: [(f64, [f64; 3]); 5] = [
         (0.00, [14.0, 12.0, 48.0]),

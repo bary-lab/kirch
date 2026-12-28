@@ -1140,6 +1140,14 @@ pub fn evaluate_hardware(
             ));
         }
     }
+    for vi in &si.via_impedance {
+        if vi.exceeds_limit {
+            push_diag(&mut si_diags, "SI-VIA", Severity::Warning, format!(
+                "High-speed via impedance mismatch on '{}' at ({:.1},{:.1})mm: Z_via={:.1}Ω vs {:.1}Ω ({:.1}% > 35%, |Γ|={:.2}, L={:.2}nH, C={:.2}pF) — optimize pad/antipad dimensions",
+                vi.net_name, vi.x_mm, vi.y_mm, vi.z_via_ohm, vi.target_z0_ohm, vi.mismatch_pct, vi.gamma_mag, vi.l_via_nh, vi.c_via_pf
+            ));
+        }
+    }
 
     // IPC-7525 solder-paste stencil aperture Area Ratio DFM audit (0.12mm stencil, 5% shrink, AR >= 0.66)
     let st_audit = crate::dfm::compute_stencil_audit(circuit);
@@ -1698,6 +1706,53 @@ pub fn audit_trace_fusing(
         }
     }
     diags
+}
+
+/// Audit bidirectional electro-thermal co-simulation for thermal runaway (`THERM-RUNAWAY`).
+pub fn audit_electro_thermal(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    if let Some(et) = &sim.electro_thermal
+        && et.runaway
+    {
+        push_diag(&mut diags, "THERM-RUNAWAY", Severity::Error, format!(
+            "Electro-thermal runaway detected after {} iter(s): peak T {:.1}°C -> {:.1}°C (limit {:.1}°C, P {:.3}W -> {:.3}W) — add thermal derating or current limiting",
+            et.iterations, et.initial_t_max_c, et.final_t_max_c, et.runaway_limit_c, et.initial_total_power_w, et.final_total_power_w
+        ));
+    }
+    diags
+}
+
+/// Run coupled SPICE <-> 2D thermal PDE co-simulation on the routed board when `electro_thermal` is configured,
+/// refreshing `sim.electro_thermal`, `eval.thermal_map`, and `THERM-RUNAWAY` diagnostics.
+pub fn run_coupled_electro_thermal(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    sim: &mut crate::spice::SimReport,
+    eval: &mut EvalReport,
+) {
+    if let Some(crate::circuit::AnalysisSpec::ElectroThermal {
+        max_iter,
+        tol_c,
+        runaway_c,
+    }) = circuit
+        .sim
+        .analyses
+        .iter()
+        .find(|a| matches!(a, crate::circuit::AnalysisSpec::ElectroThermal { .. }))
+        && let Ok((et, tm, op)) = crate::spice::run_electro_thermal_cosim(
+            circuit,
+            board,
+            &eval.si.ir_drop,
+            *max_iter,
+            *tol_c,
+            *runaway_c,
+        )
+    {
+        eval.thermal_map = tm;
+        eval.total_power_w = op.total_power_w;
+        sim.electro_thermal = Some(et);
+        eval.thermal.extend(audit_electro_thermal(sim));
+    }
 }
 
 /// Audit Monte Carlo manufacturing yield and Six-Sigma process capability (`SIM-YIELD` when Yield < 99% or Cpk < 1.33).

@@ -571,6 +571,13 @@ pub enum AnalysisSpec {
         min_pf: f64,
         max_thd_pct: f64,
     },
+    /// Bidirectional SPICE <-> 2D board thermal PDE self-consistent electro-thermal co-simulation
+    /// (`electro_thermal [max_iter=6] [tol=0.2] [runaway_c=135]`).
+    ElectroThermal {
+        max_iter: usize,
+        tol_c: f64,
+        runaway_c: f64,
+    },
 }
 
 #[derive(Debug, Clone)]

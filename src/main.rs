@@ -9,7 +9,7 @@ use std::process;
 
 use kirch::check::{
     audit_ac_stability, audit_pdn_impedance, audit_trace_fusing, autofix_high_current_net_widths,
-    evaluate_hardware, run_erc,
+    evaluate_hardware, run_coupled_electro_thermal, run_erc,
 };
 use kirch::dfm::{analyze_dfm, dfm_to_json, format_bom_table};
 use kirch::diff::{diff_circuits, diff_to_json, format_diff_text};
@@ -405,9 +405,11 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                 | kirch::circuit::AnalysisSpec::Eye { .. }
                 | kirch::circuit::AnalysisSpec::Inrush { .. }
                 | kirch::circuit::AnalysisSpec::PowerQuality { .. }
+                | kirch::circuit::AnalysisSpec::ElectroThermal { .. }
         )
-    }) && let Ok(sim_r) = run_all_simulations(&circuit)
+    }) && let Ok(mut sim_r) = run_all_simulations(&circuit)
     {
+        run_coupled_electro_thermal(&circuit, &board, &mut sim_r, &mut ev);
         ev.si_diags.extend(audit_ac_stability(&circuit, &sim_r));
         ev.si_diags.extend(audit_pdn_impedance(&sim_r));
         ev.drc.extend(audit_trace_fusing(&circuit, &board, &sim_r));

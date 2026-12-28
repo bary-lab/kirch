@@ -3,7 +3,7 @@
 
 use crate::check::{
     audit_ac_stability, audit_pdn_impedance, autofix_high_current_net_widths, evaluate_hardware,
-    refresh_derating_with_sim, run_erc,
+    refresh_derating_with_sim, run_coupled_electro_thermal, run_erc,
 };
 use crate::circuit::{AnalysisSpec, NetClass};
 use crate::dfm::{analyze_dfm, dfm_to_json};
@@ -49,7 +49,7 @@ pub fn compile_and_render_svg(dsl: &str) -> Result<String, String> {
 /// returning a comprehensive JSON report with zero filesystem I/O.
 pub fn evaluate_dsl_json(dsl: &str, autofix: bool) -> Result<String, String> {
     let mut circuit = parse_kirch(dsl)?;
-    let sim = run_all_simulations(&circuit)?;
+    let mut sim = run_all_simulations(&circuit)?;
     if autofix {
         let _ = autofix_high_current_net_widths(&mut circuit);
     }
@@ -59,6 +59,7 @@ pub fn evaluate_dsl_json(dsl: &str, autofix: bool) -> Result<String, String> {
     place_silkscreen_labels(&circuit, &mut board);
     let mut eval = evaluate_hardware(&circuit, &mut board, autofix);
     refresh_derating_with_sim(&circuit, &sim, &mut eval);
+    run_coupled_electro_thermal(&circuit, &board, &mut sim, &mut eval);
     eval.si_diags.extend(audit_ac_stability(&circuit, &sim));
     eval.si_diags.extend(audit_pdn_impedance(&sim));
 
@@ -213,6 +214,7 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
                 AnalysisSpec::Eye { .. } => "eye",
                 AnalysisSpec::Inrush { .. } => "inrush",
                 AnalysisSpec::PowerQuality { .. } => "power_quality",
+                AnalysisSpec::ElectroThermal { .. } => "electro_thermal",
             };
             Json::str_val(tag)
         })

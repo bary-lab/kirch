@@ -50,6 +50,8 @@ pub(crate) struct SpiceNetlist {
     pub node_names: Vec<String>,
     /// Operating temperature in °C (default 26.85 °C = 300 K).
     pub temp_c: f64,
+    /// Optional per-part local junction temperatures (°C) for electro-thermal co-simulation.
+    pub part_temps_c: Vec<f64>,
     pub elements: Vec<SpiceElem>,
 }
 
@@ -667,6 +669,21 @@ pub struct PowerQualityResult {
     pub meets_spec: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct ElectroThermalResult {
+    pub iterations: usize,
+    pub converged: bool,
+    pub runaway: bool,
+    pub runaway_limit_c: f64,
+    pub initial_t_max_c: f64,
+    pub final_t_max_c: f64,
+    pub initial_total_power_w: f64,
+    pub final_total_power_w: f64,
+    pub max_delta_t_c: f64,
+    pub t_history_c: Vec<f64>,
+    pub part_temps_c: Vec<(String, f64)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -689,6 +706,7 @@ pub struct SimReport {
     pub eye: Vec<EyeDiagramResult>,
     pub inrush: Vec<InrushResult>,
     pub power_quality: Vec<PowerQualityResult>,
+    pub electro_thermal: Option<ElectroThermalResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -1228,8 +1246,68 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
         net_to_node,
         node_names,
         temp_c: T_NOM_K - 273.15,
+        part_temps_c: Vec::new(),
         elements,
     })
+}
+
+/// Produce a temperature-scaled copy of `base` using per-part local temperatures `part_temps_c` (°C).
+/// Returns `(netlist, hit_ntc_floor)` where `hit_ntc_floor` flags extreme negative-TC collapse.
+#[inline(never)]
+pub(crate) fn netlist_at_part_temps(
+    base: &SpiceNetlist,
+    circuit: &Circuit,
+    part_temps_c: &[f64],
+) -> (SpiceNetlist, bool) {
+    let mut nl = base.clone();
+    nl.part_temps_c = part_temps_c.to_vec();
+    let mut hit_ntc_floor = false;
+    let temp_of = |part_idx: Option<usize>| -> f64 {
+        part_idx
+            .and_then(|i| part_temps_c.get(i).copied())
+            .unwrap_or(T_NOM_C)
+    };
+    for elem in &mut nl.elements {
+        match elem {
+            SpiceElem::Resistor { part_idx, r, .. } => {
+                let dt = temp_of(*part_idx) - T_NOM_C;
+                let p = part_idx.and_then(|idx| circuit.parts.get(idx));
+                let tc1 = p.and_then(|p| p.param("tc1")).unwrap_or(100e-6);
+                let tc2 = p.and_then(|p| p.param("tc2")).unwrap_or(0.0);
+                let factor = 1.0 + tc1 * dt + tc2 * dt * dt;
+                if factor <= 0.05 {
+                    hit_ntc_floor = true;
+                }
+                *r = (*r * factor.max(0.05)).max(1e-6);
+            }
+            SpiceElem::Capacitor { part_idx, c, .. } => {
+                let dt = temp_of(*part_idx) - T_NOM_C;
+                let p = part_idx.and_then(|idx| circuit.parts.get(idx));
+                let tc1 = p.and_then(|p| p.param("tc1").or_else(|| p.param("tcc"))).unwrap_or(0.0);
+                let tc2 = p.and_then(|p| p.param("tc2")).unwrap_or(0.0);
+                if tc1 != 0.0 || tc2 != 0.0 {
+                    *c = (*c * (1.0 + tc1 * dt + tc2 * dt * dt).max(0.05)).max(1e-15);
+                }
+            }
+            SpiceElem::Diode { part_idx, is, n_id, eg, .. } => {
+                *is = scale_is_for_temp(*is, *n_id, *eg, temp_of(*part_idx));
+            }
+            SpiceElem::Bjt { part_idx, is, bf, .. } => {
+                let tc = temp_of(*part_idx);
+                *is = scale_is_for_temp(*is, 1.0, 1.11, tc);
+                *bf = (*bf * (1.0 + 0.005 * (tc - T_NOM_C))).clamp(5.0, 2000.0);
+            }
+            SpiceElem::Ldo { part_idx, v_ref, .. } => {
+                let dt = temp_of(*part_idx) - T_NOM_C;
+                let p = part_idx.and_then(|idx| circuit.parts.get(idx));
+                let tc1 = p.and_then(|p| p.param("tc1")).unwrap_or(50e-6);
+                let tc2 = p.and_then(|p| p.param("tc2")).unwrap_or(0.0);
+                *v_ref *= 1.0 + tc1 * dt + tc2 * dt * dt;
+            }
+            _ => {}
+        }
+    }
+    (nl, hit_ntc_floor)
 }
 
 /// Produce a temperature-scaled copy of `base` at operating temperature `temp_c` (°C).
@@ -1237,6 +1315,7 @@ pub(crate) fn netlist_at_temp(base: &SpiceNetlist, circuit: &Circuit, temp_c: f6
     let dt = temp_c - T_NOM_C;
     let mut nl = base.clone();
     nl.temp_c = temp_c;
+    nl.part_temps_c.clear();
     for elem in &mut nl.elements {
         match elem {
             SpiceElem::Resistor { part_idx, r, .. } => {
@@ -1569,12 +1648,16 @@ fn assemble_dc_system(
                 };
                 stamp_rhs(&mut b, *n_pos, *n_neg, i_dc * source_scale);
             }
-            SpiceElem::Diode { n_a, n_k, is, n_id, vz, .. } => {
+            SpiceElem::Diode { part_idx, n_a, n_k, is, n_id, vz, .. } => {
+                let d_vt = part_idx
+                    .and_then(|i| netlist.part_temps_c.get(i).copied())
+                    .map(thermal_voltage)
+                    .unwrap_or(vt);
                 let vd_raw = node_v(x, *n_a) - node_v(x, *n_k);
                 let vd = if !use_pnjlim {
                     vd_raw
                 } else {
-                    let nvt = *n_id * vt;
+                    let nvt = *n_id * d_vt;
                     let vcrit = nvt * (nvt / (std::f64::consts::SQRT_2 * (*is).max(1e-30))).max(1.0).ln();
                     let v = if iter == 0 {
                         vd_raw.clamp(-1.0, vcrit.min(1.6))
@@ -1592,15 +1675,19 @@ fn assemble_dc_system(
                     j_idx += 1;
                     v
                 };
-                let (id, gd) = diode_iv_vt(vd, *is, *n_id, *vz, vt);
+                let (id, gd) = diode_iv_vt(vd, *is, *n_id, *vz, d_vt);
                 let ieq = id - gd * vd;
                 stamp_g(&mut a, dim, *n_a, *n_k, gd);
                 stamp_rhs(&mut b, *n_a, *n_k, ieq);
             }
-            SpiceElem::Bjt { is_npn, n_c, n_b, n_e, is, bf, br, .. } => {
+            SpiceElem::Bjt { part_idx, is_npn, n_c, n_b, n_e, is, bf, br, .. } => {
+                let b_vt = part_idx
+                    .and_then(|i| netlist.part_temps_c.get(i).copied())
+                    .map(thermal_voltage)
+                    .unwrap_or(vt);
                 stamp_bjt_mna(
                     &mut a, &mut b, dim, x, junc_prev, &mut j_idx, &mut noncon,
-                    bjt_iter, vt, gmin, *is_npn, *n_c, *n_b, *n_e, *is, *bf, *br,
+                    bjt_iter, b_vt, gmin, *is_npn, *n_c, *n_b, *n_e, *is, *bf, *br,
                 );
             }
             SpiceElem::Mosfet { is_nmos, n_d, n_g, n_s, vth, kp, lambda, .. } => {
@@ -2569,6 +2656,161 @@ fn run_power_quality_analysis(
     })
 }
 
+fn part_rth_jc(part: &crate::circuit::PartInstance) -> f64 {
+    if let Some(v) = part.param("rth_jc").or_else(|| part.param("r_th_jc")) {
+        return v.max(0.0);
+    }
+    match part.spec.kind {
+        PartKind::Diode | PartKind::Schottky | PartKind::Led | PartKind::Zener | PartKind::Npn
+        | PartKind::Pnp | PartKind::Nmos | PartKind::Pmos | PartKind::Ldo | PartKind::OpAmp => 20.0,
+        _ => 5.0,
+    }
+}
+
+/// Bidirectional SPICE <-> 2D board thermal PDE self-consistent electro-thermal co-simulation.
+/// Feeds per-part local board temperature `T_local(x_i, y_i) + P_i * R_th_jc` back into SPICE
+/// (`tc1`/`tc2`, `V_T(T)`, `I_S(T)`) until `max_i |Delta T_i| < tol_c` or thermal runaway.
+#[inline(never)]
+pub fn run_electro_thermal_cosim(
+    circuit: &Circuit,
+    board: &crate::pcb::PcbBoard,
+    ir_drops: &[crate::si::IrDropReport],
+    max_iter: usize,
+    tol_c: f64,
+    runaway_c: f64,
+) -> Result<(ElectroThermalResult, crate::pcb_render::ThermalMapResult, OpResult), String> {
+    let base_nl = compile_spice(circuit)?;
+    let (mut x_cur, it0) = if !circuit.sim.sources.is_empty() {
+        solve_dc_point(&base_nl, None, None)?
+    } else {
+        (vec![0.0; base_nl.dim()], 0)
+    };
+    let mut op_cur = build_op_result(circuit, &base_nl, &x_cur, it0);
+    let mut tm_cur = crate::pcb_render::solve_board_thermal_map_with_traces(
+        circuit,
+        board,
+        &op_cur.part_powers,
+        ir_drops,
+    );
+
+    let compute_part_temps = |op: &OpResult, tm: &crate::pcb_render::ThermalMapResult| -> Vec<f64> {
+        let mut out = vec![tm.t_amb_c; circuit.parts.len()];
+        for (i, part) in circuit.parts.iter().enumerate() {
+            let p_w = op
+                .part_powers
+                .iter()
+                .find(|pp| pp.designator.eq_ignore_ascii_case(&part.designator))
+                .map(|pp| pp.power_w)
+                .unwrap_or(0.0);
+            let t_loc = tm.sample_part_temp_c(circuit, board, i);
+            out[i] = t_loc + p_w * part_rth_jc(part);
+        }
+        out
+    };
+
+    let mut cur_temps = compute_part_temps(&op_cur, &tm_cur);
+    let peak_of = |tm: &crate::pcb_render::ThermalMapResult, temps: &[f64]| -> f64 {
+        temps.iter().copied().fold(tm.t_max_c, f64::max)
+    };
+    let initial_t_max_c = peak_of(&tm_cur, &cur_temps);
+    let initial_total_power_w = op_cur.total_power_w;
+    let mut t_history_c = vec![initial_t_max_c];
+
+    let mut prev_delta = vec![0.0_f64; cur_temps.len()];
+    let mut iterations = 0usize;
+    let mut converged = false;
+    let mut runaway = false;
+    let mut last_max_delta = 0.0_f64;
+
+    if !circuit.sim.sources.is_empty() {
+        let mut prev_peak = initial_t_max_c;
+        for it in 1..=max_iter.max(1) {
+            iterations = it;
+            let (nl_t, hit_floor) = netlist_at_part_temps(&base_nl, circuit, &cur_temps);
+            let (x_next, it_nr) = solve_dc_point(&nl_t, None, Some(&x_cur))?;
+            let op_next = build_op_result(circuit, &nl_t, &x_next, it_nr);
+            let tm_next = crate::pcb_render::solve_board_thermal_map_with_traces(
+                circuit,
+                board,
+                &op_next.part_powers,
+                ir_drops,
+            );
+            let new_temps = compute_part_temps(&op_next, &tm_next);
+            let mut max_dt = 0.0_f64;
+            for i in 0..cur_temps.len() {
+                max_dt = max_dt.max((new_temps[i] - cur_temps[i]).abs());
+            }
+            let peak_t = peak_of(&tm_next, &new_temps);
+            t_history_c.push(peak_t);
+            x_cur = x_next;
+            op_cur = op_next;
+            tm_cur = tm_next;
+            last_max_delta = max_dt;
+
+            if hit_floor || (peak_t >= runaway_c && peak_t >= prev_peak - tol_c) {
+                cur_temps = new_temps;
+                runaway = true;
+                converged = false;
+                break;
+            }
+            prev_peak = peak_t;
+            if max_dt < tol_c {
+                cur_temps = new_temps;
+                converged = true;
+                break;
+            }
+            // Adaptive damping only for sign-flipping negative-feedback oscillation (PTC)
+            for i in 0..cur_temps.len() {
+                let d_cur = new_temps[i] - cur_temps[i];
+                if it >= 2 && d_cur * prev_delta[i] < 0.0 {
+                    cur_temps[i] += 0.5 * d_cur;
+                } else {
+                    cur_temps[i] = new_temps[i];
+                }
+                prev_delta[i] = d_cur;
+            }
+        }
+    }
+
+    let final_t_max_c = peak_of(&tm_cur, &cur_temps);
+    if !converged && !runaway && t_history_c.len() >= 3 {
+        let n = t_history_c.len();
+        if t_history_c[n - 1] > t_history_c[n - 2] + tol_c * 0.25
+            && t_history_c[n - 2] > t_history_c[n - 3] + tol_c * 0.25
+        {
+            runaway = true;
+        }
+    }
+    if final_t_max_c >= runaway_c {
+        runaway = true;
+    }
+
+    let part_temps_out: Vec<(String, f64)> = circuit
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.designator.clone(), cur_temps.get(i).copied().unwrap_or(tm_cur.t_amb_c)))
+        .collect();
+
+    Ok((
+        ElectroThermalResult {
+            iterations,
+            converged,
+            runaway,
+            runaway_limit_c: runaway_c,
+            initial_t_max_c,
+            final_t_max_c,
+            initial_total_power_w,
+            final_total_power_w: op_cur.total_power_w,
+            max_delta_t_c: last_max_delta,
+            t_history_c,
+            part_temps_c: part_temps_out,
+        },
+        tm_cur,
+        op_cur,
+    ))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stamp_vcvs_mna(
@@ -3447,6 +3689,16 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     *max_thd_pct,
                 )?;
                 report.power_quality.push(pq);
+            }
+            AnalysisSpec::ElectroThermal {
+                max_iter,
+                tol_c,
+                runaway_c,
+            } => {
+                let board = crate::pcb::auto_place_pcb(circuit, 0);
+                let (et, _, _) =
+                    run_electro_thermal_cosim(circuit, &board, &[], *max_iter, *tol_c, *runaway_c)?;
+                report.electro_thermal = Some(et);
             }
         }
     }

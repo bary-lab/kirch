@@ -385,6 +385,23 @@ pub struct InsertionLossReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct ViaImpedanceReport {
+    pub net_name: String,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub drill_mm: f64,
+    pub pad_mm: f64,
+    pub antipad_mm: f64,
+    pub l_via_nh: f64,
+    pub c_via_pf: f64,
+    pub z_via_ohm: f64,
+    pub target_z0_ohm: f64,
+    pub mismatch_pct: f64,
+    pub gamma_mag: f64,
+    pub exceeds_limit: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct SignalIntegrityReport {
     pub stackup: StackupSummary,
     pub nets: Vec<NetImpedanceReport>,
@@ -398,6 +415,30 @@ pub struct SignalIntegrityReport {
     pub return_path: Vec<ReturnPathReport>,
     pub diff_coupling: Vec<DiffCouplingReport>,
     pub insertion_loss: Vec<InsertionLossReport>,
+    pub via_impedance: Vec<ViaImpedanceReport>,
+}
+
+/// Howard Johnson / Bogatin 3D via parasitic inductance (nH), capacitance (pF), characteristic
+/// impedance `Z_via = sqrt(L/C)` (Ohms), mismatch % vs `target_z0_ohm`, and reflection `|Gamma|`.
+pub fn calc_via_impedance(
+    thickness_mm: f64,
+    drill_mm: f64,
+    pad_mm: f64,
+    antipad_mm: f64,
+    er: f64,
+    target_z0_ohm: f64,
+) -> (f64, f64, f64, f64, f64) {
+    let h_in = thickness_mm.max(0.1) / 25.4;
+    let d_in = drill_mm.max(0.05) / 25.4;
+    let d1_in = pad_mm.max(drill_mm + 0.05) / 25.4;
+    let d2_in = antipad_mm.max(pad_mm + 0.05) / 25.4;
+    let l_nh = 5.08 * h_in * ((4.0 * h_in / d_in).max(1.001).ln() + 1.0);
+    let c_pf = (1.41 * er.max(1.0) * h_in * d1_in) / (d2_in - d1_in);
+    let z_via = (1000.0 * l_nh / c_pf.max(1e-9)).sqrt();
+    let z0 = target_z0_ohm.max(1.0);
+    let mismatch_pct = ((z_via - z0).abs() / z0) * 100.0;
+    let gamma = (z_via - z0).abs() / (z_via + z0);
+    (l_nh, c_pf, z_via, mismatch_pct, gamma)
 }
 
 /// Copper electromagnetic skin depth in micrometers: `delta(f) = sqrt(rho_Cu / (pi * f * mu_0))`.
@@ -715,6 +756,7 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
     let return_path = analyze_return_path(circuit, board, h);
     let diff_coupling = analyze_diff_coupling(circuit, board);
     let insertion_loss = analyze_insertion_loss(circuit, &net_len, &net_inner_len, h, b, t, er);
+    let via_impedance = analyze_via_impedance(circuit, board, er);
 
     SignalIntegrityReport {
         stackup,
@@ -729,7 +771,58 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
         return_path,
         diff_coupling,
         insertion_loss,
+        via_impedance,
     }
+}
+
+/// High-speed signal via 3D parasitic L/C & impedance discontinuity audit (`SI-VIA`).
+#[inline(never)]
+fn analyze_via_impedance(circuit: &Circuit, board: &PcbBoard, er: f64) -> Vec<ViaImpedanceReport> {
+    let bspec = &circuit.board;
+    let is_hs = high_speed_net_mask(circuit);
+    let antipad_clr = bspec.rules.clearance_mm.max(0.15);
+    let mut out = Vec::new();
+    for via in &board.vias {
+        if via.net_idx >= circuit.nets.len() || circuit.nets[via.net_idx].is_ground || !is_hs[via.net_idx] {
+            continue;
+        }
+        let net = &circuit.nets[via.net_idx];
+        let target_z0 = match &net.class {
+            NetClass::DiffPair { .. } => net.target_impedance_ohm.unwrap_or(90.0) * 0.5,
+            _ => net.target_impedance_ohm.unwrap_or(50.0),
+        };
+        let antipad_mm = via.size + 2.0 * antipad_clr;
+        let (l_nh, c_pf, z_via, mismatch_pct, gamma) = calc_via_impedance(
+            bspec.thickness_mm,
+            via.drill,
+            via.size,
+            antipad_mm,
+            er,
+            target_z0,
+        );
+        out.push(ViaImpedanceReport {
+            net_name: net.name.clone(),
+            x_mm: via.x,
+            y_mm: via.y,
+            drill_mm: via.drill,
+            pad_mm: via.size,
+            antipad_mm,
+            l_via_nh: l_nh,
+            c_via_pf: c_pf,
+            z_via_ohm: z_via,
+            target_z0_ohm: target_z0,
+            mismatch_pct,
+            gamma_mag: gamma,
+            exceeds_limit: mismatch_pct > 35.0,
+        });
+    }
+    crate::math::compact_sort_by(&mut out, |a, b| {
+        b.exceeds_limit
+            .cmp(&a.exceeds_limit)
+            .then_with(|| b.mismatch_pct.partial_cmp(&a.mismatch_pct).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    out.truncate(16);
+    out
 }
 
 /// High-frequency insertion loss budget (1 GHz / 5 GHz / 10 GHz) for high-speed nets.
