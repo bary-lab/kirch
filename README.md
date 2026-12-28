@@ -1,6 +1,6 @@
 # `kirch` — AI-Native Closed-Loop Hardware EDA Engine in Pure Rust
 
-> **One `898 KB` zero-dependency `#![forbid(unsafe_code)]` pure-Rust binary + Browser `wasm32` API** taking declarative parameterized hierarchical circuits (`subckt` with `$param` + 43 built-in parts incl. `sw`/BGA-16/QFN-32 + native KiCad `.kicad_mod` & `.kicad_sch` importers) all the way from **instant zero-sim diagnostics (`kirch inspect`) → schematic → real MNA SPICE simulation (DC/AC/Transient with PWM breakpoint clamping/2-Port S-Parameters & Touchstone `.s2p`/Parametric Sweep/Temp/Monte Carlo/Noise PSD/FFT THD+SFDR+ENOB/Coupled Inductors `K`/PWL/Switching Buck DC-DC) → multi-layer 45° PCB auto-layout, BGA dog-bone via fanout, trombone length-matching, DRC-safe GND via stitching (`stitch_gnd`), keepouts & teardrops → IPC-2141 Impedance + IPC-2221 Trace Ampacity & Thermal Autofix → semantic hardware diff (`kirch diff`) → multi-board V-score PCB Panelization (`kirch panel`) → 1-click JLCPCB/PCBWay `fab_gerber.zip`, Gerber/Excellon/IPC-D-356/BOM/CPL, standard SPICE3 `.cir` & Touchstone `.s2p`, native KiCad projects, binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
+> **One `914 KB` zero-dependency `#![forbid(unsafe_code)]` pure-Rust binary + Browser `wasm32` API** taking declarative parameterized hierarchical circuits (`subckt` with `$param` + 43 built-in parts incl. `sw`/BGA-16/QFN-32 + native KiCad `.kicad_mod` & `.kicad_sch` importers) all the way from **instant zero-sim diagnostics (`kirch inspect`) & DFM/BOM cost quotes (`kirch bom`) → schematic → real MNA SPICE simulation (DC/AC/Transient with PWM breakpoint clamping/2-Port S-Parameters & Touchstone `.s2p`/Parametric Sweep/Temp/Monte Carlo/Noise PSD/FFT THD+SFDR+ENOB/Coupled Inductors `K`/PWL/Switching Buck DC-DC) → multi-layer 45° PCB auto-layout, BGA dog-bone via fanout, trombone length-matching, DRC-safe GND via stitching (`stitch_gnd`), courtyard overlap autofix (`DRC-010`), keepouts & teardrops → IPC-2141 Impedance + IPC-2221 Trace Ampacity & Thermal Autofix → semantic hardware diff (`kirch diff`) → multi-board V-score PCB Panelization (`kirch panel`) → 1-click JLCPCB/PCBWay `fab_gerber.zip`, Gerber/Excellon/IPC-D-356/BOM/CPL, standard SPICE3 `.cir` & Touchstone `.s2p`, native KiCad projects, binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
 
 [简体中文文档 (README_CN.md)](README_CN.md) · [Competitor Analysis](COMPETITOR_ANALYSIS.md) · [Benchmark Report](BENCHMARK_REPORT.md) · [Iteration Log](ITERATION_LOG.md)
 
@@ -26,14 +26,14 @@
 
 Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 833 KB Rust binary** with **zero external crates, compiler-enforced `#![forbid(unsafe_code)]`, zero production `.unwrap()/.expect()`, a browser-ready `wasm32` public API (`wasm_api`), and zero runtime dependencies**:
 
-| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.5)** |
+| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.6)** |
 | :--- | :--- | :--- | :--- |
-| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **898 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, Browser `wasm_api`** |
+| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **914 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, Browser `wasm_api`** |
 | **Circuit DSL & Library** | GUI / verbose netlists | Python / TSX boilerplate | **Parameterized `subckt` + 43 parts (`sw`/BGA-16/QFN-32) + native `.kicad_mod` & `.kicad_sch`** |
 | **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA + 2-Port S-Params (`.s2p`) + SPICE3 `.cir` + ParamSweep/Noise/FFT/Transformers `K`/`sw` Buck** |
-| **High-Speed SI & PCB** | Manual / external tools | External handoff or partial | **IPC-2141 `Z0`/`Zdiff` + IPC-2221 Ampacity Autofix + GND Via Stitching + BGA Fanout + Trombone + Keepouts** |
+| **High-Speed SI & PCB** | Manual / external tools | External handoff or partial | **IPC-2141 `Z0`/`Zdiff` + IPC-2221 Ampacity + GND Stitching + `DRC-010` Courtyard Autofix + BGA Fanout** |
 | **Visual & 3D Interop** | GUI screenshots / STEP | Browser / headless Chrome | **Zero-dep SDF PNG/SVG + Pure-Rust glTF 2.0 `.glb` + Single-File HTML5 Inspector (`--html`)** |
-| **AI Closed Loop** | Manual | Partial | **`kirch inspect` + `eval --autofix` + `kirch diff` CI Diff + Slim 5-tool MCP stdio server** |
+| **AI Closed Loop** | Manual | Partial | **`kirch inspect` + `kirch bom` DFM/Cost + `eval --autofix` + `kirch diff` + Slim 5-tool MCP** |
 | **Manufacturing Output** | KiCad / Gerber | Via KiCad or custom | **V-Score PCB Panelizer + `fab_gerber.zip` + Gerber/Excellon/IPC-D-356/BOM/CPL/KiCad/GLB** |
 
 ---
@@ -108,6 +108,7 @@ kirch export examples/03_rp2040_i2c_devboard.kirch -o out/fab --autofix --fab-zi
 kirch panel  examples/01_usbc_ldo.kirch --cols 2 --rows 2 --rail 5mm --vscore -o out/panel --fab-zip
 kirch diff   rev1.kirch rev2.kirch --json # Semantic hardware BOM/netlist/SPICE revision diff
 kirch inspect examples/04_esp32_4layer_iot.kirch --json # Instant zero-sim BOM/netlist/stackup/ERC summary
+kirch bom    examples/01_usbc_ldo.kirch --qty 100 --json # Consolidated BOM & IPC/JLCPCB DFM cost estimator
 kirch import-footprint path/to/part.kicad_mod --json
 kirch import-kicad-sch path/to/design.kicad_sch -o imported.kirch --json
 kirch bench                               # Full 5-board benchmark suite + binary size + GLB/Gerber check
@@ -173,7 +174,7 @@ sim {
 | ESP32-C3 IoT Node | 4L Blue | 0.66 ms | 34.86 ms | 296 ms | 100.0% (19 vias) | 0 / 0 | 8/8 + GLB OK |
 | 12V→5V Buck DC-DC (50kHz `sw`) | 2L Green | 6.44 ms | 5.31 ms | 255 ms | 100.0% (2 vias) | 0 / 0 | 6/6 + GLB OK |
 
-All **73** unit, analytical SPICE/RF physics (2-Port S-Parameter `$S_{11}/S_{21}/S_{12}/S_{22}$` unitary passivity & Touchstone `.s2p`, Buck DC-DC `sw` switching converter, Parametric Component Sweep `sweep R1`, `.noise`, Radix-2 FFT `THD`/`SFDR`/`ENOB`, Coupled-Inductor `K` Transformers & `pwl`), IPC-D-356 bare-board flying-probe test netlist export, instant zero-sim `kirch inspect` diagnostics, DRC-safe GND via stitching (`stitch_gnd`), standard SPICE3/ngspice `.cir` export, semantic hardware/SPICE revision diff (`kirch diff`), IPC-2221 copper trace ampacity & thermal-rise autofix (`THERM-002`/`SI-003`), parameterized `subckt` (`$param` overrides), industrial ERC (`ERC-006` shorted supply / conflicting power rails & `ERC-007` missing IC decoupling), native `.kicad_sch` roundtrip & external KiCad v8 import, browser `wasm_api` in-memory execution, multi-board PCB panelization (`kirch panel`), native `.kicad_mod`, HTML5 viewer, PKZIP `--fab-zip`, BGA-16 dog-bone fanout + QFN-32, high-speed SI/keepout/teardrop/3D-GLB, fuzz/hardening, E2E hardware, and subprocess MCP tests pass across Linux, macOS, Windows, and `wasm32-unknown-unknown` CI with `#![forbid(unsafe_code)]`, `RUSTFLAGS="-D warnings"`, and `cargo clippy --all-targets -- -D warnings`.
+All **75** unit, analytical SPICE/RF physics (2-Port S-Parameter `$S_{11}/S_{21}/S_{12}/S_{22}$` unitary passivity & Touchstone `.s2p`, Buck DC-DC `sw` switching converter, Parametric Component Sweep `sweep R1`, `.noise`, Radix-2 FFT `THD`/`SFDR`/`ENOB`, Coupled-Inductor `K` Transformers & `pwl`), DFM/BOM multi-quantity cost estimator (`kirch bom`), `DRC-010` courtyard overlap detection & `--autofix` separation, IPC-D-356 bare-board flying-probe test netlist export, instant zero-sim `kirch inspect` diagnostics, DRC-safe GND via stitching (`stitch_gnd`), standard SPICE3/ngspice `.cir` export, semantic hardware/SPICE revision diff (`kirch diff`), IPC-2221 copper trace ampacity & thermal-rise autofix (`THERM-002`/`SI-003`), parameterized `subckt` (`$param` overrides), industrial ERC (`ERC-006` shorted supply / conflicting power rails & `ERC-007` missing IC decoupling), native `.kicad_sch` roundtrip & external KiCad v8 import, browser `wasm_api` in-memory execution, multi-board PCB panelization (`kirch panel`), native `.kicad_mod`, HTML5 viewer, PKZIP `--fab-zip`, BGA-16 dog-bone fanout + QFN-32, high-speed SI/keepout/teardrop/3D-GLB, fuzz/hardening, E2E hardware, and subprocess MCP tests pass across Linux, macOS, Windows, and `wasm32-unknown-unknown` CI with `#![forbid(unsafe_code)]`, `RUSTFLAGS="-D warnings"`, and `cargo clippy --all-targets -- -D warnings`.
 
 ## License
 

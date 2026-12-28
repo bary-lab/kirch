@@ -30,6 +30,7 @@ impl Timer {
 
 use crate::check::{Diagnostic, EvalReport, autofix_high_current_net_widths, evaluate_hardware};
 use crate::circuit::Circuit;
+use crate::dfm::{analyze_dfm, dfm_to_json};
 use crate::dsl::parse_kirch_with_base_dir;
 use crate::export::{
     ExportManifest, export_all_manufacturing, export_fab_gerber_zip, generate_touchstone_s2p,
@@ -678,6 +679,7 @@ pub fn outcome_to_json(out: &BuildOutcome) -> Json {
         ("erc", Json::Array(out.eval.erc.iter().map(diag_to_json).collect())),
         ("drc", Json::Array(out.eval.drc.iter().map(diag_to_json).collect())),
         ("thermal", Json::Array(out.eval.thermal.iter().map(diag_to_json).collect())),
+        ("dfm_summary", dfm_to_json(&analyze_dfm(&out.circuit, Some(&out.board), 10))),
         ("si_diagnostics", Json::Array(out.eval.si_diags.iter().map(diag_to_json).collect())),
         ("signal_integrity", si_to_json(&out.eval.si)),
         ("simulation", sim_to_json(&out.sim)),

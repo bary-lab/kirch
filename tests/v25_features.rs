@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::Command;
 
-use kirch::check::{Severity, autofix_high_current_net_widths, evaluate_hardware, run_erc};
+use kirch::check::{Severity, autofix_high_current_net_widths, evaluate_hardware, run_drc, run_erc};
+use kirch::dfm::analyze_dfm;
 use kirch::diff::{diff_circuits, format_diff_text};
 use kirch::dsl::parse_kirch;
 use kirch::export::{
@@ -24,9 +25,9 @@ use kirch::router::route_pcb;
 use kirch::si::{ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c};
 use kirch::spice::run_all_simulations;
 use kirch::wasm_api::{
-    compile_and_render_svg, compile_and_simulate_json, diff_dsl_json, evaluate_dsl_json,
-    export_ipc_d356, export_spice_cir, export_touchstone_s2p, import_kicad_sch_dsl,
-    inspect_dsl_json,
+    bom_dsl_json, compile_and_render_svg, compile_and_simulate_json, diff_dsl_json,
+    evaluate_dsl_json, export_ipc_d356, export_spice_cir, export_touchstone_s2p,
+    import_kicad_sch_dsl, inspect_dsl_json,
 };
 
 #[test]
@@ -1020,4 +1021,119 @@ fn test_v255_kirch_inspect_zero_sim_cli_and_wasm() {
     let wasm_str = inspect_dsl_json(bad_dsl).expect("wasm inspect_dsl_json");
     let wj = Json::parse(&wasm_str).expect("valid wasm inspect JSON");
     assert!(wj.get("erc_errors").and_then(Json::as_f64).unwrap_or(0.0) >= 1.0);
+}
+
+#[test]
+fn test_v256_dfm_bom_cost_estimator_tiers_and_cli() {
+    let exe = env!("CARGO_BIN_EXE_kirch");
+    let cli_out = Command::new(exe)
+        .args(["bom", "examples/01_usbc_ldo.kirch", "--qty", "100", "--json"])
+        .output()
+        .expect("run kirch bom --qty 100 --json");
+    assert!(
+        cli_out.status.success(),
+        "kirch bom failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let j = Json::parse(&String::from_utf8_lossy(&cli_out.stdout)).expect("valid bom JSON");
+    assert_eq!(j.get("ipc_class").and_then(Json::as_str), Some("Class 2"));
+    assert_eq!(j.get("total_parts").and_then(Json::as_f64), Some(14.0));
+    let uniq = j.get("unique_bom_lines").and_then(Json::as_f64).unwrap_or(99.0);
+    assert!(uniq < 14.0, "expected consolidated BOM lines < 14, got {uniq}");
+    assert_eq!(
+        j.get("requested_quote").and_then(|q| q.get("qty")).and_then(Json::as_f64),
+        Some(100.0)
+    );
+
+    // Price breaks (qty 5, 10, 100, 1000) must have strictly decreasing unit cost
+    let breaks = match j.get("price_breaks") {
+        Some(Json::Array(arr)) => arr,
+        other => panic!("expected price_breaks array, got {other:?}"),
+    };
+    assert_eq!(breaks.len(), 4);
+    let mut prev_unit = f64::INFINITY;
+    for b in breaks {
+        let u = b.get("unit_total_usd").and_then(Json::as_f64).expect("unit_total_usd");
+        assert!(u > 0.0 && u < prev_unit, "unit cost must strictly decrease with volume");
+        prev_unit = u;
+    }
+
+    // 4-layer ESP32 board must classify as IPC-6012 Class 3 / JLCPCB Advanced
+    let esp_src = fs::read_to_string("examples/04_esp32_4layer_iot.kirch").expect("read esp32");
+    let c_esp = parse_kirch(&esp_src).expect("parse esp32");
+    let dfm_esp = analyze_dfm(&c_esp, None, 10);
+    assert_eq!(dfm_esp.ipc_class, "Class 3");
+    assert!(dfm_esp.process_tier.contains("Advanced"));
+
+    // WASM bom_dsl_json & inspect_dsl_json both expose dfm_summary
+    let w_bom = bom_dsl_json(&esp_src, 50).expect("wasm bom_dsl_json");
+    let wj = Json::parse(&w_bom).expect("valid wasm bom JSON");
+    assert_eq!(wj.get("ipc_class").and_then(Json::as_str), Some("Class 3"));
+    let w_ins = inspect_dsl_json(&esp_src).expect("wasm inspect_dsl_json");
+    let ij = Json::parse(&w_ins).expect("valid wasm inspect JSON");
+    assert!(ij.get("dfm_summary").is_some());
+}
+
+#[test]
+fn test_v256_drc_010_courtyard_overlap_detection_and_autofix_separation() {
+    let overlap_dsl = r#"
+        board "Forced Courtyard Overlap" {
+            size: 40mm x 30mm
+            layers: 2
+        }
+        parts {
+            R1: res_0805 = 1k @ (20mm, 15mm, 0deg)
+            R2: res_0805 = 1k @ (20.4mm, 15mm, 0deg)
+        }
+        nets {
+            VIN  { R1.1 }
+            MID  { R1.2, R2.1 }
+            GND  { R2.2 } @pour
+        }
+        sim { supply VIN = dc(3.3V); op }
+    "#;
+    let c = parse_kirch(overlap_dsl).expect("parse overlap");
+    let mut board = auto_place_pcb(&c, 0);
+    route_pcb(&c, &mut board, 6);
+    generate_copper_pours(&c, &mut board);
+    place_silkscreen_labels(&c, &mut board);
+
+    let drc_before = run_drc(&c, &board);
+    assert!(
+        drc_before.iter().any(|d| d.code == "DRC-010" && d.severity == Severity::Error),
+        "expected DRC-010 courtyard overlap error, got: {drc_before:?}"
+    );
+
+    // Autofix must separate overlapping courtyards and eliminate DRC-010
+    let eval = evaluate_hardware(&c, &mut board, true);
+    assert!(
+        !eval.drc.iter().any(|d| d.code == "DRC-010"),
+        "DRC-010 must be resolved after autofix, got: {:?}",
+        eval.drc
+    );
+    assert_eq!(eval.drc_errors(), 0, "expected 0 DRC errors after autofix: {:?}", eval.drc);
+    assert!(
+        eval.autofix_applied.iter().any(|m| m.contains("courtyards")),
+        "expected courtyard separation autofix note, got: {:?}",
+        eval.autofix_applied
+    );
+
+    // Verify all 5 built-in showcase boards have 0 DRC-010 courtyard overlap errors
+    for path in [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ] {
+        let src = fs::read_to_string(path).expect("read example");
+        let ec = parse_kirch(&src).expect("parse example");
+        let mut eb = auto_place_pcb(&ec, 0);
+        route_pcb(&ec, &mut eb, 8);
+        let drc = run_drc(&ec, &eb);
+        assert!(
+            !drc.iter().any(|d| d.code == "DRC-010"),
+            "{path} had DRC-010 courtyard overlap: {drc:?}"
+        );
+    }
 }

@@ -26,6 +26,7 @@
 
 传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、高速信号完整性、自动布线、光学渲染和 3D/制造导出全部用纯 Rust 标准库从零实现，编译成 **832.8 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **255–342 毫秒内**一次性闭环验证电路“能不能通电、开关电源纹波稳不稳、阻抗等长达不达标、板子能不能直接打出来”。
 
+- **DFM 工艺复杂度与多批量 BOM 成本估算（`kirch bom`）+ `DRC-010` 封装禁占区重叠检测与自动分离（v2.5.6）**：新增 `src/dfm.rs` 与 `kirch bom <file.kirch> [--qty 100] [--json]`，确定性计算板面积、IPC-6012 Class 2/3 与 JLCPCB Standard/Advanced 工艺档位、钻孔与焊点统计、合并 BOM 飞达数及 `qty=5/10/100/1000` 透明制板+贴片+物料阶梯报价（同步接入 `eval` / `inspect` JSON 与 `wasm_api::bom_dsl_json`）；新增 **`DRC-010`** 元件 Courtyard 重叠检测并在 `--autofix` 时自动推开重叠器件并重布线，防止 SMT 贴片吸嘴碰撞。
 - **IPC-D-356 裸板飞针电测网表与零仿真秒级诊断（`kirch inspect`，v2.5.5）**：新增标准 **IPC-D-356** 导出器（`P  JOB`、`P  UNITS CUST 1`、`317` 通孔/过孔与 `327` SMD 焊盘测试记录、`999` 终止符），随制造包自动落盘 `{slug}.ipc`（同步提供 `wasm_api::export_ipc_d356`）；新增 `kirch inspect <file.kirch> [--json]`（补齐 5/5 套件统一 `inspect` 命令），不运行仿真/布线即可毫秒级输出板材叠层、BOM 分类、网络类分布、子电路展开数、预估 Token 数与静态 ERC 汇总。
 - **射频二端口 S 参数提取（Touchstone `.s2p`）与 DRC 安全 GND 自动缝合过孔（`stitch_gnd`，v2.5.4）**：复用复数 AC MNA 引擎支持 `sparam 1kHz..100MHz pts 100 z0=50ohm port1(VIN) port2(VOUT)`，精确求解 $S_{11},S_{21},S_{12},S_{22}$、回波损耗、插入损耗与 VSWR（无损二阶 LC 巴特沃斯全频段幺正无源性 $|S_{11}|^2+|S_{21}|^2=1.0000$ 误差 `< 1e-4`）并直出 Touchstone 1.1 `.s2p` 文件；支持 `stitch_gnd: 4.0mm` / `--stitch-gnd` 自动布置板边屏蔽环与内部网格 GND 缝合过孔，严格避让禁布区/焊盘/走线，保持 **0 DRC**。
 - **标准 SPICE3/ngspice `.cir` 网表导出与语义硬件版本对比（`kirch diff`，v2.5.3）**：`kirch export`/`build` 同步输出标准 SPICE3/ngspice/LTspice `.cir` 网表（覆盖 `R`/`C`/`L`/`K` 互感/`D`/`Q`/`M`/`S` 压控开关、`V`/`I` 激励、`.model` 与 `.op`/`.dc`/`.ac`/`.tran`/`.noise`/`.dc temp` 指令，一键外部交叉验证）；新增 `kirch diff <old.kirch> <new.kirch> [--json]`，面向硬件 CI/CD PR 审查输出板材规则、器件 BOM、网表连接与 SPICE DC 工作点/功耗/AC `-3dB` 截止频率偏移语义对比。
@@ -99,6 +100,7 @@ kirch export <file.kirch> [-o <dir>] [--autofix] [--fab-zip]                    
 kirch panel  <file.kirch> [--cols 2] [--rows 2] [--rail 5mm] [--vscore] [-o <dir>] [--fab-zip]  # 工业多拼板 + V-Score + 定位孔 + Mark 点
 kirch diff   <old.kirch> <new.kirch> [--json]                                   # 语义硬件 BOM / 网表 / SPICE 电气偏移版本对比
 kirch inspect <file.kirch> [--json]                                             # 零仿真毫秒级 BOM / 网表 / 叠层与静态 ERC 诊断
+kirch bom    <file.kirch> [--qty 10] [--json]                                   # 合并 BOM 表格、IPC/JLCPCB DFM 档位与多批量阶梯报价
 kirch import-footprint <file.kicad_mod> [--json]                                # 解析并检查原生 KiCad v6-v9 .kicad_mod 封装文件
 kirch import-kicad-sch <file.kicad_sch> [-o <out.kirch>] [--json]               # 导入原生 KiCad v7-v9 .kicad_sch 原理图为 .kirch DSL
 kirch bench                                                                     # 全套 5 工程实测性能、合规率、GLB 校验与二进制体积基准
@@ -128,7 +130,7 @@ RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown
 RUSTFLAGS="-D warnings" cargo test
 ```
 
-全部 **73 项单元、SPICE/RF 解析物理（含二端口 S 参数无源性与 Touchstone `.s2p`、Buck DC-DC 开关电源 `sw`、器件参数扫描 `sweep`、`.noise`、Radix-2 FFT `THD`/`SFDR`/`ENOB`、互感变压器 `K` 与 `pwl`）、IPC-D-356 飞针电测网表、零仿真 `kirch inspect` 诊断、DRC 安全 GND 缝合过孔 (`stitch_gnd`)、标准 SPICE3/ngspice `.cir` 导出、语义硬件版本对比 `kirch diff`、IPC-2221 铜箔载流温升审计与 `--autofix` 自动加宽、参数化 `subckt`（`$param` 覆写）、工业级 ERC（`ERC-006` 电源冲突 / `ERC-007` 缺失去耦电容）、原生 KiCad `.kicad_sch` 往返与外部 v8 导入、浏览器 `wasm_api` 内存调用、工业拼板 `kirch panel`、KiCad `.kicad_mod`、HTML5 检查器、纯 Rust PKZIP `--fab-zip`、BGA-16 狗骨扇出 + QFN-32、高速 SI/禁布区/泪滴/3D-GLB、畸形输入零崩溃及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
+全部 **75 项单元、SPICE/RF 解析物理（含二端口 S 参数无源性与 Touchstone `.s2p`、Buck DC-DC 开关电源 `sw`、器件参数扫描 `sweep`、`.noise`、Radix-2 FFT `THD`/`SFDR`/`ENOB`、互感变压器 `K` 与 `pwl`）、DFM/BOM 多批量报价 (`kirch bom`)、`DRC-010` 封装禁占区防重叠自动分离、IPC-D-356 飞针电测网表、零仿真 `kirch inspect` 诊断、DRC 安全 GND 缝合过孔 (`stitch_gnd`)、标准 SPICE3/ngspice `.cir` 导出、语义硬件版本对比 `kirch diff`、IPC-2221 铜箔载流温升审计与 `--autofix` 自动加宽、参数化 `subckt`（`$param` 覆写）、工业级 ERC（`ERC-006` 电源冲突 / `ERC-007` 缺失去耦电容）、原生 KiCad `.kicad_sch` 往返与外部 v8 导入、浏览器 `wasm_api` 内存调用、工业拼板 `kirch panel`、KiCad `.kicad_mod`、HTML5 检查器、纯 Rust PKZIP `--fab-zip`、BGA-16 狗骨扇出 + QFN-32、高速 SI/禁布区/泪滴/3D-GLB、畸形输入零崩溃及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
 
 ## 许可协议
 

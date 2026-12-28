@@ -4,6 +4,7 @@
 pub mod canvas;
 pub mod check;
 pub mod circuit;
+pub mod dfm;
 pub mod diff;
 pub mod dsl;
 pub mod export;

@@ -291,3 +291,13 @@
 - **零仿真毫秒级硬件诊断 (`kirch inspect <file.kirch> [--json]`，`src/main.rs`, `src/wasm_api.rs`)**：
   - 补齐 `kirch`/`rugor`/`strath`/`tendo`/`voigt` 5/5 套件统一 `inspect` CLI，跳过仿真与布线直接输出板材尺寸/叠层/阻抗概要、BOM 分类统计、网络类分布（信号/电源/差分/铺铜/控阻）、层次化子电路器件数、仿真分析配置、源码预估 Token 数及静态 ERC 诊断汇总（同步提供 `wasm_api::inspect_dsl_json`）。
 - **验证状态**：**73/73** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **919,360 B (897.8 KB <= 990 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.6` — DFM 工艺复杂度与 BOM 阶梯报价估算器 (`kirch bom`) + `DRC-010` 封装禁占区防重叠自动分离
+- **DFM 工艺复杂度与 BOM 成本估算引擎 (`src/dfm.rs`, `src/main.rs`, `src/pipeline.rs`, `src/wasm_api.rs`)**：
+  - 实现 `analyze_dfm`、`dfm_to_json`、`format_bom_table` 与 CLI `kirch bom <file.kirch> [--qty N] [--json]`，输出板面积（$\text{cm}^2$）、IPC-6012 Class 2/3 与 JLCPCB Standard/Advanced 工艺档位识别、最小线宽/间距/钻孔、SMD/THT 贴装计数、总焊点数、钻孔总数与刀具种类数、合并 BOM 飞达数以及 `qty=5/10/100/1000` 透明制板/贴片/物料阶梯报价。
+  - 将 `dfm_summary` 同步接入 `eval --json`、`build --json`、`wasm_api::inspect_dsl_json`、`wasm_api::evaluate_dsl_json` 与 `wasm_api::bom_dsl_json`。
+- **`DRC-010` 元件 Courtyard 重叠检测与 `--autofix` 自动分离 (`src/check.rs`)**：
+  - 新增 `DRC-010` (Error) 检测任意两器件封装 Courtyard 重叠（防止真实 SMT 贴片吸嘴碰撞），并在 `--autofix` 启用时通过 `separate_overlapping_courtyards` 自动分离重叠器件、刷新焊盘并重新布线铺铜（全部 5 个内置真实工程 0 `DRC-010` 错误）。
+- **验证状态**：**75/75** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **935,968 B (914.0 KB <= 995 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

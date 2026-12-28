@@ -558,7 +558,95 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
         }
     }
 
+    // 9. Component courtyard-to-courtyard overlap (prevents SMT pick-and-place nozzle collisions)
+    for i in 0..board.placements.len() {
+        let ra = board.placements[i].courtyard(circuit);
+        for j in (i + 1)..board.placements.len() {
+            let rb = board.placements[j].courtyard(circuit);
+            let ox = ra.max_x.min(rb.max_x) - ra.min_x.max(rb.min_x);
+            let oy = ra.max_y.min(rb.max_y) - ra.min_y.max(rb.min_y);
+            if ox > 0.02 && oy > 0.02 {
+                diags.push(Diagnostic {
+                    code: "DRC-010".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Component courtyard overlap ({ox:.2}x{oy:.2}mm) between {} and {}",
+                        circuit.parts[board.placements[i].part_idx].designator,
+                        circuit.parts[board.placements[j].part_idx].designator
+                    ),
+                });
+            }
+        }
+    }
+
     diags
+}
+
+/// Separate any overlapping component courtyards (`DRC-010`) within board bounds, returning number of nudges applied.
+fn separate_overlapping_courtyards(circuit: &Circuit, board: &mut PcbBoard) -> usize {
+    let em = circuit.board.rules.edge_clearance_mm + 0.2;
+    let mut moved = 0usize;
+
+    for _iter in 0..16 {
+        let mut any = false;
+        let n = board.placements.len();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let ra = board.placements[i].courtyard(circuit);
+                let rb = board.placements[j].courtyard(circuit);
+                let ox = ra.max_x.min(rb.max_x) - ra.min_x.max(rb.min_x);
+                let oy = ra.max_y.min(rb.max_y) - ra.min_y.max(rb.min_y);
+                if ox <= 0.02 || oy <= 0.02 {
+                    continue;
+                }
+                any = true;
+                let a_fix = board.placements[i].fixed;
+                let b_fix = board.placements[j].fixed;
+                let push_x = ox <= oy;
+                let sep = (if push_x { ox } else { oy }) + 0.35;
+                let dx = if board.placements[j].x >= board.placements[i].x { 1.0 } else { -1.0 };
+                let dy = if board.placements[j].y >= board.placements[i].y { 1.0 } else { -1.0 };
+
+                if a_fix && !b_fix {
+                    if push_x { board.placements[j].x += dx * sep; } else { board.placements[j].y += dy * sep; }
+                } else if !a_fix && b_fix {
+                    if push_x { board.placements[i].x -= dx * sep; } else { board.placements[i].y -= dy * sep; }
+                } else {
+                    // Both movable OR both fixed colliding -> separate symmetrically (releasing lock if forced)
+                    let half = sep * 0.55;
+                    if push_x {
+                        board.placements[i].x -= dx * half;
+                        board.placements[j].x += dx * half;
+                    } else {
+                        board.placements[i].y -= dy * half;
+                        board.placements[j].y += dy * half;
+                    }
+                }
+
+                // Clamp both placements cleanly within board bounds
+                for idx in [i, j] {
+                    let c_rect = board.placements[idx].courtyard(circuit);
+                    let hw = c_rect.width() * 0.5;
+                    let hh = c_rect.height() * 0.5;
+                    let lo_x = em + hw;
+                    let hi_x = (board.width_mm - em - hw).max(lo_x);
+                    let lo_y = em + hh;
+                    let hi_y = (board.height_mm - em - hh).max(lo_y);
+                    board.placements[idx].x = board.placements[idx].x.clamp(lo_x, hi_x);
+                    board.placements[idx].y = board.placements[idx].y.clamp(lo_y, hi_y);
+                }
+                moved += 1;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+
+    if moved > 0 {
+        board.rebuild_pads(circuit);
+    }
+    moved
 }
 
 /// Estimate worst-case branch current (A) carried on each non-ground net from SPICE DC OP results.
@@ -652,6 +740,21 @@ pub fn evaluate_hardware(
     let mut autofix_applied = Vec::new();
 
     if autofix && drc.iter().any(|d| d.severity == Severity::Error) {
+        // 0. If component courtyards overlap (DRC-010), separate them & re-route first
+        if drc.iter().any(|d| d.code == "DRC-010") {
+            let nudges = separate_overlapping_courtyards(circuit, board);
+            if nudges > 0 {
+                route_pcb(circuit, board, 10);
+                generate_copper_pours(circuit, board);
+                place_silkscreen_labels(circuit, board);
+                autofix_attempts += 1;
+                autofix_applied.push(format!(
+                    "Separated overlapping component courtyards ({nudges} nudge(s)) and re-routed"
+                ));
+                drc = run_drc(circuit, board);
+            }
+        }
+
         // First try silkscreen-only fix if only DRC-008 exists
         let only_silk = drc.iter().all(|d| d.code == "DRC-008");
         if only_silk {

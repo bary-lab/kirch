@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process;
 
 use kirch::check::{autofix_high_current_net_widths, evaluate_hardware, run_erc};
+use kirch::dfm::{analyze_dfm, dfm_to_json, format_bom_table};
 use kirch::diff::{diff_circuits, diff_to_json, format_diff_text};
 use kirch::dsl::parse_kirch_with_base_dir;
 use kirch::export::{
@@ -45,6 +46,7 @@ USAGE:
   kirch panel  <file.kirch> [--cols 2] [--rows 2] [--rail 5mm] [--vscore] [-o <dir>] [--fab-zip] [--json]  Multi-board PCB panelizer
   kirch diff   <old.kirch> <new.kirch> [--json]                                   Semantic hardware & SPICE revision diff
   kirch inspect <file.kirch> [--json]                                             Instant zero-sim BOM, netlist, stackup & ERC diagnostics
+  kirch bom    <file.kirch> [--qty 10] [--json]                                   Consolidated BOM & IPC/JLCPCB DFM cost estimator
   kirch import-footprint <file.kicad_mod> [--json]                                Parse native KiCad v6-v9 .kicad_mod footprint
   kirch import-kicad-sch <file.kicad_sch> [-o <out.kirch>] [--json]               Import native KiCad v7-v9 .kicad_sch to .kirch DSL
   kirch mcp                                                                       Start Slim 5-tool MCP JSON-RPC 2.0 server
@@ -326,6 +328,36 @@ fn run() -> Result<(), String> {
                     g.vscore_lines.len(),
                     out_dir.display()
                 );
+            }
+            Ok(())
+        }
+        "bom" => {
+            let mut file: Option<PathBuf> = None;
+            let mut qty = 10usize;
+            let mut json = false;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--qty" | "-q" => {
+                        i += 1;
+                        let s = args.get(i).ok_or_else(|| "missing value after --qty".to_string())?;
+                        qty = s.parse::<usize>().map_err(|_| format!("invalid --qty '{s}'"))?.max(1);
+                    }
+                    "--json" => json = true,
+                    other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
+                    other => return Err(format!("unknown bom flag '{other}'")),
+                }
+                i += 1;
+            }
+            let file = file.ok_or_else(|| "missing input .kirch file for bom".to_string())?;
+            let src = fs::read_to_string(&file)
+                .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+            let circuit = parse_kirch_with_base_dir(&src, file.parent())?;
+            let dfm = analyze_dfm(&circuit, None, qty);
+            if json {
+                println!("{}", dfm_to_json(&dfm).to_pretty_string());
+            } else {
+                print!("{}", format_bom_table(&circuit.board.name, &dfm));
             }
             Ok(())
         }
@@ -845,6 +877,7 @@ fn run() -> Result<(), String> {
                     ("thermal", Json::Array(ev.thermal.iter().map(diag_to_json).collect())),
                     ("si_diagnostics", Json::Array(ev.si_diags.iter().map(diag_to_json).collect())),
                     ("signal_integrity", si_to_json(&ev.si)),
+                    ("dfm_summary", dfm_to_json(&analyze_dfm(&circuit, Some(&board), 10))),
                 ]);
                 println!("{}", j.to_pretty_string());
             } else {

@@ -3,6 +3,7 @@
 
 use crate::check::{autofix_high_current_net_widths, evaluate_hardware, run_erc};
 use crate::circuit::{AnalysisSpec, NetClass};
+use crate::dfm::{analyze_dfm, dfm_to_json};
 use crate::diff::{diff_circuits, diff_to_json};
 use crate::dsl::parse_kirch;
 use crate::export::{generate_ipc_d356, generate_spice_netlist, generate_touchstone_s2p};
@@ -89,6 +90,7 @@ pub fn evaluate_dsl_json(dsl: &str, autofix: bool) -> Result<String, String> {
         ("drc", Json::Array(eval.drc.iter().map(diag_to_json).collect())),
         ("thermal", Json::Array(eval.thermal.iter().map(diag_to_json).collect())),
         ("si_diagnostics", Json::Array(eval.si_diags.iter().map(diag_to_json).collect())),
+        ("dfm_summary", dfm_to_json(&analyze_dfm(&circuit, Some(&board), 10))),
     ]);
     Ok(out.to_pretty_string())
 }
@@ -291,5 +293,13 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
         ("erc_errors", Json::Number(erc_errors as f64)),
         ("erc_warnings", Json::Number(erc_warnings as f64)),
         ("erc", Json::Array(erc.iter().map(diag_to_json).collect())),
+        ("dfm_summary", dfm_to_json(&analyze_dfm(circuit, None, 10))),
     ])
+}
+
+/// Compute consolidated BOM & DFM manufacturing cost summary as JSON for quantity `qty` (WASM-safe).
+pub fn bom_dsl_json(dsl: &str, qty: usize) -> Result<String, String> {
+    let circuit = parse_kirch(dsl)?;
+    let dfm = analyze_dfm(&circuit, None, qty);
+    Ok(dfm_to_json(&dfm).to_pretty_string())
 }

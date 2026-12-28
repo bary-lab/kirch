@@ -1,0 +1,406 @@
+//! DFM Manufacturing Complexity & BOM Assembly Cost Estimator (`kirch bom`).
+//! Deterministic IPC-6012 / JLCPCB process tier detection, consolidated BOM grouping,
+//! drill tool counting, solder-joint telemetry, and multi-quantity cost quotes (qty 5/10/100/1000).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as FmtWrite;
+
+use crate::circuit::Circuit;
+use crate::json::Json;
+use crate::library::PartKind;
+use crate::pcb::PcbBoard;
+
+#[derive(Debug, Clone)]
+pub struct BomLineItem {
+    pub item_no: usize,
+    pub part_type: String,
+    pub value: String,
+    pub footprint: String,
+    pub mount_type: String,
+    pub designators: Vec<String>,
+    pub qty_per_board: usize,
+    pub total_qty: usize,
+    pub unit_cost_usd: f64,
+    pub extended_cost_usd: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct QtyQuote {
+    pub qty: usize,
+    pub pcb_fab_usd: f64,
+    pub pcba_setup_usd: f64,
+    pub pcba_joints_usd: f64,
+    pub bom_parts_usd: f64,
+    pub total_usd: f64,
+    pub unit_total_usd: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DfmSummary {
+    pub board_area_cm2: f64,
+    pub layers: u8,
+    pub min_trace_mm: f64,
+    pub min_clearance_mm: f64,
+    pub min_via_drill_mm: f64,
+    pub process_tier: String,
+    pub ipc_class: String,
+    pub total_parts: usize,
+    pub unique_bom_lines: usize,
+    pub smd_parts: usize,
+    pub tht_parts: usize,
+    pub total_solder_joints: usize,
+    pub total_drills: usize,
+    pub unique_drill_tools: usize,
+    pub bom: Vec<BomLineItem>,
+    pub requested_quote: QtyQuote,
+    pub price_breaks: Vec<QtyQuote>,
+}
+
+fn base_unit_cost_usd(kind: PartKind, footprint: &str) -> f64 {
+    let fp = footprint.to_ascii_lowercase();
+    match kind {
+        PartKind::Resistor | PartKind::Capacitor | PartKind::Fuse => {
+            if fp.contains("1206") || fp.contains("cp_") || fp.contains("radial") {
+                0.04
+            } else {
+                0.012
+            }
+        }
+        PartKind::Inductor => {
+            if fp.contains("1210") { 0.14 } else { 0.08 }
+        }
+        PartKind::Diode | PartKind::Schottky | PartKind::Zener | PartKind::Led => 0.04,
+        PartKind::Npn | PartKind::Pnp | PartKind::Nmos | PartKind::Pmos => {
+            if fp.contains("to-252") { 0.25 } else { 0.06 }
+        }
+        PartKind::OpAmp | PartKind::Timer555 | PartKind::VSwitch => 0.45,
+        PartKind::Ldo => 0.22,
+        PartKind::Crystal => 0.18,
+        PartKind::Switch => 0.12,
+        PartKind::Sensor => 1.85,
+        PartKind::Mcu => 2.40,
+        PartKind::Connector => {
+            if fp.contains("usb_c") { 0.55 } else { 0.30 }
+        }
+    }
+}
+
+fn volume_discount(qty: usize) -> f64 {
+    if qty >= 1000 {
+        0.48
+    } else if qty >= 100 {
+        0.65
+    } else if qty >= 10 {
+        0.85
+    } else {
+        1.0
+    }
+}
+
+struct QuoteParams {
+    area_cm2: f64,
+    layers: u8,
+    is_advanced: bool,
+    unique_lines: usize,
+    smd_joints: usize,
+    tht_joints: usize,
+    base_bom_per_board: f64,
+}
+
+fn compute_quote(qty: usize, p: &QuoteParams) -> QtyQuote {
+    let q = qty.max(1);
+    let qf = q as f64;
+    let disc = volume_discount(q);
+
+    // Bare PCB fabrication cost (JLCPCB-style transparent formula)
+    let fab_setup = if p.layers >= 4 { 7.0 } else { 2.0 } + if p.is_advanced { 12.0 } else { 0.0 };
+    let rate_per_cm2 = if p.layers >= 4 { 0.032 } else { 0.014 };
+    let pcb_fab_usd = fab_setup + p.area_cm2 * rate_per_cm2 * qf * disc;
+
+    // SMT/THT PCBA setup (stencil + reel loading + optional wave/hand THT setup)
+    let extra_reels = p.unique_lines.saturating_sub(3) as f64;
+    let tht_setup = if p.tht_joints > 0 { 3.50 } else { 0.0 };
+    let pcba_setup_usd = 8.0 + extra_reels * 1.50 + tht_setup;
+
+    // Per-joint placement & soldering cost
+    let pcba_joints_usd = ((p.smd_joints as f64) * 0.0017 + (p.tht_joints as f64) * 0.015) * qf * disc;
+
+    // Consolidated BOM component cost
+    let bom_parts_usd = p.base_bom_per_board * qf * disc;
+
+    let total_usd = pcb_fab_usd + pcba_setup_usd + pcba_joints_usd + bom_parts_usd;
+    let unit_total_usd = total_usd / qf;
+
+    QtyQuote {
+        qty: q,
+        pcb_fab_usd,
+        pcba_setup_usd,
+        pcba_joints_usd,
+        bom_parts_usd,
+        total_usd,
+        unit_total_usd,
+    }
+}
+
+/// Analyze DFM manufacturing complexity, consolidated BOM, and multi-quantity cost breakdown.
+pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> DfmSummary {
+    let req_qty = qty.max(1);
+    let area_cm2 = (circuit.board.width_mm * circuit.board.height_mm) / 100.0;
+    let layers = circuit.board.layers;
+
+    let mut min_trace_mm = circuit
+        .board
+        .rules
+        .trace_mm
+        .min(circuit.board.rules.diff_width_mm);
+    if let Some(b) = board {
+        for tr in &b.traces {
+            min_trace_mm = min_trace_mm.min(tr.width);
+        }
+    }
+    let min_clearance_mm = circuit.board.rules.clearance_mm;
+    let mut min_via_drill_mm = circuit.board.rules.via_drill_mm;
+
+    let mut smd_parts = 0usize;
+    let mut tht_parts = 0usize;
+    let mut smd_joints = 0usize;
+    let mut tht_joints = 0usize;
+    let mut total_drills = 0usize;
+    let mut drill_tools_50um: BTreeSet<i64> = BTreeSet::new();
+    let mut has_fine_pitch_pkg = false;
+
+    // Group BOM lines by (part_type, value_str, footprint_name)
+    type BomKey = (String, String, String);
+    let mut groups: BTreeMap<BomKey, (PartKind, bool, Vec<String>)> = BTreeMap::new();
+
+    for p in &circuit.parts {
+        let is_tht = p.spec.pins.iter().any(|pin| pin.drill.is_some());
+        if is_tht {
+            tht_parts += 1;
+        } else {
+            smd_parts += 1;
+        }
+        let fp_low = p.spec.footprint_name.to_ascii_lowercase();
+        if fp_low.contains("bga") || fp_low.contains("qfn") || fp_low.contains("0402") {
+            has_fine_pitch_pkg = true;
+        }
+        for pin in &p.spec.pins {
+            if let Some(d) = pin.drill {
+                tht_joints += 1;
+                total_drills += 1;
+                drill_tools_50um.insert((d * 20.0).round() as i64);
+            } else {
+                smd_joints += 1;
+            }
+        }
+        let key = (
+            p.spec.type_name.clone(),
+            p.value_str.clone(),
+            p.spec.footprint_name.clone(),
+        );
+        groups
+            .entry(key)
+            .or_insert_with(|| (p.spec.kind, is_tht, Vec::new()))
+            .2
+            .push(p.designator.clone());
+    }
+
+    if let Some(b) = board {
+        for v in &b.vias {
+            total_drills += 1;
+            min_via_drill_mm = min_via_drill_mm.min(v.drill);
+            drill_tools_50um.insert((v.drill * 20.0).round() as i64);
+        }
+    }
+
+    let is_advanced = layers >= 4
+        || min_trace_mm < 0.15
+        || min_clearance_mm < 0.15
+        || min_via_drill_mm < 0.25
+        || has_fine_pitch_pkg;
+
+    let (process_tier, ipc_class) = if is_advanced {
+        (
+            "JLCPCB Advanced / Fine-Pitch (IPC-6012 Class 3)".to_string(),
+            "Class 3".to_string(),
+        )
+    } else {
+        (
+            "JLCPCB Standard (IPC-6012 Class 2)".to_string(),
+            "Class 2".to_string(),
+        )
+    };
+
+    let disc_req = volume_discount(req_qty);
+    let mut base_bom_per_board = 0.0_f64;
+    let mut bom = Vec::with_capacity(groups.len());
+    for (idx, ((ty, val, fp), (kind, is_tht, mut des_list))) in groups.into_iter().enumerate() {
+        des_list.sort();
+        let q_per = des_list.len();
+        let base_u = base_unit_cost_usd(kind, &fp);
+        base_bom_per_board += base_u * (q_per as f64);
+        let unit_cost_usd = base_u * disc_req;
+        let total_qty = q_per * req_qty;
+        bom.push(BomLineItem {
+            item_no: idx + 1,
+            part_type: ty,
+            value: val,
+            footprint: fp,
+            mount_type: if is_tht { "THT" } else { "SMD" }.to_string(),
+            designators: des_list,
+            qty_per_board: q_per,
+            total_qty,
+            unit_cost_usd,
+            extended_cost_usd: unit_cost_usd * (total_qty as f64),
+        });
+    }
+
+    let unique_bom_lines = bom.len();
+    let qp = QuoteParams {
+        area_cm2,
+        layers,
+        is_advanced,
+        unique_lines: unique_bom_lines,
+        smd_joints,
+        tht_joints,
+        base_bom_per_board,
+    };
+    let requested_quote = compute_quote(req_qty, &qp);
+    let price_breaks = [5usize, 10, 100, 1000]
+        .iter()
+        .map(|&q| compute_quote(q, &qp))
+        .collect();
+
+    DfmSummary {
+        board_area_cm2: area_cm2,
+        layers,
+        min_trace_mm,
+        min_clearance_mm,
+        min_via_drill_mm,
+        process_tier,
+        ipc_class,
+        total_parts: circuit.parts.len(),
+        unique_bom_lines,
+        smd_parts,
+        tht_parts,
+        total_solder_joints: smd_joints + tht_joints,
+        total_drills,
+        unique_drill_tools: drill_tools_50um.len(),
+        bom,
+        requested_quote,
+        price_breaks,
+    }
+}
+
+fn quote_to_json(q: &QtyQuote) -> Json {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    Json::obj(vec![
+        ("qty", Json::Number(q.qty as f64)),
+        ("pcb_fab_usd", Json::Number(r2(q.pcb_fab_usd))),
+        ("pcba_setup_usd", Json::Number(r2(q.pcba_setup_usd))),
+        ("pcba_joints_usd", Json::Number(r2(q.pcba_joints_usd))),
+        ("bom_parts_usd", Json::Number(r2(q.bom_parts_usd))),
+        ("total_usd", Json::Number(r2(q.total_usd))),
+        ("unit_total_usd", Json::Number(r2(q.unit_total_usd))),
+    ])
+}
+
+/// Serialize `DfmSummary` to structured JSON.
+pub fn dfm_to_json(dfm: &DfmSummary) -> Json {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+
+    let bom_j: Vec<Json> = dfm
+        .bom
+        .iter()
+        .map(|b| {
+            Json::obj(vec![
+                ("item", Json::Number(b.item_no as f64)),
+                ("type", Json::str_val(&b.part_type)),
+                ("value", Json::str_val(&b.value)),
+                ("footprint", Json::str_val(&b.footprint)),
+                ("mount", Json::str_val(&b.mount_type)),
+                ("designators", Json::Array(b.designators.iter().map(Json::str_val).collect())),
+                ("qty_per_board", Json::Number(b.qty_per_board as f64)),
+                ("total_qty", Json::Number(b.total_qty as f64)),
+                ("unit_cost_usd", Json::Number(r3(b.unit_cost_usd))),
+                ("extended_cost_usd", Json::Number(r2(b.extended_cost_usd))),
+            ])
+        })
+        .collect();
+
+    Json::obj(vec![
+        ("board_area_cm2", Json::Number(r2(dfm.board_area_cm2))),
+        ("layers", Json::Number(dfm.layers as f64)),
+        ("min_trace_mm", Json::Number(r3(dfm.min_trace_mm))),
+        ("min_clearance_mm", Json::Number(r3(dfm.min_clearance_mm))),
+        ("min_via_drill_mm", Json::Number(r3(dfm.min_via_drill_mm))),
+        ("process_tier", Json::str_val(&dfm.process_tier)),
+        ("ipc_class", Json::str_val(&dfm.ipc_class)),
+        ("total_parts", Json::Number(dfm.total_parts as f64)),
+        ("unique_bom_lines", Json::Number(dfm.unique_bom_lines as f64)),
+        ("smd_parts", Json::Number(dfm.smd_parts as f64)),
+        ("tht_parts", Json::Number(dfm.tht_parts as f64)),
+        ("total_solder_joints", Json::Number(dfm.total_solder_joints as f64)),
+        ("total_drills", Json::Number(dfm.total_drills as f64)),
+        ("unique_drill_tools", Json::Number(dfm.unique_drill_tools as f64)),
+        ("requested_quote", quote_to_json(&dfm.requested_quote)),
+        ("price_breaks", Json::Array(dfm.price_breaks.iter().map(quote_to_json).collect())),
+        ("bom", Json::Array(bom_j)),
+    ])
+}
+
+/// Format a crisp terminal BOM & DFM manufacturing cost table.
+pub fn format_bom_table(board_name: &str, dfm: &DfmSummary) -> String {
+    let mut s = String::with_capacity(2048);
+    let _ = writeln!(s, "=== kirch bom & DFM: {} (qty={}) ===", board_name, dfm.requested_quote.qty);
+    let _ = writeln!(
+        s,
+        "DFM Tier: {} | Area: {:.2} cm^2 | {}L | Min trace/clr/drill: {:.2}/{:.2}/{:.2}mm",
+        dfm.process_tier,
+        dfm.board_area_cm2,
+        dfm.layers,
+        dfm.min_trace_mm,
+        dfm.min_clearance_mm,
+        dfm.min_via_drill_mm
+    );
+    let _ = writeln!(
+        s,
+        "Assembly: {} parts ({} SMD, {} THT) | {} unique reels | {} solder joints | {} drills ({} tool sizes)",
+        dfm.total_parts,
+        dfm.smd_parts,
+        dfm.tht_parts,
+        dfm.unique_bom_lines,
+        dfm.total_solder_joints,
+        dfm.total_drills,
+        dfm.unique_drill_tools
+    );
+    let _ = writeln!(
+        s,
+        "{:<4} {:<16} {:<24} {:<5} {:>4} {:>6} {:>9}  DESIGNATORS",
+        "#", "VALUE", "FOOTPRINT", "MNT", "PER", "TOTAL", "EXT(USD)"
+    );
+    for b in &dfm.bom {
+        let fp_short: String = b.footprint.chars().take(24).collect();
+        let val_short: String = b.value.chars().take(16).collect();
+        let _ = writeln!(
+            s,
+            "{:<4} {:<16} {:<24} {:<5} {:>4} {:>6} {:>9.2}  {}",
+            b.item_no,
+            val_short,
+            fp_short,
+            b.mount_type,
+            b.qty_per_board,
+            b.total_qty,
+            b.extended_cost_usd,
+            b.designators.join(", ")
+        );
+    }
+    let rq = &dfm.requested_quote;
+    let _ = writeln!(
+        s,
+        "Quote (qty={}): PCB=${:.2} + Setup=${:.2} + Joints=${:.2} + BOM=${:.2} => Total=${:.2} (${:.2}/ea)",
+        rq.qty, rq.pcb_fab_usd, rq.pcba_setup_usd, rq.pcba_joints_usd, rq.bom_parts_usd, rq.total_usd, rq.unit_total_usd
+    );
+    s
+}
