@@ -16,7 +16,7 @@ use kirch::diff::{diff_circuits, format_diff_text};
 use kirch::dsl::parse_kirch;
 use kirch::export::{
     generate_spice_netlist, generate_touchstone_s2p, validate_excellon_syntax,
-    validate_gerber_syntax, validate_ipc_d356_syntax,
+    validate_gerber_syntax, validate_ipc_d356_syntax, validate_sexpr_balanced,
 };
 use kirch::export_3d::{generate_pcb_glb_bytes, validate_glb_syntax};
 use kirch::json::Json;
@@ -35,7 +35,7 @@ use kirch::spice::run_all_simulations;
 use kirch::spice_ac::compute_bode_stability;
 use kirch::wasm_api::{
     bom_dsl_json, compile_and_render_svg, compile_and_simulate_json, diff_dsl_json,
-    evaluate_dsl_json, export_assembly_svg, export_ipc_d356, export_spice_cir,
+    evaluate_dsl_json, export_assembly_svg, export_board_dxf, export_ipc_d356, export_spice_cir,
     export_touchstone_s2p, import_kicad_sch_dsl, inspect_dsl_json,
 };
 
@@ -2991,6 +2991,141 @@ fn test_v2515_rounded_corner_board_and_mounting_holes_full_pipeline() {
     validate_glb_syntax(&fs::read(&out.artifacts.export.model_3d_glb).expect("read glb")).expect("valid 3D GLB");
     let png = fs::read(&out.artifacts.pcb_top_png).expect("read pcb_top.png");
     assert!(png.len() > 10_000 && &png[0..8] == b"\x89PNG\r\n\x1a\n");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v2516_small_signal_zin_zout_and_psrr_analytical_accuracy() {
+    let fc = 1.0 / (2.0 * std::f64::consts::PI * 1000.0 * 100e-9); // 1591.5494 Hz
+    let f10 = 10.0 * fc; // 15915.494 Hz
+    let dsl = format!(
+        r#"
+        board "RC Impedance & PSRR" {{ size: 36mm x 24mm }}
+        parts {{
+            R1: res_0603 = 1k
+            C1: cap_0603 = 100nF
+        }}
+        nets {{
+            VCC  {{ R1.1 }}
+            VOUT {{ R1.2, C1.1 }}
+            GND  {{ C1.2 }} @pour
+        }}
+        sim {{
+            supply VCC = dc(5V)
+            op
+            zout node(VOUT) f_start=10Hz f_stop={fc:.4}Hz points=21
+            zin node(VCC) f_start=100Hz f_stop=100kHz points=21
+            psrr supply(VCC) output(VOUT) min_db=18 f_start={f10:.4}Hz f_stop={:.4}Hz points=11
+            psrr supply(VCC) output(VOUT) min_db=25 f_start={f10:.4}Hz f_stop={:.4}Hz points=11
+        }}
+        "#,
+        f10 * 10.0,
+        f10 * 10.0
+    );
+
+    let c = parse_kirch(&dsl).expect("parse zin/zout/psrr");
+    let sim = run_all_simulations(&c).expect("run zin/zout/psrr");
+    assert_eq!(sim.impedances.len(), 2);
+    assert_eq!(sim.psrr.len(), 2);
+
+    // 1. Z_out at DC (10 Hz) ≈ R = 1000Ω (< 0.5%) and at f_c ≈ R / sqrt(2) = 707.107Ω (< 0.5%)
+    let zout = &sim.impedances[0];
+    assert!(!zout.is_input && zout.node_net == "VOUT");
+    let err_dc = ((zout.z_low_ohm - 1000.0) / 1000.0).abs();
+    let z_fc_exact = 1000.0 / std::f64::consts::SQRT_2;
+    let err_fc = ((zout.z_high_ohm - z_fc_exact) / z_fc_exact).abs();
+    assert!(err_dc < 0.005, "Zout DC err {:.3}% (got {:.2}Ω)", err_dc * 100.0, zout.z_low_ohm);
+    assert!(err_fc < 0.005, "Zout fc err {:.3}% (got {:.2}Ω vs {:.2}Ω)", err_fc * 100.0, zout.z_high_ohm, z_fc_exact);
+
+    // 2. Z_in at 100 Hz = sqrt(R^2 + (1/(2pi*100*100n))^2) and at 100 kHz ≈ R = 1000Ω (< 0.5%)
+    let zin = &sim.impedances[1];
+    assert!(zin.is_input && zin.node_net == "VCC");
+    let xc100 = 1.0 / (2.0 * std::f64::consts::PI * 100.0 * 100e-9);
+    let zin_100_exact = (1000.0_f64.powi(2) + xc100.powi(2)).sqrt();
+    assert!(((zin.z_low_ohm - zin_100_exact) / zin_100_exact).abs() < 0.005);
+    assert!(((zin.z_high_ohm - 1000.0) / 1000.0).abs() < 0.005);
+
+    // 3. PSRR at 10*fc = 20*log10(sqrt(1 + 100)) = 20.0432 dB (< 0.5%)
+    let psrr_exact = 20.0 * (101.0_f64.sqrt()).log10();
+    let psrr_pass = &sim.psrr[0];
+    let psrr_fail = &sim.psrr[1];
+    let psrr_err = ((psrr_pass.min_psrr_db - psrr_exact) / psrr_exact).abs();
+    assert!(
+        psrr_err < 0.005,
+        "PSRR(10fc) err {:.3}% (got {:.4}dB vs exact {:.4}dB)",
+        psrr_err * 100.0,
+        psrr_pass.min_psrr_db,
+        psrr_exact
+    );
+    assert!(psrr_pass.meets_spec, "min_db=18 must PASS for 20.04dB");
+    assert!(!psrr_fail.meets_spec, "min_db=25 must FAIL for 20.04dB");
+
+    let diags = audit_pdn_impedance(&sim);
+    assert_eq!(
+        diags.iter().filter(|d| d.code == "SIM-PSRR" && d.severity == Severity::Warning).count(),
+        1,
+        "expected exactly 1 SIM-PSRR warning, got: {diags:?}"
+    );
+
+    // 4. Verify structured JSON & WASM output
+    let wasm_str = compile_and_simulate_json(&dsl).expect("wasm compile_and_simulate_json");
+    let wj = Json::parse(&wasm_str).expect("valid JSON");
+    let sim_j = wj.get("simulation").expect("simulation");
+    assert!(matches!(sim_j.get("impedances"), Some(Json::Array(a)) if a.len() == 2));
+    assert!(matches!(sim_j.get("psrr"), Some(Json::Array(a)) if a.len() == 2));
+}
+
+#[test]
+fn test_v2516_ecad_mcad_board_outline_dxf_and_kicad_rounded_mounting_holes() {
+    let dsl = r#"
+        board "ECAD-MCAD DXF Board" {
+            size: 56mm x 38mm
+            layers: 2
+            corner_radius: 2.5mm
+            keepout "ANT_KO" rect(44mm, 2mm, 54mm, 10mm)
+            mounting_hole (4.5mm, 4.5mm) drill=3.2mm pad=5.8mm net=GND
+            mounting_hole (51.5mm, 33.5mm) drill=3.2mm
+        }
+        parts {
+            R1: res_0805 = 1k @ (20mm, 19mm, 0deg)
+            R2: res_0805 = 1k @ (34mm, 19mm, 0deg)
+        }
+        nets {
+            SIG { R1.1, R2.1 }
+            GND { R1.2, R2.2 } @pour
+        }
+    "#;
+
+    let tmp = std::env::temp_dir().join("kirch_v2516_dxf_kicad");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build(dsl, &tmp, true).expect("build dxf board");
+
+    // 1. Validate AutoCAD R12 `board_outline.dxf` on disk & via WASM API
+    assert!(out.artifacts.export.board_dxf.exists(), "board_outline.dxf must be exported");
+    let dxf = fs::read_to_string(&out.artifacts.export.board_dxf).expect("read dxf");
+    assert!(dxf.starts_with("0\nSECTION\n2\nHEADER\n"));
+    assert!(dxf.contains("$INSUNITS\n70\n4\n"));
+    assert!(dxf.contains("0\nSECTION\n2\nENTITIES\n"));
+    assert!(dxf.trim_end().ends_with("0\nENDSEC\n0\nEOF"));
+    assert_eq!(dxf.matches("0\nARC\n8\nBOARD_OUTLINE\n").count(), 4);
+    assert!(dxf.contains("40\n2.5000\n"), "DXF arc radius 2.5000mm missing");
+    assert_eq!(dxf.matches("0\nCIRCLE\n8\nMOUNTING_HOLES\n").count(), 2);
+    assert!(dxf.contains("10\n4.5000\n20\n33.5000\n40\n1.6000\n"), "DXF PTH hole coord/radius mismatch");
+    assert!(dxf.contains("10\n51.5000\n20\n4.5000\n40\n1.6000\n"), "DXF NPTH hole coord/radius mismatch");
+    assert!(dxf.contains("8\nMOUNTING_PADS\n") && dxf.contains("40\n2.9000\n"));
+    assert!(dxf.contains("8\nCOURTYARDS\n") && dxf.contains("8\nKEEPOUTS\n"));
+
+    let wasm_dxf = export_board_dxf(dsl).expect("wasm export_board_dxf");
+    assert_eq!(wasm_dxf, dxf);
+
+    // 2. Validate `.kicad_pcb` rounded `gr_arc` outline + mounting hole footprints
+    let kpcb = fs::read_to_string(&out.artifacts.export.kicad_pcb).expect("read kicad_pcb");
+    validate_sexpr_balanced(&kpcb).expect("balanced KiCad S-expression");
+    assert_eq!(kpcb.matches("(gr_arc ").count(), 4, "expected 4 Edge.Cuts corner arcs in KiCad PCB");
+    assert_eq!(kpcb.matches("(gr_line ").count(), 4, "expected 4 Edge.Cuts straight edges in KiCad PCB");
+    assert_eq!(kpcb.matches("MountingHole:MountingHole_3.2mm").count(), 2);
+    assert!(kpcb.contains("thru_hole circle") && kpcb.contains("np_thru_hole circle"));
 
     let _ = fs::remove_dir_all(&tmp);
 }

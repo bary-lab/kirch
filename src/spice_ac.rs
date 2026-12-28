@@ -7,8 +7,9 @@ use crate::circuit::Circuit;
 use crate::library::PartKind;
 use crate::math::{Complex64, solve_linear_complex};
 use crate::spice::{
-    AcResult, NoiseResult, PdnPoint, PdnResult, SParamPoint, SParamResult, SpiceElem, SpiceNetlist,
-    StabilityMetrics, diode_iv, ldo_reg_eval, vswitch_eval,
+    AcResult, ImpedanceResult, NoiseResult, PdnPoint, PdnResult, PsrrPoint, PsrrResult,
+    SParamPoint, SParamResult, SpiceElem, SpiceNetlist, StabilityMetrics, diode_iv, ldo_reg_eval,
+    vswitch_eval,
 };
 
 const VT: f64 = 0.025_851_99;
@@ -950,6 +951,169 @@ pub(crate) fn run_pdn_analysis(
         f_max_hz,
         anti_resonances,
         exceeds_target,
+    })
+}
+
+/// Small-signal Thévenin input/output impedance sweep `Z(f) = V(node) / 1A AC` with independent sources zeroed
+/// (any ideal VSource directly across `(node, GND)` is opened so input impedance is measurable).
+#[inline(never)]
+pub(crate) fn run_impedance_analysis(
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    is_input: bool,
+    node_net: &str,
+    f_start: f64,
+    f_stop: f64,
+    points: usize,
+) -> Result<ImpedanceResult, String> {
+    let dim = netlist.dim();
+    let Some(target) = netlist.node_id(node_net) else {
+        return Err(format!("impedance node '{node_net}' not found"));
+    };
+    if target == 0 {
+        return Err("impedance node cannot be GND".to_string());
+    }
+    if f_start <= 0.0 || f_stop <= f_start {
+        return Err(format!("invalid impedance range {f_start}..{f_stop} Hz"));
+    }
+
+    let mut nl = netlist.clone();
+    let mut opened_branches = Vec::new();
+    nl.elements.retain(|elem| match elem {
+        SpiceElem::VSource { n_pos, n_neg, branch, .. }
+            if (*n_pos == target && *n_neg == 0) || (*n_pos == 0 && *n_neg == target) =>
+        {
+            opened_branches.push(*branch);
+            false
+        }
+        _ => true,
+    });
+
+    let pts = points.clamp(4, 2000);
+    let log0 = f_start.log10();
+    let log1 = f_stop.log10();
+    let mut out = Vec::with_capacity(pts);
+    let mut z_min = f64::INFINITY;
+    let mut z_max = 0.0_f64;
+
+    for k in 0..pts {
+        let freq = 10.0_f64.powf(log0 + (k as f64) / ((pts - 1) as f64) * (log1 - log0));
+        let (mut a, _, _) = assemble_ac_system(&nl, x_op, 2.0 * PI * freq, None);
+        for &br in &opened_branches {
+            let r = nl.num_nodes + br;
+            a[r * dim + r] = Complex64::ONE;
+        }
+        let mut b = vec![Complex64::ZERO; dim];
+        b[target - 1] = Complex64::ONE;
+        let x = solve_linear_complex(dim, &a, &b)?;
+        let z = x[target - 1];
+        let z_ohm = z.abs();
+        z_min = z_min.min(z_ohm);
+        z_max = z_max.max(z_ohm);
+        out.push(PdnPoint {
+            freq_hz: freq,
+            z_ohm,
+            phase_deg: z.arg_deg(),
+        });
+    }
+
+    let z_low_ohm = out.first().map(|p| p.z_ohm).unwrap_or(0.0);
+    let z_high_ohm = out.last().map(|p| p.z_ohm).unwrap_or(0.0);
+    Ok(ImpedanceResult {
+        is_input,
+        node_net: node_net.to_string(),
+        points: out,
+        z_low_ohm,
+        z_high_ohm,
+        z_min_ohm: if z_min.is_finite() { z_min } else { 0.0 },
+        z_max_ohm: z_max,
+    })
+}
+
+/// Power Supply Rejection Ratio sweep: injects `1 V AC` ripple on `supply_net` and measures
+/// `PSRR(f) = -20 * log10(|V(output_net) / V(supply_net)|)` in dB.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_psrr_analysis(
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    supply_net: &str,
+    output_net: &str,
+    min_db_spec: f64,
+    f_start: f64,
+    f_stop: f64,
+    points: usize,
+) -> Result<PsrrResult, String> {
+    let dim = netlist.dim();
+    let Some(sup_node) = netlist.node_id(supply_net) else {
+        return Err(format!("PSRR supply net '{supply_net}' not found"));
+    };
+    let Some(out_node) = netlist.node_id(output_net) else {
+        return Err(format!("PSRR output net '{output_net}' not found"));
+    };
+    if sup_node == 0 || out_node == 0 {
+        return Err("PSRR supply/output net cannot be GND".to_string());
+    }
+    if f_start <= 0.0 || f_stop <= f_start {
+        return Err(format!("invalid PSRR range {f_start}..{f_stop} Hz"));
+    }
+
+    let sup_src_name = netlist.elements.iter().find_map(|elem| {
+        if let SpiceElem::VSource { name, n_pos, n_neg, .. } = elem
+            && (name.eq_ignore_ascii_case(supply_net)
+                || name.eq_ignore_ascii_case(&format!("V_{supply_net}"))
+                || (*n_pos == sup_node && *n_neg == 0)
+                || (*n_pos == 0 && *n_neg == sup_node))
+        {
+            Some(name.clone())
+        } else {
+            None
+        }
+    });
+
+    let pts = points.clamp(4, 2000);
+    let log0 = f_start.log10();
+    let log1 = f_stop.log10();
+    let mut out = Vec::with_capacity(pts);
+    let mut min_psrr = f64::INFINITY;
+    let mut f_min = f_start;
+    let mut max_psrr = f64::NEG_INFINITY;
+
+    for k in 0..pts {
+        let freq = 10.0_f64.powf(log0 + (k as f64) / ((pts - 1) as f64) * (log1 - log0));
+        let (mut a, mut b, _) =
+            assemble_ac_system(netlist, x_op, 2.0 * PI * freq, sup_src_name.as_deref());
+        if sup_src_name.is_none() {
+            let r = sup_node - 1;
+            for c in 0..dim {
+                a[r * dim + c] = Complex64::ZERO;
+            }
+            a[r * dim + r] = Complex64::ONE;
+            b[r] = Complex64::ONE;
+        }
+        let x = solve_linear_complex(dim, &a, &b)?;
+        let v_sup = x[sup_node - 1].abs().max(1e-12);
+        let v_out = x[out_node - 1].abs().max(1e-15);
+        let psrr_db = (-20.0 * (v_out / v_sup).log10()).clamp(-60.0, 240.0);
+        if psrr_db < min_psrr {
+            min_psrr = psrr_db;
+            f_min = freq;
+        }
+        max_psrr = max_psrr.max(psrr_db);
+        out.push(PsrrPoint { freq_hz: freq, psrr_db });
+    }
+
+    let min_psrr_db = if min_psrr.is_finite() { min_psrr } else { 0.0 };
+    let max_psrr_db = if max_psrr.is_finite() { max_psrr } else { 0.0 };
+    Ok(PsrrResult {
+        supply_net: supply_net.to_string(),
+        output_net: output_net.to_string(),
+        min_db_spec,
+        points: out,
+        min_psrr_db,
+        f_min_psrr_hz: f_min,
+        max_psrr_db,
+        meets_spec: min_psrr_db >= min_db_spec,
     })
 }
 

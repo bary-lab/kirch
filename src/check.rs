@@ -1472,6 +1472,18 @@ pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
                 ));
         }
     }
+    for p in &sim.psrr {
+        if !p.meets_spec {
+            push_diag(&mut diags, "SIM-PSRR", Severity::Warning, format!(
+                "PSRR({} -> {}) below spec: min={:.2}dB < {:.1}dB @ {}",
+                p.supply_net,
+                p.output_net,
+                p.min_psrr_db,
+                p.min_db_spec,
+                crate::math::format_eng(p.f_min_psrr_hz, "Hz")
+            ));
+        }
+    }
     diags
 }
 

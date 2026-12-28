@@ -765,6 +765,37 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let imp_json: Vec<Json> = sim
+        .impedances
+        .iter()
+        .map(|z| {
+            Json::obj(vec![
+                ("kind", Json::str_val(if z.is_input { "zin" } else { "zout" })),
+                ("node", Json::str_val(&z.node_net)),
+                ("z_low_ohm", j_r4(z.z_low_ohm)),
+                ("z_high_ohm", j_r4(z.z_high_ohm)),
+                ("z_min_ohm", j_r4(z.z_min_ohm)),
+                ("z_max_ohm", j_r4(z.z_max_ohm)),
+            ])
+        })
+        .collect();
+
+    let psrr_json: Vec<Json> = sim
+        .psrr
+        .iter()
+        .map(|p| {
+            Json::obj(vec![
+                ("supply", Json::str_val(&p.supply_net)),
+                ("output", Json::str_val(&p.output_net)),
+                ("min_db_spec", j_r2(p.min_db_spec)),
+                ("min_psrr_db", j_r2(p.min_psrr_db)),
+                ("f_min_psrr_hz", j_r2(p.f_min_psrr_hz)),
+                ("max_psrr_db", j_r2(p.max_psrr_db)),
+                ("meets_spec", Json::Bool(p.meets_spec)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -777,6 +808,8 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("sparams", Json::Array(sparams_json)),
         ("worst_case_corners", Json::Array(corners_json)),
         ("pdn_audit", Json::Array(pdn_json)),
+        ("impedances", Json::Array(imp_json)),
+        ("psrr", Json::Array(psrr_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }
@@ -863,6 +896,7 @@ pub fn outcome_to_json(out: &BuildOutcome) -> Json {
                 ("kicad_sch", Json::str_val(out.artifacts.export.kicad_sch.display().to_string())),
                 ("kicad_pcb", Json::str_val(out.artifacts.export.kicad_pcb.display().to_string())),
                 ("model_3d_glb", Json::str_val(out.artifacts.export.model_3d_glb.display().to_string())),
+                ("board_dxf", Json::str_val(out.artifacts.export.board_dxf.display().to_string())),
                 ("assembly_top_svg", Json::str_val(out.artifacts.export.assembly_top_svg.display().to_string())),
                 (
                     "assembly_bot_svg",

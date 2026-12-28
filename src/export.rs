@@ -30,6 +30,7 @@ pub struct ExportManifest {
     pub ipc_d356: PathBuf,
     pub assembly_top_svg: PathBuf,
     pub assembly_bot_svg: Option<PathBuf>,
+    pub board_dxf: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -248,6 +249,11 @@ pub fn export_all_manufacturing(
         None
     };
 
+    // 12. ECAD-MCAD AutoCAD R12 2D mechanical outline DXF (`board_outline.dxf`)
+    let board_dxf = out_dir.join("board_outline.dxf");
+    fs::write(&board_dxf, generate_board_dxf(circuit, board))
+        .map_err(|e| format!("write board_outline.dxf: {e}"))?;
+
     Ok(ExportManifest {
         out_dir: out_dir.to_path_buf(),
         gerber_files,
@@ -262,6 +268,7 @@ pub fn export_all_manufacturing(
         ipc_d356,
         assembly_top_svg,
         assembly_bot_svg,
+        board_dxf,
     })
 }
 
@@ -668,18 +675,80 @@ pub fn generate_kicad_pcb(circuit: &Circuit, board: &PcbBoard) -> String {
         let _ = writeln!(s, "  (net {} \"{}\")", idx + 1, kicad_escape(&net.name));
     }
 
-    // Board outline on Edge.Cuts (offset by (50, 50) mm inside KiCad A4 sheet)
+    // Board outline on Edge.Cuts (offset by (50, 50) mm inside KiCad A4 sheet; supports rounded corner_radius arcs)
     let ox = 50.0_f64;
     let oy = 50.0_f64;
-    let _ = writeln!(
-        s,
-        "  (gr_rect (start {:.4} {:.4}) (end {:.4} {:.4}) (stroke (width 0.15) (type solid)) (fill none) (layer \"Edge.Cuts\") (uuid \"{}\"))",
-        ox,
-        oy,
-        ox + board.width_mm,
-        oy + board.height_mm,
-        det_uuid(1, 0)
-    );
+    let r_cr = circuit
+        .board
+        .corner_radius_mm
+        .min(board.width_mm * 0.45)
+        .min(board.height_mm * 0.45);
+    if r_cr > 0.05 {
+        let x0 = ox;
+        let y0 = oy;
+        let x1 = ox + board.width_mm;
+        let y1 = oy + board.height_mm;
+        let k = r_cr * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let segs = [
+            (x0 + r_cr, y0, x1 - r_cr, y0),
+            (x1, y0 + r_cr, x1, y1 - r_cr),
+            (x1 - r_cr, y1, x0 + r_cr, y1),
+            (x0, y1 - r_cr, x0, y0 + r_cr),
+        ];
+        for (i, &(ax, ay, bx, by)) in segs.iter().enumerate() {
+            let _ = writeln!(
+                s,
+                "  (gr_line (start {ax:.4} {ay:.4}) (end {bx:.4} {by:.4}) (stroke (width 0.15) (type solid)) (layer \"Edge.Cuts\") (uuid \"{}\"))",
+                det_uuid(1, i)
+            );
+        }
+        let arcs = [
+            (x1 - r_cr, y0, x1 - k, y0 + k, x1, y0 + r_cr),
+            (x1, y1 - r_cr, x1 - k, y1 - k, x1 - r_cr, y1),
+            (x0 + r_cr, y1, x0 + k, y1 - k, x0, y1 - r_cr),
+            (x0, y0 + r_cr, x0 + k, y0 + k, x0 + r_cr, y0),
+        ];
+        for (i, &(ax, ay, mx, my, bx, by)) in arcs.iter().enumerate() {
+            let _ = writeln!(
+                s,
+                "  (gr_arc (start {ax:.4} {ay:.4}) (mid {mx:.4} {my:.4}) (end {bx:.4} {by:.4}) (stroke (width 0.15) (type solid)) (layer \"Edge.Cuts\") (uuid \"{}\"))",
+                det_uuid(2, i)
+            );
+        }
+    } else {
+        let _ = writeln!(
+            s,
+            "  (gr_rect (start {ox:.4} {oy:.4}) (end {:.4} {:.4}) (stroke (width 0.15) (type solid)) (fill none) (layer \"Edge.Cuts\") (uuid \"{}\"))",
+            ox + board.width_mm,
+            oy + board.height_mm,
+            det_uuid(1, 0)
+        );
+    }
+
+    // Mechanical mounting hole footprints (PTH or NPTH)
+    for (mi, mh) in board.mounting_holes.iter().enumerate() {
+        let (ptype, sz, layers, net_s) = if let Some(pad_d) = mh.pad_mm {
+            let (nid, nn) = mh
+                .net_name
+                .as_deref()
+                .and_then(|name| circuit.find_net(name))
+                .map(|(idx, n)| (idx + 1, n.name.as_str()))
+                .unwrap_or((0, ""));
+            ("thru_hole", pad_d, "\"*.Cu\" \"*.Mask\"", format!(" (net {nid} \"{}\")", kicad_escape(nn)))
+        } else {
+            ("np_thru_hole", mh.drill_mm, "\"*.Cu\" \"*.Mask\"", String::new())
+        };
+        let _ = writeln!(
+            s,
+            "  (footprint \"MountingHole:MountingHole_{:.1}mm\" (layer \"F.Cu\") (uuid \"{}\") (at {:.4} {:.4} 0)\n    (pad \"\" {ptype} circle (at 0 0) (size {sz:.4} {sz:.4}) (drill {:.4}) (layers {layers}){net_s} (uuid \"{}\"))\n  )",
+            mh.drill_mm,
+            det_uuid(5, mi),
+            ox + mh.x_mm,
+            oy + mh.y_mm,
+            mh.drill_mm,
+            det_uuid(6, mi)
+        );
+    }
 
     // Footprints
     for (fi, pl) in board.placements.iter().enumerate() {
@@ -1463,6 +1532,13 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
                     fmt_spice_num(*f_stop)
                 );
             }
+            AnalysisSpec::Impedance { is_input, node_net, f_start, f_stop, .. } => {
+                let kind = if *is_input { "zin" } else { "zout" };
+                let _ = writeln!(s, "* {kind} node={node_net} {}..{}", fmt_spice_num(*f_start), fmt_spice_num(*f_stop));
+            }
+            AnalysisSpec::Psrr { supply_net, output_net, min_db, .. } => {
+                let _ = writeln!(s, "* psrr {supply_net}->{output_net} min_db={min_db:.1}");
+            }
         }
     }
 
@@ -1890,6 +1966,83 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
         env!("CARGO_PKG_VERSION")
     );
     let _ = writeln!(s, "</svg>");
+    s
+}
+
+#[inline(never)]
+fn dxf_line(s: &mut String, layer: &str, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let _ = write!(
+        s,
+        "0\nLINE\n8\n{layer}\n10\n{x0:.4}\n20\n{y0:.4}\n11\n{x1:.4}\n21\n{y1:.4}\n"
+    );
+}
+
+#[inline(never)]
+fn dxf_rect(s: &mut String, layer: &str, min_x: f64, min_y: f64, max_x: f64, max_y: f64) {
+    dxf_line(s, layer, min_x, min_y, max_x, min_y);
+    dxf_line(s, layer, max_x, min_y, max_x, max_y);
+    dxf_line(s, layer, max_x, max_y, min_x, max_y);
+    dxf_line(s, layer, min_x, max_y, min_x, min_y);
+}
+
+/// Export ECAD-MCAD AutoCAD R12 ASCII DXF mechanical drawing (`board_outline.dxf`, mm units):
+/// Layers: `BOARD_OUTLINE` (`LINE` + rounded `ARC`), `MOUNTING_HOLES` (`CIRCLE`), `COURTYARDS`, `KEEPOUTS`.
+#[inline(never)]
+pub fn generate_board_dxf(circuit: &Circuit, board: &PcbBoard) -> String {
+    let w = board.width_mm;
+    let h = board.height_mm;
+    let r = circuit.board.corner_radius_mm.min(w * 0.45).min(h * 0.45);
+    let mut s = String::with_capacity(4096);
+    s.push_str("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n");
+
+    if r > 0.05 {
+        dxf_line(&mut s, "BOARD_OUTLINE", r, 0.0, w - r, 0.0);
+        dxf_line(&mut s, "BOARD_OUTLINE", w, r, w, h - r);
+        dxf_line(&mut s, "BOARD_OUTLINE", w - r, h, r, h);
+        dxf_line(&mut s, "BOARD_OUTLINE", 0.0, h - r, 0.0, r);
+        for (cx, cy, a0, a1) in [
+            (r, r, 180.0, 270.0),
+            (w - r, r, 270.0, 360.0),
+            (w - r, h - r, 0.0, 90.0),
+            (r, h - r, 90.0, 180.0),
+        ] {
+            let _ = write!(
+                s,
+                "0\nARC\n8\nBOARD_OUTLINE\n10\n{cx:.4}\n20\n{cy:.4}\n40\n{r:.4}\n50\n{a0:.1}\n51\n{a1:.1}\n"
+            );
+        }
+    } else {
+        dxf_rect(&mut s, "BOARD_OUTLINE", 0.0, 0.0, w, h);
+    }
+
+    for mh in &board.mounting_holes {
+        let cy = h - mh.y_mm;
+        let _ = write!(
+            s,
+            "0\nCIRCLE\n8\nMOUNTING_HOLES\n10\n{:.4}\n20\n{cy:.4}\n40\n{:.4}\n",
+            mh.x_mm,
+            mh.drill_mm * 0.5
+        );
+        if let Some(pad_d) = mh.pad_mm {
+            let _ = write!(
+                s,
+                "0\nCIRCLE\n8\nMOUNTING_PADS\n10\n{:.4}\n20\n{cy:.4}\n40\n{:.4}\n",
+                mh.x_mm,
+                pad_d * 0.5
+            );
+        }
+    }
+
+    for pl in &board.placements {
+        let cr = pl.courtyard(circuit);
+        dxf_rect(&mut s, "COURTYARDS", cr.min_x, h - cr.max_y, cr.max_x, h - cr.min_y);
+    }
+    for ko in &circuit.board.keepouts {
+        let kr = ko.rect;
+        dxf_rect(&mut s, "KEEPOUTS", kr.min_x, h - kr.max_y, kr.max_x, h - kr.min_y);
+    }
+
+    s.push_str("0\nENDSEC\n0\nEOF\n");
     s
 }
 

@@ -435,6 +435,35 @@ pub struct PdnResult {
     pub exceeds_target: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct ImpedanceResult {
+    pub is_input: bool,
+    pub node_net: String,
+    pub points: Vec<PdnPoint>,
+    pub z_low_ohm: f64,
+    pub z_high_ohm: f64,
+    pub z_min_ohm: f64,
+    pub z_max_ohm: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PsrrPoint {
+    pub freq_hz: f64,
+    pub psrr_db: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PsrrResult {
+    pub supply_net: String,
+    pub output_net: String,
+    pub min_db_spec: f64,
+    pub points: Vec<PsrrPoint>,
+    pub min_psrr_db: f64,
+    pub f_min_psrr_hz: f64,
+    pub max_psrr_db: f64,
+    pub meets_spec: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -449,6 +478,8 @@ pub struct SimReport {
     pub sparams: Vec<SParamResult>,
     pub worst_case_corners: Vec<WorstCaseCornerResult>,
     pub pdn: Vec<PdnResult>,
+    pub impedances: Vec<ImpedanceResult>,
+    pub psrr: Vec<PsrrResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -2006,6 +2037,31 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     *points,
                 )?;
                 report.pdn.push(p);
+            }
+            AnalysisSpec::Impedance {
+                is_input,
+                node_net,
+                f_start,
+                f_stop,
+                points,
+            } => {
+                let z = crate::spice_ac::run_impedance_analysis(
+                    &netlist, &x_op, *is_input, node_net, *f_start, *f_stop, *points,
+                )?;
+                report.impedances.push(z);
+            }
+            AnalysisSpec::Psrr {
+                supply_net,
+                output_net,
+                min_db,
+                f_start,
+                f_stop,
+                points,
+            } => {
+                let p = crate::spice_ac::run_psrr_analysis(
+                    &netlist, &x_op, supply_net, output_net, *min_db, *f_start, *f_stop, *points,
+                )?;
+                report.psrr.push(p);
             }
         }
     }

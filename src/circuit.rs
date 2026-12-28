@@ -490,6 +490,23 @@ pub enum AnalysisSpec {
         f_stop: f64,
         points: usize,
     },
+    /// Small-signal input (`is_input=true`) or output (`is_input=false`) impedance sweep `Z(f)`.
+    Impedance {
+        is_input: bool,
+        node_net: String,
+        f_start: f64,
+        f_stop: f64,
+        points: usize,
+    },
+    /// Power Supply Rejection Ratio sweep `PSRR(f) = -20*log10(|V_out / V_supply|)`.
+    Psrr {
+        supply_net: String,
+        output_net: String,
+        min_db: f64,
+        f_start: f64,
+        f_stop: f64,
+        points: usize,
+    },
 }
 
 #[derive(Debug, Clone)]

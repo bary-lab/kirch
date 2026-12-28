@@ -1703,6 +1703,121 @@ impl Parser {
                         port2_net,
                     });
                 }
+                "zin" | "zout" => {
+                    let is_input = kw.eq_ignore_ascii_case("zin");
+                    let mut node_net = String::new();
+                    let mut f_start = 100.0_f64;
+                    let mut f_stop = 10_000_000.0_f64;
+                    let mut points = 40usize;
+                    loop {
+                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
+                            && let TokKind::Ident(k) = self.peek().kind.clone()
+                        {
+                            self.bump();
+                            self.expect_tok(&TokKind::Eq)?;
+                            let v = self.expect_eng()?;
+                            match k.to_ascii_lowercase().as_str() {
+                                "f_start" | "start" => f_start = v,
+                                "f_stop" | "stop" => f_stop = v,
+                                "points" | "pts" => points = v.round() as usize,
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
+                            match next_kw.to_ascii_lowercase().as_str() {
+                                "node" | "net" | "port" | "output" | "input" => {
+                                    self.bump();
+                                    let list = self.parse_name_list_parens()?;
+                                    if let Some(s) = list.first() {
+                                        node_net = s.clone();
+                                    }
+                                    continue;
+                                }
+                                "pts" | "points" => {
+                                    self.bump();
+                                    points = self.expect_eng()?.round() as usize;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    if node_net.is_empty() {
+                        return Err(format!("line {line}:{col}: {kw} requires node(NET)"));
+                    }
+                    sim.analyses.push(AnalysisSpec::Impedance {
+                        is_input,
+                        node_net,
+                        f_start,
+                        f_stop,
+                        points: points.clamp(4, 2000),
+                    });
+                }
+                "psrr" => {
+                    let mut supply_net = String::new();
+                    let mut output_net = String::new();
+                    let mut min_db = 40.0_f64;
+                    let mut f_start = 100.0_f64;
+                    let mut f_stop = 1_000_000.0_f64;
+                    let mut points = 40usize;
+                    loop {
+                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
+                            && let TokKind::Ident(k) = self.peek().kind.clone()
+                        {
+                            self.bump();
+                            self.expect_tok(&TokKind::Eq)?;
+                            let v = self.expect_eng()?;
+                            match k.to_ascii_lowercase().as_str() {
+                                "min_db" | "min" | "spec" => min_db = v,
+                                "f_start" | "start" => f_start = v,
+                                "f_stop" | "stop" => f_stop = v,
+                                "points" | "pts" => points = v.round() as usize,
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
+                            match next_kw.to_ascii_lowercase().as_str() {
+                                "supply" | "rail" | "in" | "input" => {
+                                    self.bump();
+                                    let list = self.parse_name_list_parens()?;
+                                    if let Some(s) = list.first() {
+                                        supply_net = s.clone();
+                                    }
+                                    continue;
+                                }
+                                "output" | "out" => {
+                                    self.bump();
+                                    let list = self.parse_name_list_parens()?;
+                                    if let Some(s) = list.first() {
+                                        output_net = s.clone();
+                                    }
+                                    continue;
+                                }
+                                "pts" | "points" => {
+                                    self.bump();
+                                    points = self.expect_eng()?.round() as usize;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    if supply_net.is_empty() || output_net.is_empty() {
+                        return Err(format!("line {line}:{col}: psrr requires supply(VCC) and output(VOUT)"));
+                    }
+                    sim.analyses.push(AnalysisSpec::Psrr {
+                        supply_net,
+                        output_net,
+                        min_db,
+                        f_start,
+                        f_stop,
+                        points: points.clamp(4, 2000),
+                    });
+                }
                 "assert" => {
                     let (mode, mline, mcol) = self.expect_atom()?;
                     match mode.to_ascii_lowercase().as_str() {

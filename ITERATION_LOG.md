@@ -399,3 +399,14 @@
   - `board { ... }` 新增 `corner_radius: <mm>` 与 `mounting_hole (x, y) drill=<mm> [pad=<mm>] [net=GND]`（兼容 NPTH 非金属化孔与 PTH 接地螺柱孔）。
   - 全链路贯通：RS-274X `Edge.Cuts.gm1` 合法 `G75*`/`G03*` 四角圆弧、Excellon `.drl` 钻孔表、PTH 铜层/阻焊开窗（钢网严格排除）、SA 布局/A* 路由器/缝合过孔/GND 铺铜与 `DRC-009` 禁布避让、`assembly_top/bot.svg` 圆角与安装孔十字、2D `pcb_top.png` 及 3D `.glb` 圆角板体挤压网格。
 - **验证状态**：**93/93** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,936 B (962.8 KB <= 985 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.16` — SPICE 小信号 `zin`/`zout`/`psrr` (`SIM-PSRR`) + ECAD-MCAD `board_outline.dxf` 与 KiCad 圆角/安装孔同步
+- **SPICE 小信号输入/输出阻抗与电源抑制比 (`src/spice_ac.rs`, `src/spice.rs`, `src/circuit.rs`, `src/dsl.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - 支持 `zin node(NET)` / `zout node(NET)` 小信号戴维南阻抗扫频（独立源置零，目标节点直连理想电压源自动开路以正确测得输入阻抗），RC 网络 DC 与 $f_c$ 处 $|Z_{\text{out}}|$（$R$、$R/\sqrt{2}$）及 $|Z_{\text{in}}|$ 解析误差 `< 0.5%`。
+  - 支持 `psrr supply(VCC) output(VOUT) [min_db=40]` 注入 `1 V AC` 纹波并计算 $\text{PSRR}(f) = -20\log_{10}|V_{\text{out}}/V_{\text{supply}}|$，RC 电源滤波器 $10f_c$ 处实测与 $20.0432\,\text{dB}$ 解析解误差 `< 0.5%`，低于 `min_db` 时触发 **`SIM-PSRR`** 诊断并输出结构化 `impedances` / `psrr` JSON。
+- **AutoCAD R12 `board_outline.dxf` 与 KiCad 圆角/安装孔同步 (`src/export.rs`, `src/wasm_api.rs`, `src/pipeline.rs`)**：
+  - 新增纯 Rust `generate_board_dxf`（随 `export_all_manufacturing` 写出 `board_outline.dxf`，同步暴露 `wasm_api::export_board_dxf`），按 AutoCAD R12 标准输出 `BOARD_OUTLINE`（`LINE` + 圆角 `ARC`）、`MOUNTING_HOLES`/`MOUNTING_PADS`（`CIRCLE`）、`COURTYARDS` 与 `KEEPOUTS` 分层实体。
+  - `generate_kicad_pcb` 同步输出 `corner_radius` 的 4 段 `gr_line` + 4 段 `gr_arc` 圆角外框与 `MountingHole` PTH/NPTH 封装，实现 KiCad / Gerber / DXF / 3D GLB / SVG 五视图几何 100% 一致。
+- **验证状态**：**95/95** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,002,496 B (979.0 KB <= 988 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

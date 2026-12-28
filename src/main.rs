@@ -899,7 +899,9 @@ fn run() -> Result<(), String> {
             if circuit.sim.analyses.iter().any(|a| {
                 matches!(
                     a,
-                    kirch::circuit::AnalysisSpec::Ac { .. } | kirch::circuit::AnalysisSpec::Pdn { .. }
+                    kirch::circuit::AnalysisSpec::Ac { .. }
+                        | kirch::circuit::AnalysisSpec::Pdn { .. }
+                        | kirch::circuit::AnalysisSpec::Psrr { .. }
                 )
             }) && let Ok(sim_r) = run_all_simulations(&circuit)
             {

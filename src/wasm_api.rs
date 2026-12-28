@@ -9,7 +9,8 @@ use crate::dfm::{analyze_dfm, dfm_to_json};
 use crate::diff::{diff_circuits, diff_to_json};
 use crate::dsl::parse_kirch;
 use crate::export::{
-    generate_assembly_svg, generate_ipc_d356, generate_spice_netlist, generate_touchstone_s2p,
+    generate_assembly_svg, generate_board_dxf, generate_ipc_d356, generate_spice_netlist,
+    generate_touchstone_s2p,
 };
 use crate::json::Json;
 use crate::kicad_sch::import_kicad_sch_to_dsl;
@@ -99,6 +100,13 @@ pub fn evaluate_dsl_json(dsl: &str, autofix: bool) -> Result<String, String> {
         ("dfm_summary", dfm_to_json(&analyze_dfm(&circuit, Some(&board), 10))),
     ]);
     Ok(out.to_pretty_string())
+}
+
+/// Export ECAD-MCAD AutoCAD R12 2D mechanical outline DXF (`board_outline.dxf`) in memory (WASM-safe).
+pub fn export_board_dxf(dsl: &str) -> Result<String, String> {
+    let circuit = parse_kirch(dsl)?;
+    let board = auto_place_pcb(&circuit, 0);
+    Ok(generate_board_dxf(&circuit, &board))
 }
 
 /// Convert a native KiCad `.kicad_sch` string into compilable `.kirch` DSL in memory (WASM-safe).
@@ -228,6 +236,8 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
                 AnalysisSpec::WorstCaseCorner { .. } => "corner",
                 AnalysisSpec::Stability { .. } => "stability",
                 AnalysisSpec::Pdn { .. } => "pdn",
+                AnalysisSpec::Impedance { is_input, .. } => if *is_input { "zin" } else { "zout" },
+                AnalysisSpec::Psrr { .. } => "psrr",
             };
             Json::str_val(tag)
         })
