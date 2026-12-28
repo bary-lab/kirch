@@ -511,6 +511,24 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         })
         .collect();
 
+    let stubs: Vec<Json> = si
+        .stubs
+        .iter()
+        .map(|s| {
+            Json::obj(vec![
+                ("net", Json::str_val(&s.net_name)),
+                ("kind", Json::str_val(&s.kind)),
+                ("layer", Json::str_val(&s.layer)),
+                ("length_mm", j_r3(s.length_mm)),
+                ("eps_eff", j_r3(s.eps_eff)),
+                ("f_null_ghz", j_r3(s.f_null_ghz)),
+                ("x_mm", j_r2(s.x_mm)),
+                ("y_mm", j_r2(s.y_mm)),
+                ("exceeds_limit", Json::Bool(s.exceeds_limit)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("stackup", stackup),
         ("controlled_nets", Json::Array(nets)),
@@ -520,6 +538,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         ("ir_drop", Json::Array(ir_drop)),
         ("post_route_si", Json::Array(post_route_si)),
         ("bus_skew", Json::Array(bus_skew)),
+        ("stubs", Json::Array(stubs)),
     ])
 }
 

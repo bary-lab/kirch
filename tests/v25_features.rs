@@ -4558,3 +4558,287 @@ fn test_v2524_thermal_vias_drc_zero_and_2d_pde_temp_drop() {
     kirch::export::validate_excellon_syntax(&drl).expect("valid drl with thermal vias");
     assert!(drl.lines().filter(|l| l.starts_with('X')).count() >= b_on.vias.len());
 }
+
+#[test]
+fn test_v2525_high_speed_trace_and_via_stub_resonance_si_stub_and_examples_clean() {
+    // 1. Exact 10.0 mm dangling FR-4 microstrip stub -> f_null = c / (4 * L * sqrt(eps_eff)) < 1% error
+    let dsl = r#"
+        board "Stub Audit Board" {
+            size: 60mm x 40mm
+            layers: 2
+            thickness: 1.6mm
+            er: 4.5
+            copper_oz: 1.0
+        }
+        parts {
+            R1: res_0603 = 50 @ (15mm, 20mm, 0deg)
+            R2: res_0603 = 50 @ (45mm, 20mm, 0deg)
+        }
+        nets {
+            SIG { R1.2, R2.1 } @impedance(50ohm)
+            GND { R1.1, R2.2 } @pour
+        }
+    "#;
+    let c = parse_kirch(dsl).expect("parse stub board");
+    let mut board = auto_place_pcb(&c, 0);
+    let sig_idx = c.nets.iter().position(|n| n.name == "SIG").expect("SIG");
+    let sig_pads: Vec<(f64, f64)> = board
+        .pads
+        .iter()
+        .filter(|p| p.net_idx == Some(sig_idx))
+        .map(|p| (p.x, p.y))
+        .collect();
+    assert_eq!(sig_pads.len(), 2);
+    let (p0, p1) = (sig_pads[0], sig_pads[1]);
+    let mx = 0.5 * (p0.0 + p1.0);
+    let my = 0.5 * (p0.1 + p1.1);
+
+    // Main trace + 10.0 mm perpendicular dangling stub
+    board.traces.push(TraceSegment {
+        net_idx: sig_idx,
+        layer: CopperLayer::FCu,
+        x0: p0.0,
+        y0: p0.1,
+        x1: p1.0,
+        y1: p1.1,
+        width: 0.25,
+    });
+    board.traces.push(TraceSegment {
+        net_idx: sig_idx,
+        layer: CopperLayer::FCu,
+        x0: mx,
+        y0: my,
+        x1: mx,
+        y1: my - 10.0,
+        width: 0.25,
+    });
+
+    let ev_stub = evaluate_hardware(&c, &mut board, false);
+    let st = ev_stub
+        .si
+        .stubs
+        .iter()
+        .find(|s| s.net_name == "SIG" && s.kind == "trace_stub")
+        .expect("expected trace_stub on SIG");
+    assert!(
+        ((st.length_mm - 10.0) / 10.0).abs() < 0.01,
+        "expected 10.0mm stub, got {:.4}mm",
+        st.length_mm
+    );
+    let expected_f_null = 299.792458 / (4.0 * 10.0 * st.eps_eff.sqrt());
+    assert!(
+        ((st.f_null_ghz - expected_f_null) / expected_f_null).abs() < 0.01,
+        "f_null={:.4}GHz vs exact {:.4}GHz (eps_eff={:.3})",
+        st.f_null_ghz,
+        expected_f_null,
+        st.eps_eff
+    );
+    assert!(st.exceeds_limit && st.f_null_ghz < 5.0);
+    assert!(
+        ev_stub.si_diags.iter().any(|d| d.code == "SI-STUB"),
+        "expected SI-STUB warning, got {:?}",
+        ev_stub.si_diags
+    );
+
+    // Trim dangling stub -> 0 stubs & SI-STUB clears
+    board.traces.pop();
+    let ev_clean = evaluate_hardware(&c, &mut board, false);
+    assert!(ev_clean.si.stubs.is_empty(), "trimmed board should have 0 stubs: {:?}", ev_clean.si.stubs);
+    assert!(!ev_clean.si_diags.iter().any(|d| d.code == "SI-STUB"));
+
+    // 2. 4-layer multilayer via barrel stub: F.Cu (z=0.0) -> In1.Cu (z=0.20mm) on 1.6mm board => 1.40mm barrel stub
+    let dsl4 = r#"
+        board "4L Via Stub" {
+            size: 60mm x 40mm
+            layers: 4
+            thickness: 1.6mm
+            er: 4.5
+        }
+        parts {
+            R1: res_0603 = 50 @ (15mm, 20mm, 0deg)
+            R2: res_0603 = 50 @ (45mm, 20mm, 0deg)
+        }
+        nets {
+            CLK { R1.2, R2.1 } @impedance(50ohm)
+            GND { R1.1, R2.2 } @pour
+        }
+    "#;
+    let c4 = parse_kirch(dsl4).expect("parse 4L");
+    let mut b4 = auto_place_pcb(&c4, 0);
+    let clk_idx = c4.nets.iter().position(|n| n.name == "CLK").expect("CLK");
+    let cp: Vec<(f64, f64)> = b4.pads.iter().filter(|p| p.net_idx == Some(clk_idx)).map(|p| (p.x, p.y)).collect();
+    let vx = 0.5 * (cp[0].0 + cp[1].0);
+    let vy = cp[0].1;
+    b4.traces.push(TraceSegment { net_idx: clk_idx, layer: CopperLayer::FCu, x0: cp[0].0, y0: cp[0].1, x1: vx, y1: vy, width: 0.25 });
+    b4.traces.push(TraceSegment { net_idx: clk_idx, layer: CopperLayer::In1Cu, x0: vx, y0: vy, x1: cp[1].0, y1: cp[1].1, width: 0.25 });
+    b4.vias.push(kirch::pcb::Via { net_idx: clk_idx, x: vx, y: vy, drill: 0.3, size: 0.6 });
+    let ev4 = evaluate_hardware(&c4, &mut b4, false);
+    let vs = ev4
+        .si
+        .stubs
+        .iter()
+        .find(|s| s.net_name == "CLK" && s.kind == "via_stub")
+        .expect("expected via_stub on 4L CLK");
+    assert!(((vs.length_mm - 1.40) / 1.40).abs() < 0.01, "expected 1.40mm via stub, got {:.3}mm", vs.length_mm);
+    let expected_vf = 299.792458 / (4.0 * 1.40 * 4.5_f64.sqrt());
+    assert!(((vs.f_null_ghz - expected_vf) / expected_vf).abs() < 0.01);
+    assert!(vs.exceeds_limit);
+    assert!(
+        ev4.si_diags.iter().any(|d| d.code == "SI-STUB" && d.message.contains("backdrill")),
+        "expected SI-STUB backdrill warning, got {:?}",
+        ev4.si_diags
+    );
+
+    // Verify `signal_integrity.stubs` is exposed in JSON
+    let si_j = kirch::pipeline::si_to_json(&ev4.si);
+    assert!(matches!(si_j.get("stubs"), Some(Json::Array(a)) if !a.is_empty()));
+
+    // 3. All 5 built-in example boards must produce 0 SI-STUB false alarms
+    for ex in [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ] {
+        let src = fs::read_to_string(ex).expect("read example");
+        let ce = parse_kirch(&src).expect("parse example");
+        let mut be = auto_place_pcb(&ce, 0);
+        route_pcb(&ce, &mut be, 6);
+        let eve = evaluate_hardware(&ce, &mut be, false);
+        assert!(
+            !eve.si_diags.iter().any(|d| d.code == "SI-STUB"),
+            "example {ex} triggered unexpected SI-STUB: {:?}",
+            eve.si_diags
+        );
+    }
+}
+
+#[test]
+fn test_v2525_efficiency_mosfet_bjt_ldo_energy_conservation_and_html_badge() {
+    // 1. LDO linear regulator: Pin == Pout + P_LDO (< 1% energy conservation error) + HTML5 badge
+    let ldo_dsl = r#"
+        board "LDO Efficiency" { size: 42mm x 28mm }
+        parts {
+            U1: ldo_sot223 = 3.3V
+            RL: res_0805 = 33
+        }
+        nets {
+            VIN  { U1.IN }
+            VOUT { U1.OUT, RL.1 }
+            GND  { U1.GND, RL.2 } @pour
+        }
+        sim {
+            supply VIN = dc(5V)
+            op
+            efficiency input(V_VIN) load(RL) min_eff=60
+        }
+    "#;
+    let c_ldo = parse_kirch(ldo_dsl).expect("parse ldo eff");
+    let sim_ldo = run_all_simulations(&c_ldo).expect("sim ldo eff");
+    let eff_ldo = &sim_ldo.efficiency[0];
+    let loss_sum_ldo: f64 = eff_ldo.losses.iter().map(|l| l.power_w).sum();
+    assert!(
+        eff_ldo.losses.iter().any(|l| l.designator == "U1" && l.power_w > 0.1),
+        "expected U1 LDO pass loss in waterfall: {:?}",
+        eff_ldo.losses
+    );
+    let err_ldo = ((eff_ldo.p_out_w + loss_sum_ldo - eff_ldo.p_in_w) / eff_ldo.p_in_w).abs();
+    assert!(
+        err_ldo < 0.01,
+        "LDO energy conservation err={:.4}% (Pin={:.4}W, Pout={:.4}W, Ploss_sum={:.4}W)",
+        err_ldo * 100.0,
+        eff_ldo.p_in_w,
+        eff_ldo.p_out_w,
+        loss_sum_ldo
+    );
+    // Exact LDO efficiency accounting for AMS1117 5mA quiescent current: (3.3*0.100)/(5.0*0.105) ≈ 62.86%
+    assert!((eff_ldo.efficiency_pct - 62.8).abs() < 0.8, "expected ~62.8% LDO eff (with Iq=5mA), got {:.2}%", eff_ldo.efficiency_pct);
+
+    // Verify HTML5 viewer renders compact efficiency & loss badge cleanly
+    let sch = kirch::schematic::layout_schematic(&c_ldo);
+    let mut b_ldo = auto_place_pcb(&c_ldo, 0);
+    route_pcb(&c_ldo, &mut b_ldo, 4);
+    let ev_ldo = evaluate_hardware(&c_ldo, &mut b_ldo, false);
+    let html = kirch::html_viewer::generate_html_viewer(&c_ldo, &sch, &b_ldo, &sim_ldo, &ev_ldo);
+    assert!(html.contains("\"efficiency\"") && html.contains("Eff:") && html.contains("Loss:"));
+
+    // 2. MOSFET switching/pass stage transient efficiency + exact energy conservation (< 1%)
+    let mos_dsl = r#"
+        board "MOSFET Efficiency" { size: 40mm x 28mm }
+        parts {
+            Q1: nmos_sot23 (vth=1.5, kp=2.0)
+            RL: res_0805 = 20
+        }
+        nets {
+            VIN  { Q1.D }
+            VG   { Q1.G }
+            VOUT { Q1.S, RL.1 }
+            GND  { RL.2 } @pour
+        }
+        sim {
+            supply VIN = dc(10V)
+            supply VG  = dc(8V)
+            op
+            tran 0s..100us step 5us probe(VOUT)
+            efficiency input(V_VIN) load(RL) min_eff=40 window_pct=40
+        }
+    "#;
+    let c_mos = parse_kirch(mos_dsl).expect("parse mos eff");
+    let sim_mos = run_all_simulations(&c_mos).expect("sim mos eff");
+    let eff_mos = &sim_mos.efficiency[0];
+    let loss_sum_mos: f64 = eff_mos.losses.iter().map(|l| l.power_w).sum();
+    assert!(
+        eff_mos.losses.iter().any(|l| l.designator == "Q1" && l.power_w > 0.05),
+        "expected Q1 MOSFET dissipation in waterfall: {:?}",
+        eff_mos.losses
+    );
+    let err_mos = ((eff_mos.p_out_w + loss_sum_mos - eff_mos.p_in_w) / eff_mos.p_in_w).abs();
+    assert!(
+        err_mos < 0.01,
+        "MOSFET energy conservation err={:.4}% (Pin={:.4}W, Pout={:.4}W, Ploss_sum={:.4}W)",
+        err_mos * 100.0,
+        eff_mos.p_in_w,
+        eff_mos.p_out_w,
+        loss_sum_mos
+    );
+
+    // 3. BJT series pass stage: Q1 collector-emitter + base-emitter loss included in waterfall
+    let bjt_dsl = r#"
+        board "BJT Efficiency" { size: 40mm x 28mm }
+        parts {
+            Q1: npn_sot23
+            RB: res_0603 = 2.2k
+            RL: res_0805 = 100
+        }
+        nets {
+            VIN  { Q1.C, RB.1 }
+            VB   { RB.2, Q1.B }
+            VOUT { Q1.E, RL.1 }
+            GND  { RL.2 } @pour
+        }
+        sim {
+            supply VIN = dc(10V)
+            op
+            efficiency input(V_VIN) load(RL) min_eff=50
+        }
+    "#;
+    let c_bjt = parse_kirch(bjt_dsl).expect("parse bjt eff");
+    let sim_bjt = run_all_simulations(&c_bjt).expect("sim bjt eff");
+    let eff_bjt = &sim_bjt.efficiency[0];
+    let loss_sum_bjt: f64 = eff_bjt.losses.iter().map(|l| l.power_w).sum();
+    assert!(
+        eff_bjt.losses.iter().any(|l| l.designator == "Q1" && l.power_w > 0.01),
+        "expected Q1 BJT dissipation in waterfall: {:?}",
+        eff_bjt.losses
+    );
+    let err_bjt = ((eff_bjt.p_out_w + loss_sum_bjt - eff_bjt.p_in_w) / eff_bjt.p_in_w).abs();
+    assert!(
+        err_bjt < 0.01,
+        "BJT energy conservation err={:.4}% (Pin={:.4}W, Pout={:.4}W, Ploss_sum={:.4}W)",
+        err_bjt * 100.0,
+        eff_bjt.p_in_w,
+        eff_bjt.p_out_w,
+        loss_sum_bjt
+    );
+}

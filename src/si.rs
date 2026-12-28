@@ -333,6 +333,19 @@ pub struct BusSkewReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct StubAuditReport {
+    pub net_name: String,
+    pub kind: String,
+    pub layer: String,
+    pub length_mm: f64,
+    pub eps_eff: f64,
+    pub f_null_ghz: f64,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub exceeds_limit: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct SignalIntegrityReport {
     pub stackup: StackupSummary,
     pub nets: Vec<NetImpedanceReport>,
@@ -342,6 +355,14 @@ pub struct SignalIntegrityReport {
     pub ir_drop: Vec<IrDropReport>,
     pub post_route_si: Vec<PostRouteSiReport>,
     pub bus_skew: Vec<BusSkewReport>,
+    pub stubs: Vec<StubAuditReport>,
+}
+
+/// Quarter-wave stub resonance notch frequency in GHz: `f_null = c / (4 * L_mm * sqrt(eps_eff))`.
+pub fn quarter_wave_null_ghz(stub_length_mm: f64, eps_eff: f64) -> f64 {
+    const C_MM_GHZ: f64 = 299.792458;
+    let l = stub_length_mm.max(1e-4);
+    C_MM_GHZ / (4.0 * l * eps_eff.max(1.0).sqrt())
 }
 
 /// Copper trace DC resistance (`Ohms`) with temperature coefficient (`rho_20C = 1.724e-8 Ohm*m`, `alpha = 0.00393 /K`).
@@ -619,6 +640,8 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
         });
     }
 
+    let stubs = analyze_stubs(circuit, board, h, t, er);
+
     SignalIntegrityReport {
         stackup,
         nets: net_reports,
@@ -628,7 +651,379 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
         ir_drop: Vec::new(),
         post_route_si,
         bus_skew,
+        stubs,
     }
+}
+
+/// Detect dangling trace stubs, high-speed T-branch stubs, and multilayer via barrel stubs,
+/// computing quarter-wave notch frequency `f_null = c / (4 * L * sqrt(eps_eff))`.
+#[inline(never)]
+fn analyze_stubs(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    h_mm: f64,
+    t_mm: f64,
+    er: f64,
+) -> Vec<StubAuditReport> {
+    let bspec = &circuit.board;
+    let mut is_hs = vec![false; circuit.nets.len()];
+    for (ni, net) in circuit.nets.iter().enumerate() {
+        if matches!(net.class, NetClass::DiffPair { .. }) || net.target_impedance_ohm.is_some() {
+            is_hs[ni] = true;
+        }
+    }
+    for grp in &bspec.length_match_groups {
+        for name in &grp.nets {
+            if let Some((ni, _)) = circuit.find_net(name) {
+                is_hs[ni] = true;
+            }
+        }
+    }
+    for tl in &circuit.sim.tline_nets {
+        if let Some((ni, _)) = circuit.find_net(&tl.net_name) {
+            is_hs[ni] = true;
+        }
+    }
+
+    let layer_id = |l: CopperLayer| -> u8 {
+        match l {
+            CopperLayer::FCu => 0,
+            CopperLayer::In1Cu => 1,
+            CopperLayer::In2Cu => 2,
+            CopperLayer::BCu => 3,
+        }
+    };
+    let layer_name = |lid: u8| -> &'static str {
+        match lid {
+            0 => "F.Cu",
+            1 => "In1.Cu",
+            2 => "In2.Cu",
+            _ => "B.Cu",
+        }
+    };
+    let layer_z = |lid: u8| -> f64 {
+        match lid {
+            0 => 0.0,
+            1 => h_mm,
+            2 => (bspec.thickness_mm - h_mm).max(h_mm),
+            _ => bspec.thickness_mm,
+        }
+    };
+
+    let mut out = Vec::new();
+
+    // 1. Per-net trace graph for dangling trace stubs & high-speed T-branch stubs
+    for (ni, net) in circuit.nets.iter().enumerate() {
+        if net.is_ground {
+            continue;
+        }
+        let mut raw_segs: Vec<(f64, f64, f64, f64, f64, u8)> = Vec::new();
+        for tr in &board.traces {
+            if tr.net_idx == ni && tr.length() > 1e-4 {
+                raw_segs.push((tr.x0, tr.y0, tr.x1, tr.y1, tr.width, layer_id(tr.layer)));
+            }
+        }
+        if raw_segs.is_empty() {
+            continue;
+        }
+
+        // Split any segment where another same-layer segment endpoint T-junctions onto its interior
+        let mut segs: Vec<(f64, f64, f64, f64, f64, u8)> = Vec::with_capacity(raw_segs.len() + 4);
+        for (i, &(x0, y0, x1, y1, w, lid)) in raw_segs.iter().enumerate() {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let len = dx.hypot(dy);
+            let mut splits: Vec<f64> = Vec::new();
+            for (j, &(ox0, oy0, ox1, oy1, _, olid)) in raw_segs.iter().enumerate() {
+                if i == j || olid != lid {
+                    continue;
+                }
+                for (px, py) in [(ox0, oy0), (ox1, oy1)] {
+                    let u = ((px - x0) * dx + (py - y0) * dy) / (len * len);
+                    if u * len > 0.05 && (1.0 - u) * len > 0.05 {
+                        let d = (px - (x0 + u * dx)).hypot(py - (y0 + u * dy));
+                        if d < 0.06 && !splits.iter().any(|&s| (s - u).abs() * len < 0.05) {
+                            splits.push(u);
+                        }
+                    }
+                }
+            }
+            if splits.is_empty() {
+                segs.push((x0, y0, x1, y1, w, lid));
+            } else {
+                crate::math::compact_sort_by(&mut splits, |a, b| {
+                    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut prev = 0.0_f64;
+                for u in splits {
+                    segs.push((x0 + prev * dx, y0 + prev * dy, x0 + u * dx, y0 + u * dy, w, lid));
+                    prev = u;
+                }
+                segs.push((x0 + prev * dx, y0 + prev * dy, x1, y1, w, lid));
+            }
+        }
+
+        // Build spatial vertex list (x, y, layer_id) and flat undirected edge list (u, v, len, w, lid)
+        let mut verts: Vec<(f64, f64, u8)> = Vec::new();
+        let mut edges: Vec<(usize, usize, f64, f64, u8)> = Vec::new();
+        let find_or_add = |x: f64, y: f64, lid: u8, verts: &mut Vec<(f64, f64, u8)>| -> usize {
+            if let Some(idx) = verts
+                .iter()
+                .position(|&(vx, vy, vl)| vl == lid && (vx - x).hypot(vy - y) < 0.08)
+            {
+                idx
+            } else {
+                verts.push((x, y, lid));
+                verts.len() - 1
+            }
+        };
+        for &(x0, y0, x1, y1, w, lid) in &segs {
+            let u = find_or_add(x0, y0, lid, &mut verts);
+            let v = find_or_add(x1, y1, lid, &mut verts);
+            if u != v {
+                edges.push((u, v, (x1 - x0).hypot(y1 - y0), w, lid));
+            }
+        }
+
+        // Link vertices across layers at vias of this net
+        for via in &board.vias {
+            if via.net_idx != ni {
+                continue;
+            }
+            let mut near: Vec<usize> = Vec::new();
+            for (vi, &(vx, vy, _)) in verts.iter().enumerate() {
+                if (vx - via.x).hypot(vy - via.y) < 0.18 {
+                    near.push(vi);
+                }
+            }
+            for a in 0..near.len() {
+                for b in (a + 1)..near.len() {
+                    let (u, v) = (near[a], near[b]);
+                    if !edges.iter().any(|e| (e.0 == u && e.1 == v) || (e.0 == v && e.1 == u)) {
+                        edges.push((u, v, 0.0, 0.0, 255));
+                    }
+                }
+            }
+        }
+
+        let mut deg = vec![0usize; verts.len()];
+        for &(u, v, _, _, _) in &edges {
+            deg[u] += 1;
+            deg[v] += 1;
+        }
+        let next_from = |node: usize, prev: usize, edges: &[(usize, usize, f64, f64, u8)]| -> Option<(usize, f64, f64, u8)> {
+            for &(u, v, l, w, lid) in edges {
+                if u == node && v != prev {
+                    return Some((v, l, w, lid));
+                }
+                if v == node && u != prev {
+                    return Some((u, l, w, lid));
+                }
+            }
+            None
+        };
+
+        // Identify vertices anchored to pads of this net
+        let mut has_pad = vec![false; verts.len()];
+        for pad in &board.pads {
+            if pad.net_idx != Some(ni) {
+                continue;
+            }
+            let reach = 0.5 * pad.w.max(pad.h) + 0.18;
+            for (vi, &(vx, vy, vl)) in verts.iter().enumerate() {
+                let layer_ok = pad.is_through_hole()
+                    || (!pad.on_bottom && vl == 0)
+                    || (pad.on_bottom && vl == 3);
+                if layer_ok && (vx - pad.x).hypot(vy - pad.y) <= reach {
+                    has_pad[vi] = true;
+                }
+            }
+        }
+
+        let hs = is_hs[ni];
+        let eff_for = |w: f64, lid: u8| -> f64 {
+            if lid == 1 || lid == 2 {
+                er
+            } else {
+                microstrip_z0(w.max(0.05), h_mm, t_mm, er).er_eff
+            }
+        };
+
+        // 1a. Dangling unterminated copper ends (`deg == 1 && !has_pad`)
+        for start in 0..verts.len() {
+            if deg[start] != 1 || has_pad[start] {
+                continue;
+            }
+            let Some((mut cur, mut total_l, mut dom_w, mut dom_lid)) = next_from(start, usize::MAX, &edges) else {
+                continue;
+            };
+            let mut prev = start;
+            let mut steps = 0usize;
+            while deg[cur] == 2 && !has_pad[cur] && steps < verts.len() {
+                let Some((nb, el, ew, elid)) = next_from(cur, prev, &edges) else {
+                    break;
+                };
+                if elid == 255 {
+                    break;
+                }
+                total_l += el;
+                if ew > 0.0 {
+                    dom_w = ew;
+                    dom_lid = elid;
+                }
+                prev = cur;
+                cur = nb;
+                steps += 1;
+            }
+            if total_l >= 0.25 {
+                let lid = if dom_lid <= 3 { dom_lid } else { verts[start].2 };
+                let eps = eff_for(dom_w.max(net.trace_width(&bspec.rules)), lid);
+                let f_null = quarter_wave_null_ghz(total_l, eps);
+                let exceeds = total_l > 1.0 || (hs && f_null < 5.0);
+                out.push(StubAuditReport {
+                    net_name: net.name.clone(),
+                    kind: "trace_stub".to_string(),
+                    layer: layer_name(lid).to_string(),
+                    length_mm: total_l,
+                    eps_eff: eps,
+                    f_null_ghz: f_null,
+                    x_mm: verts[start].0,
+                    y_mm: verts[start].1,
+                    exceeds_limit: exceeds,
+                });
+            }
+        }
+
+        // 1b. High-speed T-branch stubs (deg >= 3 junction on a high-speed net with 3+ leaf branches)
+        if hs {
+            for j in 0..verts.len() {
+                if deg[j] < 3 {
+                    continue;
+                }
+                let mut leaf_branches: Vec<(f64, f64, u8, f64, f64)> = Vec::new();
+                for &(eu, ev, l0, w0, lid0) in &edges {
+                    if lid0 == 255 || (eu != j && ev != j) {
+                        continue;
+                    }
+                    let mut prev = j;
+                    let mut cur = if eu == j { ev } else { eu };
+                    let mut len_sum = l0;
+                    let mut dom_w = w0;
+                    let mut dom_lid = lid0;
+                    let mut steps = 0usize;
+                    while deg[cur] == 2 && !has_pad[cur] && steps < verts.len() {
+                        let Some((nb, el, ew, elid)) = next_from(cur, prev, &edges) else {
+                            break;
+                        };
+                        if elid == 255 {
+                            break;
+                        }
+                        len_sum += el;
+                        if ew > 0.0 {
+                            dom_w = ew;
+                            dom_lid = elid;
+                        }
+                        prev = cur;
+                        cur = nb;
+                        steps += 1;
+                    }
+                    if deg[cur] == 1 && has_pad[cur] {
+                        leaf_branches.push((len_sum, dom_w, dom_lid, verts[cur].0, verts[cur].1));
+                    }
+                }
+                if leaf_branches.len() >= 3 {
+                    crate::math::compact_sort_by(&mut leaf_branches, |a, b| {
+                        a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    // Shortest branch(es) beyond the 2 main trunk branches are T-branch stubs
+                    let n_stubs = leaf_branches.len() - 2;
+                    for &(sl, sw, slid, sx, sy) in leaf_branches.iter().take(n_stubs) {
+                        if sl >= 0.5 {
+                            let eps = eff_for(sw.max(net.trace_width(&bspec.rules)), slid);
+                            let f_null = quarter_wave_null_ghz(sl, eps);
+                            let exceeds = sl > 1.0 || f_null < 5.0;
+                            out.push(StubAuditReport {
+                                net_name: net.name.clone(),
+                                kind: "t_branch".to_string(),
+                                layer: layer_name(slid).to_string(),
+                                length_mm: sl,
+                                eps_eff: eps,
+                                f_null_ghz: f_null,
+                                x_mm: sx,
+                                y_mm: sy,
+                                exceeds_limit: exceeds,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Multilayer via barrel stub audit (`layers >= 4`)
+    if bspec.layers >= 4 {
+        for via in &board.vias {
+            if via.net_idx >= circuit.nets.len() || circuit.nets[via.net_idx].is_ground {
+                continue;
+            }
+            let mut layer_mask = 0u8;
+            for tr in &board.traces {
+                if tr.net_idx != via.net_idx {
+                    continue;
+                }
+                if (tr.x0 - via.x).hypot(tr.y0 - via.y) < 0.18
+                    || (tr.x1 - via.x).hypot(tr.y1 - via.y) < 0.18
+                {
+                    layer_mask |= 1u8 << layer_id(tr.layer);
+                }
+            }
+            for pad in &board.pads {
+                if pad.net_idx == Some(via.net_idx)
+                    && !pad.is_through_hole()
+                    && (pad.x - via.x).hypot(pad.y - via.y) < 0.5 * pad.w.max(pad.h) + 0.18
+                {
+                    layer_mask |= 1u8 << if pad.on_bottom { 3 } else { 0 };
+                }
+            }
+            if layer_mask.count_ones() < 2 {
+                continue;
+            }
+            let mut z_min = bspec.thickness_mm;
+            let mut z_max = 0.0_f64;
+            for lid in 0..4u8 {
+                if (layer_mask & (1u8 << lid)) != 0 {
+                    let z = layer_z(lid);
+                    z_min = z_min.min(z);
+                    z_max = z_max.max(z);
+                }
+            }
+            let stub_mm = z_min.max((bspec.thickness_mm - z_max).max(0.0));
+            if stub_mm >= 0.25 {
+                let f_null = quarter_wave_null_ghz(stub_mm, er);
+                let hs = is_hs[via.net_idx];
+                let exceeds = hs && (stub_mm > 1.0 || f_null < 5.0);
+                out.push(StubAuditReport {
+                    net_name: circuit.nets[via.net_idx].name.clone(),
+                    kind: "via_stub".to_string(),
+                    layer: "via".to_string(),
+                    length_mm: stub_mm,
+                    eps_eff: er,
+                    f_null_ghz: f_null,
+                    x_mm: via.x,
+                    y_mm: via.y,
+                    exceeds_limit: exceeds,
+                });
+            }
+        }
+    }
+
+    crate::math::compact_sort_by(&mut out, |a, b| {
+        b.exceeds_limit
+            .cmp(&a.exceeds_limit)
+            .then_with(|| b.length_mm.partial_cmp(&a.length_mm).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    out.truncate(16);
+    out
 }
 
 /// Detect same-layer parallel trace runs across distinct non-ground nets (excluding intra-pair diff pairs)

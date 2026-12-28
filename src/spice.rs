@@ -1879,6 +1879,42 @@ fn run_efficiency_analysis(
                     let (g, _) = vswitch_eval(vc, *r_on, *r_off, *v_th, *v_hyst);
                     part_p.push((name.clone(), g * vs * vs));
                 }
+                SpiceElem::Mosfet { name, is_nmos, n_d, n_g, n_s, vth, kp, lambda, .. } => {
+                    let sign = if *is_nmos { 1.0 } else { -1.0 };
+                    let vds_raw = sign * (node_v(x, *n_d) - node_v(x, *n_s));
+                    let (nd, ns) = if vds_raw >= 0.0 { (*n_d, *n_s) } else { (*n_s, *n_d) };
+                    let vgs = sign * (node_v(x, *n_g) - node_v(x, ns));
+                    let vds = sign * (node_v(x, nd) - node_v(x, ns));
+                    let vov = vgs - vth.abs();
+                    let id_mag = if vov <= 0.0 {
+                        GMIN_DEFAULT * vds
+                    } else if vds < vov {
+                        *kp * (vov * vds - 0.5 * vds * vds) * (1.0 + *lambda * vds)
+                    } else {
+                        0.5 * *kp * vov * vov * (1.0 + *lambda * vds)
+                    };
+                    part_p.push((name.clone(), (id_mag * vds).abs()));
+                }
+                SpiceElem::Bjt { name, is_npn, n_c, n_b, n_e, is, bf, br, .. } => {
+                    let sign = if *is_npn { 1.0 } else { -1.0 };
+                    let vbe = sign * (node_v(x, *n_b) - node_v(x, *n_e));
+                    let vbc = sign * (node_v(x, *n_b) - node_v(x, *n_c));
+                    let vce = sign * (node_v(x, *n_c) - node_v(x, *n_e));
+                    let ifwd = *is * ((vbe / vt).clamp(-80.0, 40.0).exp() - 1.0);
+                    let irev = *is * ((vbc / vt).clamp(-80.0, 40.0).exp() - 1.0);
+                    let ic = ifwd - irev * (1.0 + 1.0 / *br);
+                    let ib = ifwd / *bf + irev / *br;
+                    part_p.push((name.clone(), (vce * ic + vbe * ib).abs()));
+                }
+                SpiceElem::Ldo { name, n_in, n_out, n_gnd, n_en, v_ref, v_drop, iq, r_out, .. } => {
+                    let v_in = node_v(x, *n_in) - node_v(x, *n_gnd);
+                    let v_out = node_v(x, *n_out) - node_v(x, *n_gnd);
+                    let v_en = n_en.map(|ne| node_v(x, ne) - node_v(x, *n_gnd));
+                    let (v_reg, _, _) = ldo_reg_eval(v_in, v_en, *v_ref, *v_drop);
+                    let i_out = (v_reg - v_out) / r_out.max(0.01);
+                    let i_q = *iq * (v_in / 0.5).clamp(-20.0, 20.0).tanh();
+                    part_p.push((name.clone(), ((v_in - v_out) * i_out + v_in * i_q).abs()));
+                }
                 _ => {}
             }
         }

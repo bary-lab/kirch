@@ -506,3 +506,14 @@
   - `board { ... }` 新增 `thermal_vias: true`（`--autofix` 对 `>= 0.25W` 或热点 `> 85°C` 器件亦可自动布置），围绕发热器件安全放置 `0.30/0.60 mm` GND 散热过孔阵列（全套 DRC 校验，0 违例，同步落盘 Gerber/Excellon/KiCad/2D/3D/HTML5）。
   - `solve_board_thermal_map` 引入过孔高斯热扩散增强 + 对称调和面导热有限体积格式，在保持全局能量守恒误差 `< 1.0%` 的前提下，开启 `thermal_vias` 使 2W 双电阻热点板峰值温度显著下降 **`> 3°C`**！
 - **验证状态**：**114/114** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,296 B (962.2 KB <= 975 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.25` — 高速走线分支/通孔残桩 $\lambda/4$ 谐振审计 (`SI-STUB`) + MOSFET/BJT/LDO 全器件能量闭环损耗瀑布
+- **高速走线残桩与 4 层板通孔背钻四分之一波长谐振审计 (`src/si.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - 在 `analyze_stubs` 中构建每条非地网络的空间走线图（含 T 型交点自动劈分与跨层过孔连通），自动检测未端接悬空铜线（`trace_stub`）、高速网多分支短桩（`t_branch`）及 4 层板局部层切换未用铜筒残桩（`via_stub`），精确计算 $f_{\text{null}} = \frac{c}{4 L\sqrt{\varepsilon_{\text{eff}}}}$ 并结构化输出至 `signal_integrity.stubs` JSON；超标时精准触发 **`SI-STUB`** 建议修剪/菊花链布线或背钻。
+  - **解析验证**：`10.0 mm` FR-4 微带悬空残桩与 4 层板 `F.Cu→In1.Cu` `1.40 mm` 通孔残桩的桩长及 $f_{\text{null}}$ 相对闭式解析式误差均 **`< 1.0%`**，修剪后告警清零，且全部 5 个内置示例板 0 误报。
+- **MOSFET / BJT / LDO 瞬时开关与导通损耗全器件能量闭环 (`src/spice.rs`, `src/html_viewer.rs`)**：
+  - `run_efficiency_analysis` 补齐 Shichman-Hodges MOSFET ($V_{DS}I_D$)、Ebers-Moll BJT ($V_{CE}I_C+V_{BE}I_B$) 与含静态电流 $I_q$ 的 LDO ($(V_{\text{in}}-V_{\text{out}})I_{\text{out}} + V_{\text{in}}I_q$) 瞬时功率梯形积分；LDO、MOSFET 与 BJT 电路均验证全器件能量守恒 $P_{\text{out}} + \sum P_{\text{loss},i} \approx P_{\text{in}}$（误差 `< 1%`）。
+  - `board_viewer.html` 侧边栏同步展示紧凑 `Eff` / `Loss` 效率与损耗瀑布徽章及 `SI-STUB` 提示。
+- **验证状态**：**116/116** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,328 B (962.2 KB, 仅增 +32 B)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

@@ -1113,6 +1113,19 @@ pub fn evaluate_hardware(
             ));
         }
     }
+    for st in &si.stubs {
+        if st.exceeds_limit {
+            let fix = if st.kind == "via_stub" {
+                "use backdrill or route on outer layers"
+            } else {
+                "trim stub or use daisy-chain routing"
+            };
+            push_diag(&mut si_diags, "SI-STUB", Severity::Warning, format!(
+                "High-speed {} on '{}' ({}, L={:.2}mm, f_null={:.2}GHz at ({:.1},{:.1})mm) — {fix}",
+                st.kind, st.net_name, st.layer, st.length_mm, st.f_null_ghz, st.x_mm, st.y_mm
+            ));
+        }
+    }
 
     // IPC-7525 solder-paste stencil aperture Area Ratio DFM audit (0.12mm stencil, 5% shrink, AR >= 0.66)
     let st_audit = crate::dfm::compute_stencil_audit(circuit);
