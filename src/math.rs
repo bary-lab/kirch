@@ -376,6 +376,12 @@ pub fn parse_eng_value(raw: &str) -> Result<f64, String> {
     if suffix.len() >= 3 && suffix.as_bytes()[..3].eq_ignore_ascii_case(b"meg") {
         return Ok(num * 1e6);
     }
+    if suffix.eq_ignore_ascii_case("ppm")
+        || suffix.eq_ignore_ascii_case("ppm/c")
+        || suffix.eq_ignore_ascii_case("ppm/k")
+    {
+        return Ok(num * 1e-6);
+    }
     // Check base units without prefix first
     if matches!(
         suffix,

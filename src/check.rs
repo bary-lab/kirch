@@ -7,7 +7,8 @@ use crate::library::{PartKind, PinElecType};
 use crate::math::{Point, Rect, point_to_segment_dist, segment_to_rect_dist, segment_to_segment_dist};
 use crate::pcb::{CopperLayer, PcbBoard, auto_place_pcb};
 use crate::pcb_render::{
-    count_floating_copper_islands, generate_copper_pours, place_silkscreen_labels,
+    ThermalMapResult, count_floating_copper_islands, generate_copper_pours,
+    place_silkscreen_labels, solve_board_thermal_map,
 };
 use crate::router::route_pcb;
 use crate::si::{
@@ -76,6 +77,7 @@ pub struct EvalReport {
     pub si_diags: Vec<Diagnostic>,
     pub si: SignalIntegrityReport,
     pub derating: DeratingSummary,
+    pub thermal_map: ThermalMapResult,
     pub part_powers: Vec<PartPower>,
     pub total_power_w: f64,
     pub autofix_attempts: usize,
@@ -1124,6 +1126,15 @@ pub fn evaluate_hardware(
             ));
     }
 
+    // 2D steady-state board thermal conduction PDE solver & hotspot coupling audit (`THERM-003`)
+    let thermal_map = solve_board_thermal_map(circuit, board, &part_powers);
+    if thermal_map.t_max_c > 85.0 {
+        push_diag(&mut thermal, "THERM-003", Severity::Warning, format!(
+            "Board-level coupled hotspot temperature {:.1}°C > 85.0°C at ({:.1},{:.1})mm (avg {:.1}°C, P={:.2}W) — spread hot parts or add thermal vias",
+            thermal_map.t_max_c, thermal_map.hotspot_mm.0, thermal_map.hotspot_mm.1, thermal_map.t_avg_c, thermal_map.total_power_w
+        ));
+    }
+
     EvalReport {
         erc,
         drc,
@@ -1131,6 +1142,7 @@ pub fn evaluate_hardware(
         si_diags,
         si,
         derating,
+        thermal_map,
         part_powers,
         total_power_w,
         autofix_attempts,
@@ -1514,6 +1526,14 @@ pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
                 p.min_psrr_db,
                 p.min_db_spec,
                 crate::math::format_eng(p.f_min_psrr_hz, "Hz")
+            ));
+        }
+    }
+    for sp in &sim.sparams {
+        if !sp.unconditionally_stable {
+            push_diag(&mut diags, "SIM-RFSTAB", Severity::Warning, format!(
+                "RF 2-port ({} -> {}) potentially unstable: min Rollett K={:.3}, max |Δ|={:.3} (requires K > 1 and |Δ| < 1)",
+                sp.port1_net, sp.port2_net, sp.min_rollett_k, sp.max_delta_mag
             ));
         }
     }

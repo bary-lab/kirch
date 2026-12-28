@@ -695,6 +695,9 @@ pub(crate) fn run_sparam_analysis(
     let mut max_rl = f64::NEG_INFINITY;
     let mut min_il = f64::INFINITY;
     let mut max_vswr = 1.0_f64;
+    let mut min_k = f64::INFINITY;
+    let mut max_delta = 0.0_f64;
+    let mut uncond_stable = true;
 
     for k in 0..pts {
         let frac = (k as f64) / ((pts - 1) as f64);
@@ -720,11 +723,30 @@ pub(crate) fn run_sparam_analysis(
         let s12 = x2[p1 - 1];
         let s22 = x2[p2 - 1] - Complex64::ONE;
 
-        let m11 = s11.norm_sq().sqrt();
+        let m11_sq = s11.norm_sq();
+        let m22_sq = s22.norm_sq();
+        let m11 = m11_sq.sqrt();
         let m21 = s21.norm_sq().sqrt();
         let rl_db = -20.0 * m11.max(1e-12).log10();
         let il_db = -20.0 * m21.max(1e-12).log10();
         let vswr = (1.0 + m11) / (1.0 - m11).max(1e-9);
+
+        // Rollett stability factor K & determinant |Δ| = |S11*S22 - S12*S21|
+        let delta = s11 * s22 - s12 * s21;
+        let delta_mag = delta.abs();
+        let denom = 2.0 * (s12 * s21).abs();
+        let rollett_k = if denom > 1e-15 {
+            (1.0 - m11_sq - m22_sq + delta_mag * delta_mag) / denom
+        } else if m11_sq <= 1.0 + 1e-6 && m22_sq <= 1.0 + 1e-6 {
+            1e6
+        } else {
+            0.0
+        };
+        if rollett_k < 1.0 - 1e-6 || delta_mag > 1.0 + 1e-6 || m11_sq > 1.0 + 1e-6 || m22_sq > 1.0 + 1e-6 {
+            uncond_stable = false;
+        }
+        min_k = min_k.min(rollett_k);
+        max_delta = max_delta.max(delta_mag);
 
         min_rl = min_rl.min(rl_db);
         max_rl = max_rl.max(rl_db);
@@ -740,6 +762,8 @@ pub(crate) fn run_sparam_analysis(
             return_loss_db: rl_db,
             insertion_loss_db: il_db,
             vswr,
+            rollett_k,
+            delta_mag,
         });
     }
 
@@ -774,6 +798,9 @@ pub(crate) fn run_sparam_analysis(
         max_return_loss_db: max_rl,
         min_insertion_loss_db: min_il,
         max_vswr,
+        min_rollett_k: if min_k.is_finite() { min_k } else { 1.0 },
+        max_delta_mag: max_delta,
+        unconditionally_stable: uncond_stable,
     })
 }
 

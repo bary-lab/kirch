@@ -18,7 +18,9 @@ use crate::kicad_sch::import_kicad_sch_to_dsl;
 use crate::library::PartKind;
 use crate::pcb::auto_place_pcb;
 use crate::pcb_render::{generate_copper_pours, place_silkscreen_labels};
-use crate::pipeline::{derating_to_json, diag_to_json, si_to_json, sim_to_json};
+use crate::pipeline::{
+    derating_to_json, diag_to_json, si_to_json, sim_to_json, thermal_map_to_json,
+};
 use crate::router::route_pcb;
 use crate::schematic::{layout_schematic, render_schematic_svg_string};
 use crate::si::compute_stackup_summary;
@@ -98,6 +100,7 @@ pub fn evaluate_dsl_json(dsl: &str, autofix: bool) -> Result<String, String> {
         ("erc", Json::Array(eval.erc.iter().map(diag_to_json).collect())),
         ("drc", Json::Array(eval.drc.iter().map(diag_to_json).collect())),
         ("thermal", Json::Array(eval.thermal.iter().map(diag_to_json).collect())),
+        ("thermal_map", thermal_map_to_json(&eval.thermal_map)),
         ("derating", derating_to_json(&eval.derating)),
         ("si_diagnostics", Json::Array(eval.si_diags.iter().map(diag_to_json).collect())),
         ("dfm_summary", dfm_to_json(&analyze_dfm(&circuit, Some(&board), 10))),

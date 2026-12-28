@@ -10,6 +10,8 @@ use crate::math::solve_linear_real;
 
 const VT: f64 = 0.025_851_99; // Thermal voltage kT/q at 300 K (V)
 const T_NOM_K: f64 = 300.0; // Nominal SPICE reference temperature (26.85 °C)
+/// Nominal SPICE reference temperature in °C (`300 K - 273.15 = 26.85 °C`).
+pub const T_NOM_C: f64 = T_NOM_K - 273.15;
 const K_B_OVER_Q: f64 = 8.617_333_262e-5; // Boltzmann constant / elementary charge (V/K)
 const GMIN_DEFAULT: f64 = 1e-12;
 
@@ -439,6 +441,10 @@ pub struct SParamPoint {
     pub return_loss_db: f64,
     pub insertion_loss_db: f64,
     pub vswr: f64,
+    /// Rollett stability factor `K = (1 - |S11|^2 - |S22|^2 + |Δ|^2) / (2 |S12 S21|)`.
+    pub rollett_k: f64,
+    /// Stability determinant magnitude `|Δ| = |S11*S22 - S12*S21|`.
+    pub delta_mag: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -452,6 +458,12 @@ pub struct SParamResult {
     pub max_return_loss_db: f64,
     pub min_insertion_loss_db: f64,
     pub max_vswr: f64,
+    /// Minimum Rollett K across the sweep (`K > 1` required for unconditional stability).
+    pub min_rollett_k: f64,
+    /// Maximum `|Δ|` across the sweep (`|Δ| < 1` required for unconditional stability).
+    pub max_delta_mag: f64,
+    /// `true` when unconditionally stable across the entire swept band (`K >= 1, |Δ| <= 1, |S11|,|S22| <= 1`).
+    pub unconditionally_stable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1116,17 +1128,24 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
 
 /// Produce a temperature-scaled copy of `base` at operating temperature `temp_c` (°C).
 pub(crate) fn netlist_at_temp(base: &SpiceNetlist, circuit: &Circuit, temp_c: f64) -> SpiceNetlist {
-    let dt = temp_c - (T_NOM_K - 273.15);
+    let dt = temp_c - T_NOM_C;
     let mut nl = base.clone();
     nl.temp_c = temp_c;
     for elem in &mut nl.elements {
         match elem {
             SpiceElem::Resistor { part_idx, r, .. } => {
-                let tc1 = part_idx
-                    .and_then(|idx| circuit.parts.get(idx))
-                    .and_then(|p| p.param("tc1"))
-                    .unwrap_or(100e-6); // 100 ppm/°C typical thick-film resistor
-                *r = (*r * (1.0 + tc1 * dt)).max(1e-6);
+                let p = part_idx.and_then(|idx| circuit.parts.get(idx));
+                let tc1 = p.and_then(|p| p.param("tc1")).unwrap_or(100e-6);
+                let tc2 = p.and_then(|p| p.param("tc2")).unwrap_or(0.0);
+                *r = (*r * (1.0 + tc1 * dt + tc2 * dt * dt)).max(1e-6);
+            }
+            SpiceElem::Capacitor { part_idx, c, .. } => {
+                let p = part_idx.and_then(|idx| circuit.parts.get(idx));
+                let tc1 = p.and_then(|p| p.param("tc1").or_else(|| p.param("tcc"))).unwrap_or(0.0);
+                let tc2 = p.and_then(|p| p.param("tc2")).unwrap_or(0.0);
+                if tc1 != 0.0 || tc2 != 0.0 {
+                    *c = (*c * (1.0 + tc1 * dt + tc2 * dt * dt)).max(1e-15);
+                }
             }
             SpiceElem::Diode { is, n_id, eg, .. } => {
                 *is = scale_is_for_temp(*is, *n_id, *eg, temp_c);
@@ -1135,8 +1154,11 @@ pub(crate) fn netlist_at_temp(base: &SpiceNetlist, circuit: &Circuit, temp_c: f6
                 *is = scale_is_for_temp(*is, 1.0, 1.11, temp_c);
                 *bf = (*bf * (1.0 + 0.005 * dt)).clamp(5.0, 2000.0);
             }
-            SpiceElem::Ldo { v_ref, .. } => {
-                *v_ref *= 1.0 + 50e-6 * dt;
+            SpiceElem::Ldo { part_idx, v_ref, .. } => {
+                let p = part_idx.and_then(|idx| circuit.parts.get(idx));
+                let tc1 = p.and_then(|p| p.param("tc1")).unwrap_or(50e-6);
+                let tc2 = p.and_then(|p| p.param("tc2")).unwrap_or(0.0);
+                *v_ref *= 1.0 + tc1 * dt + tc2 * dt * dt;
             }
             _ => {}
         }

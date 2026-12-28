@@ -41,7 +41,10 @@ use crate::export::{
 use crate::html_viewer::export_html_viewer;
 use crate::json::Json;
 use crate::pcb::{PcbBoard, auto_place_pcb};
-use crate::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
+use crate::pcb_render::{
+    PcbViewSide, ThermalMapResult, generate_copper_pours, place_silkscreen_labels, render_pcb_png,
+    render_thermal_map_png,
+};
 use crate::plot::{
     render_bode_png, render_dc_sweep_png, render_fft_png, render_mc_hist_png, render_noise_png,
     render_pdn_png, render_transient_png,
@@ -74,6 +77,7 @@ pub struct BuildArtifacts {
     pub mc_pngs: Vec<PathBuf>,
     pub pcb_top_png: PathBuf,
     pub pcb_bottom_png: PathBuf,
+    pub thermal_map_png: PathBuf,
     pub html_viewer: Option<PathBuf>,
     pub fab_gerber_zip: Option<PathBuf>,
     pub s2p_files: Vec<PathBuf>,
@@ -268,8 +272,10 @@ pub fn run_full_build_opts(
     let sim_plots = render_all_sim_plots(&circuit.board.name, &sim, out_dir)?;
     let pcb_top_png = out_dir.join("pcb_top.png");
     let pcb_bottom_png = out_dir.join("pcb_bottom.png");
+    let thermal_map_png = out_dir.join("thermal_map.png");
     render_pcb_png(&circuit, &board, PcbViewSide::Top, &pcb_top_png)?;
     render_pcb_png(&circuit, &board, PcbViewSide::Bottom, &pcb_bottom_png)?;
+    render_thermal_map_png(&circuit, &board, &eval.thermal_map, &thermal_map_png)?;
     let render_ms = t3.elapsed_ms();
 
     // 5. Industrial Manufacturing, Native KiCad, 3D GLB, Optional Fab ZIP & HTML5 Viewer
@@ -321,6 +327,7 @@ pub fn run_full_build_opts(
             mc_pngs: sim_plots.mc_pngs,
             pcb_top_png,
             pcb_bottom_png,
+            thermal_map_png,
             html_viewer,
             fab_gerber_zip,
             s2p_files,
@@ -783,6 +790,9 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                 ("max_return_loss_db", j_r2(sp.max_return_loss_db)),
                 ("min_insertion_loss_db", j_r3(sp.min_insertion_loss_db)),
                 ("max_vswr", j_r3(sp.max_vswr)),
+                ("min_rollett_k", j_r4(sp.min_rollett_k)),
+                ("max_delta_mag", j_r4(sp.max_delta_mag)),
+                ("unconditionally_stable", Json::Bool(sp.unconditionally_stable)),
             ])
         })
         .collect();
@@ -965,6 +975,20 @@ pub fn derating_to_json(der: &DeratingSummary) -> Json {
 }
 
 #[inline(never)]
+pub fn thermal_map_to_json(tm: &ThermalMapResult) -> Json {
+    Json::obj(vec![
+        ("t_amb_c", j_r2(tm.t_amb_c)),
+        ("t_max_c", j_r2(tm.t_max_c)),
+        ("t_avg_c", j_r2(tm.t_avg_c)),
+        (
+            "hotspot_mm",
+            Json::Array(vec![j_r2(tm.hotspot_mm.0), j_r2(tm.hotspot_mm.1)]),
+        ),
+        ("total_power_w", j_r4(tm.total_power_w)),
+    ])
+}
+
+#[inline(never)]
 pub fn eval_summary_json(circuit: &Circuit, board: &PcbBoard, ev: &EvalReport) -> Json {
     Json::obj(vec![
         ("erc_errors", Json::Number(ev.erc_errors() as f64)),
@@ -975,6 +999,7 @@ pub fn eval_summary_json(circuit: &Circuit, board: &PcbBoard, ev: &EvalReport) -
         ("erc", Json::Array(ev.erc.iter().map(diag_to_json).collect())),
         ("drc", Json::Array(ev.drc.iter().map(diag_to_json).collect())),
         ("thermal", Json::Array(ev.thermal.iter().map(diag_to_json).collect())),
+        ("thermal_map", thermal_map_to_json(&ev.thermal_map)),
         ("derating", derating_to_json(&ev.derating)),
         ("si_diagnostics", Json::Array(ev.si_diags.iter().map(diag_to_json).collect())),
         ("signal_integrity", si_to_json(&ev.si)),
@@ -1005,6 +1030,7 @@ pub fn outcome_to_json(out: &BuildOutcome) -> Json {
         ("erc", Json::Array(out.eval.erc.iter().map(diag_to_json).collect())),
         ("drc", Json::Array(out.eval.drc.iter().map(diag_to_json).collect())),
         ("thermal", Json::Array(out.eval.thermal.iter().map(diag_to_json).collect())),
+        ("thermal_map", thermal_map_to_json(&out.eval.thermal_map)),
         ("derating", derating_to_json(&out.eval.derating)),
         ("dfm_summary", dfm_to_json(&analyze_dfm(&out.circuit, Some(&out.board), 10))),
         ("si_diagnostics", Json::Array(out.eval.si_diags.iter().map(diag_to_json).collect())),
@@ -1028,6 +1054,7 @@ pub fn outcome_to_json(out: &BuildOutcome) -> Json {
                 ("schematic_png", j_path(&out.artifacts.schematic_png)),
                 ("pcb_top_png", j_path(&out.artifacts.pcb_top_png)),
                 ("pcb_bottom_png", j_path(&out.artifacts.pcb_bottom_png)),
+                ("thermal_map_png", j_path(&out.artifacts.thermal_map_png)),
                 ("drill_file", j_path(&out.artifacts.export.drill_file)),
                 ("bom_csv", j_path(&out.artifacts.export.bom_file)),
                 ("cpl_csv", j_path(&out.artifacts.export.cpl_file)),

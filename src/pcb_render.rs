@@ -1045,6 +1045,288 @@ pub fn render_pcb_png(
     c.save_png(path)
 }
 
+/// 2D steady-state board thermal conduction PDE solution (`-k_eff*t*∇²T + 2*h*(T - T_amb) = q''`).
+#[derive(Debug, Clone)]
+pub struct ThermalMapResult {
+    pub cols: usize,
+    pub rows: usize,
+    pub t_amb_c: f64,
+    pub t_max_c: f64,
+    pub t_avg_c: f64,
+    pub hotspot_mm: (f64, f64),
+    pub total_power_w: f64,
+    /// Board-level temperature grid in °C (row-major `rows * cols`).
+    pub temp_grid_c: Vec<f64>,
+}
+
+/// Solve 2D steady-state PCB heat conduction with Neumann adiabatic edges and two-sided natural convection
+/// (`h_conv = 12 W/(m²·K)` per side, FR-4 + copper effective in-plane conductivity) via SOR finite volumes.
+#[inline(never)]
+pub fn solve_board_thermal_map(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    part_powers: &[crate::spice::PartPower],
+) -> ThermalMapResult {
+    const T_AMB_C: f64 = 25.0;
+    const H_CONV_PER_SIDE: f64 = 12.0; // W/(m^2*K) natural convection
+    let h2 = 2.0 * H_CONV_PER_SIDE;
+
+    let bw_m = (board.width_mm * 1e-3).max(5e-3);
+    let bh_m = (board.height_mm * 1e-3).max(5e-3);
+    let cols = ((board.width_mm / 1.25).round() as usize).clamp(20, 60);
+    let rows = ((board.height_mm / 1.25).round() as usize).clamp(16, 48);
+    let dx = bw_m / (cols as f64);
+    let dy = bh_m / (rows as f64);
+    let cell_area = dx * dy;
+
+    // Effective in-plane conductance kappa = k_eff * t_board (W/K)
+    let t_board = (circuit.board.thickness_mm * 1e-3).clamp(0.4e-3, 5.0e-3);
+    let t_cu = circuit.board.copper_thickness_mm() * 1e-3;
+    let cu_cov = if board.layers >= 4 { 0.55 } else { 0.35 };
+    let kappa = 0.30 * t_board + 385.0 * t_cu * (board.layers as f64) * cu_cov;
+    let gx = kappa / (dx * dx);
+    let gy = kappa / (dy * dy);
+
+    // Deposit each component's SPICE dissipation onto its footprint body cells (exact energy conservation)
+    let mut q = vec![0.0_f64; rows * cols];
+    let mut total_power_w = 0.0_f64;
+    for pp in part_powers {
+        if pp.power_w <= 1e-9 {
+            continue;
+        }
+        let Some(pl) = board
+            .placements
+            .iter()
+            .find(|pl| circuit.parts[pl.part_idx].designator.eq_ignore_ascii_case(&pp.designator))
+        else {
+            continue;
+        };
+        total_power_w += pp.power_w;
+        let br = pl.body_rect(circuit);
+        let c0 = ((br.min_x / board.width_mm) * (cols as f64)).floor().clamp(0.0, (cols - 1) as f64) as usize;
+        let c1 = ((br.max_x / board.width_mm) * (cols as f64)).floor().clamp(0.0, (cols - 1) as f64) as usize;
+        let r0 = ((br.min_y / board.height_mm) * (rows as f64)).floor().clamp(0.0, (rows - 1) as f64) as usize;
+        let r1 = ((br.max_y / board.height_mm) * (rows as f64)).floor().clamp(0.0, (rows - 1) as f64) as usize;
+        let n_cells = ((c1 - c0 + 1) * (r1 - r0 + 1)).max(1) as f64;
+        let q_flux = pp.power_w / (n_cells * cell_area);
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                q[r * cols + c] += q_flux;
+            }
+        }
+    }
+
+    // Initialize uniform steady-state mean rise so SOR converges in ~100 iterations with < 0.05% energy error
+    let mean_rise = total_power_w / (h2 * bw_m * bh_m);
+    let mut theta = vec![mean_rise; rows * cols];
+    if total_power_w > 1e-9 {
+        let omega = 1.62_f64;
+        for _iter in 0..1600 {
+            let mut max_diff = 0.0_f64;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let idx = r * cols + c;
+                    let mut sum_nb = q[idx];
+                    let mut diag = h2;
+                    if c > 0 {
+                        sum_nb += gx * theta[idx - 1];
+                        diag += gx;
+                    }
+                    if c + 1 < cols {
+                        sum_nb += gx * theta[idx + 1];
+                        diag += gx;
+                    }
+                    if r > 0 {
+                        sum_nb += gy * theta[idx - cols];
+                        diag += gy;
+                    }
+                    if r + 1 < rows {
+                        sum_nb += gy * theta[idx + cols];
+                        diag += gy;
+                    }
+                    let target = sum_nb / diag;
+                    let next = theta[idx] + omega * (target - theta[idx]);
+                    let diff = (next - theta[idx]).abs();
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                    theta[idx] = next;
+                }
+            }
+            if max_diff < 1e-5 {
+                break;
+            }
+        }
+    }
+
+    let mut t_max_c = T_AMB_C;
+    let mut t_sum = 0.0_f64;
+    let mut hot_rc = (rows / 2, cols / 2);
+    let mut temp_grid_c = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        for c in 0..cols {
+            let t = T_AMB_C + theta[r * cols + c];
+            t_sum += t;
+            if t > t_max_c {
+                t_max_c = t;
+                hot_rc = (r, c);
+            }
+            temp_grid_c.push(t);
+        }
+    }
+    let t_avg_c = t_sum / ((rows * cols) as f64);
+    let hotspot_mm = (
+        ((hot_rc.1 as f64 + 0.5) / (cols as f64)) * board.width_mm,
+        ((hot_rc.0 as f64 + 0.5) / (rows as f64)) * board.height_mm,
+    );
+
+    ThermalMapResult {
+        cols,
+        rows,
+        t_amb_c: T_AMB_C,
+        t_max_c,
+        t_avg_c,
+        hotspot_mm,
+        total_power_w,
+        temp_grid_c,
+    }
+}
+
+fn inferno_color(t_norm: f64) -> Color {
+    const STOPS: [(f64, [f64; 3]); 5] = [
+        (0.00, [14.0, 12.0, 48.0]),
+        (0.28, [110.0, 24.0, 120.0]),
+        (0.55, [214.0, 66.0, 46.0]),
+        (0.80, [248.0, 176.0, 24.0]),
+        (1.00, [252.0, 252.0, 224.0]),
+    ];
+    let u = t_norm.clamp(0.0, 1.0);
+    for w in STOPS.windows(2) {
+        if u <= w[1].0 {
+            let f = ((u - w[0].0) / (w[1].0 - w[0].0).max(1e-6)).clamp(0.0, 1.0);
+            let ch = |i: usize| (w[0].1[i] + f * (w[1].1[i] - w[0].1[i])).round() as u8;
+            return Color::rgb(ch(0), ch(1), ch(2));
+        }
+    }
+    Color::rgb(252, 252, 224)
+}
+
+/// Render false-color IR thermal map PNG (`thermal_map.png`) with component overlays, hotspot crosshair & colorbar.
+#[inline(never)]
+pub fn render_thermal_map_png(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    tm: &ThermalMapResult,
+    path: &Path,
+) -> Result<(), String> {
+    let sc = ((760.0 / board.width_mm).min(520.0 / board.height_mm)).clamp(6.0, 18.0) as f32;
+    let draw_w = (board.width_mm as f32) * sc;
+    let draw_h = (board.height_mm as f32) * sc;
+    let ox = 48.0_f32;
+    let oy = 64.0_f32;
+    let cw = (ox + draw_w + 132.0).ceil() as usize;
+    let ch = (oy + draw_h + 54.0).ceil() as usize;
+
+    let mut c = Canvas::new(cw as u32, ch as u32, Color::rgb(13, 17, 23));
+    c.draw_text(
+        &format!(
+            "{} — 2D Thermal Map (Tmax={:.1}C, Tavg={:.1}C, P={:.2}W)",
+            circuit.board.name, tm.t_max_c, tm.t_avg_c, tm.total_power_w
+        ),
+        ox,
+        24.0,
+        14.0,
+        1.4,
+        Color::rgb(230, 237, 243),
+        TextAlign::Left,
+    );
+
+    let t_lo = tm.t_amb_c;
+    let t_hi = tm.t_max_c.max(t_lo + 1.0);
+    let span = t_hi - t_lo;
+    let sample_temp = |u_x: f64, u_y: f64| -> f64 {
+        let gx = (u_x * (tm.cols as f64) - 0.5).clamp(0.0, (tm.cols - 1) as f64);
+        let gy = (u_y * (tm.rows as f64) - 0.5).clamp(0.0, (tm.rows - 1) as f64);
+        let x0 = gx.floor() as usize;
+        let y0 = gy.floor() as usize;
+        let x1 = (x0 + 1).min(tm.cols - 1);
+        let y1 = (y0 + 1).min(tm.rows - 1);
+        let fx = gx - (x0 as f64);
+        let fy = gy - (y0 as f64);
+        let a = tm.temp_grid_c[y0 * tm.cols + x0];
+        let b = tm.temp_grid_c[y0 * tm.cols + x1];
+        let d = tm.temp_grid_c[y1 * tm.cols + x0];
+        let e = tm.temp_grid_c[y1 * tm.cols + x1];
+        (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (d * (1.0 - fx) + e * fx) * fy
+    };
+
+    // Bilinear false-color IR raster
+    let px0 = ox.floor() as usize;
+    let py0 = oy.floor() as usize;
+    let px1 = (ox + draw_w).ceil().min((cw - 1) as f32) as usize;
+    let py1 = (oy + draw_h).ceil().min((ch - 1) as f32) as usize;
+    for py in py0..py1 {
+        let u_y = (((py as f32) - oy) / draw_h).clamp(0.0, 1.0) as f64;
+        for px in px0..px1 {
+            let u_x = (((px as f32) - ox) / draw_w).clamp(0.0, 1.0) as f64;
+            let col = inferno_color((sample_temp(u_x, u_y) - t_lo) / span);
+            c.fill_rect(px as f32, py as f32, 1.0, 1.0, col);
+        }
+    }
+
+    // Component outlines & designators
+    for pl in &board.placements {
+        let br = pl.body_rect(circuit);
+        let rx = ox + (br.min_x as f32) * sc;
+        let ry = oy + (br.min_y as f32) * sc;
+        let rw = (br.width() as f32) * sc;
+        let rh = (br.height() as f32) * sc;
+        c.stroke_rect(rx, ry, rw, rh, 1.1, Color::rgba(255, 255, 255, 165));
+        c.draw_text(
+            &circuit.parts[pl.part_idx].designator,
+            rx + rw * 0.5,
+            ry + rh * 0.5 - 4.0,
+            9.0,
+            1.1,
+            Color::rgba(255, 255, 255, 215),
+            TextAlign::Center,
+        );
+    }
+
+    // Hotspot crosshair marker
+    let hx = ox + (tm.hotspot_mm.0 as f32) * sc;
+    let hy = oy + (tm.hotspot_mm.1 as f32) * sc;
+    let wh = Color::rgb(255, 255, 255);
+    c.draw_line(hx - 8.0, hy, hx + 8.0, hy, 1.8, wh);
+    c.draw_line(hx, hy - 8.0, hx, hy + 8.0, 1.8, wh);
+    c.stroke_rect(ox, oy, draw_w, draw_h, 1.8, Color::rgb(200, 210, 224));
+
+    // Vertical Inferno temperature colorbar on the right
+    let cb_x = ox + draw_w + 26.0;
+    let cb_w = 18.0_f32;
+    let steps = 64usize;
+    for s in 0..steps {
+        let frac = 1.0 - (s as f64) / ((steps - 1) as f64);
+        let sy = oy + (s as f32) * (draw_h / (steps as f32));
+        c.fill_rect(cb_x, sy, cb_w, draw_h / (steps as f32) + 1.0, inferno_color(frac));
+    }
+    c.stroke_rect(cb_x, oy, cb_w, draw_h, 1.2, Color::rgb(180, 192, 208));
+    for (frac, y_pos) in [(1.0, oy), (0.5, oy + draw_h * 0.5 - 4.0), (0.0, oy + draw_h - 10.0)] {
+        let t_lbl = t_lo + frac * span;
+        c.draw_text(
+            &format!("{t_lbl:.1}C"),
+            cb_x + cb_w + 8.0,
+            y_pos,
+            11.0,
+            1.2,
+            Color::rgb(210, 220, 232),
+            TextAlign::Left,
+        );
+    }
+
+    c.save_png(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

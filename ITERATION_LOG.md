@@ -472,3 +472,15 @@
   - `board { ... }` 新增 `cutout ["NAME"] (x, y, w, h)`（及 `rect(...)` 兼容语法），全链路贯通 `Edge.Cuts.gm1` 闭合铣槽轮廓、AutoCAD R12 `board_outline.dxf` (`BOARD_OUTLINE` + `CUTOUTS` 图层)、`kicad_pcb` (`gr_rect` on `Edge.Cuts`)、`assembly_top/bot.svg` (`class="cutout"`)、2D `pcb_top/bottom.png`、3D `.glb` 与 `board_viewer.html`（含 Top/Bottom 翻转镜像），并自动作为 SA 布局、A* 路由器、缝合过孔、蛇形绕线、泪滴、GND 铺铜与 `DRC-009` 的硬禁布区。
   - `run_hv_clearance_drc` 升级为绕槽爬电感知安规审计：基于 Liang-Barsky 线段裁剪 + 6 节点栈上可见图最短路（`compute_hv_creepage_mm`）精确计算沿板面绕过隔离槽的最短爬电距离，同时强制保留空气电气间隙 `>= 50%` 规范底线防止空气击穿拉弧。
 - **验证状态**：**108/108** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **952,160 B (929.8 KB, 仅增 +64 B)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.22` — 2D 稳态板级热场 PDE 与红外热成像图 (`thermal_map.png` / `THERM-003`) + `tc1`/`tc2` 温漂 + 射频 Rollett 稳定因子 (`SIM-RFSTAB`)
+- **2D 稳态 PCB 热传导 PDE 求解器与伪彩热成像图 (`src/pcb_render.rs`, `src/check.rs`, `src/pipeline.rs`, `src/wasm_api.rs`)**：
+  - 基于 SPICE 真实功耗、FR-4/铜箔等效面内导热率 $\kappa = k_{\text{FR4}} t + k_{\text{Cu}} t_{\text{cu,eff}}$ 与双面自然对流换热系数 $2 h_{\text{conv}} = 24\,\text{W/(m}^2\cdot\text{K)}$，用零依赖有限体积 SOR 求解 $-k_{\text{eff}} t \nabla^2 T + 2 h (T - T_{\text{amb}}) = q''$，精确刻画相邻大功率器件热叠加耦合。
+  - 直出 Inferno 伪彩双线性插值红外热成像图 **`thermal_map.png`**（叠加器件轮廓/位号、最热热点十字标与右侧温度色标），将 `thermal_map` 接入 `eval`/`build`/`wasm_api` JSON，峰值板温超 `85°C` 触发 **`THERM-003`** 告警。
+  - **解析验证**：`50×40 mm` 2W 发热板绝热边界全局平均温升精确匹配 $\frac{P}{2 h A} = 41.67^\circ\text{C}$（误差 `< 1.0%`）；近距并排 1W 电阻峰值温升显著高于对角远距摆放（`> +5°C`）且精准触发 `THERM-003`。
+- **SPICE `tc1`/`tc2` 二次温漂 + 二端口射频 Rollett 稳定因子 $K, |\Delta|$ (`src/math.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - `parse_eng_value` 支持 `ppm` / `ppm/C` / `ppm/K`；`netlist_at_temp` 升级为完整二阶多项式温漂 $X(T) = X_0[1 + tc_1\Delta T + tc_2\Delta T^2]$（覆盖电阻、电容 `tc1`/`tcc` 与 LDO 基准），分压器温漂解析误差 `< 0.01%`。
+  - `run_sparam_analysis` 全频段自动计算 Rollett 稳定因子 $K$ 与行列式模 $|\Delta|$，输出 `min_rollett_k`、`max_delta_mag`、`unconditionally_stable` 至 `sparams` JSON，潜在不稳定有源射频放大器精准触发 **`SIM-RFSTAB`**。
+- **验证状态**：**110/110** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **968,704 B (946.0 KB <= 960 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

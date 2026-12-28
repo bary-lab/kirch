@@ -4150,3 +4150,173 @@ fn test_v2521_board_cutout_six_views_router_avoidance_and_hv_creepage() {
     let d_arc = kirch::check::run_hv_clearance_drc(&c_hv, &board, &op_v);
     assert_eq!(d_arc.len(), 1, "expected DRC-HV when air gap < 50% of HV spec");
 }
+
+#[test]
+fn test_v2522_2d_thermal_pde_energy_conservation_coupling_and_png() {
+    let make_board = |x1: f64, y1: f64, x2: f64, y2: f64| {
+        format!(
+            r#"
+            board "Thermal PDE Test" {{
+                size: 50mm x 40mm
+                layers: 2
+            }}
+            parts {{
+                R1: res_1206 = 25 @ ({x1:.1}mm, {y1:.1}mm, 0deg)
+                R2: res_1206 = 25 @ ({x2:.1}mm, {y2:.1}mm, 0deg)
+            }}
+            nets {{
+                VIN {{ R1.1, R2.1 }}
+                GND {{ R1.2, R2.2 }}
+            }}
+            sim {{
+                supply VIN = dc(5V)
+                op
+            }}
+        "#
+        )
+    };
+    // Each resistor: V=5V, R=25 Ohm => P=1.0W each, P_total = 2.0W on 50x40mm (A = 2e-3 m^2)
+    // Exact global energy balance: T_avg - T_amb = P_total / (2 * 12 * A) = 2.0 / 0.048 = 41.6667 C
+    let close_dsl = make_board(23.0, 20.0, 27.0, 20.0);
+    let far_dsl = make_board(8.0, 8.0, 42.0, 32.0);
+
+    let c_close = parse_kirch(&close_dsl).expect("parse close");
+    let mut b_close = auto_place_pcb(&c_close, 0);
+    route_pcb(&c_close, &mut b_close, 4);
+    let ev_close = evaluate_hardware(&c_close, &mut b_close, false);
+
+    let c_far = parse_kirch(&far_dsl).expect("parse far");
+    let mut b_far = auto_place_pcb(&c_far, 0);
+    route_pcb(&c_far, &mut b_far, 4);
+    let ev_far = evaluate_hardware(&c_far, &mut b_far, false);
+
+    let expected_rise = 2.0 / (24.0 * 0.050 * 0.040);
+    let actual_rise = ev_close.thermal_map.t_avg_c - ev_close.thermal_map.t_amb_c;
+    assert!(
+        ((actual_rise - expected_rise) / expected_rise).abs() < 0.01,
+        "global thermal energy conservation failed: actual_rise={actual_rise:.4}C vs expected={expected_rise:.4}C"
+    );
+    // Thermal crosstalk: closely spaced 1W resistors must run significantly hotter at peak than far apart!
+    assert!(
+        ev_close.thermal_map.t_max_c > ev_far.thermal_map.t_max_c + 5.0,
+        "expected thermal coupling close ({:.2}C) > far ({:.2}C) + 5C",
+        ev_close.thermal_map.t_max_c,
+        ev_far.thermal_map.t_max_c
+    );
+    assert!(
+        ev_close.thermal_map.t_max_c > 85.0
+            && ev_close.thermal.iter().any(|d| d.code == "THERM-003"),
+        "expected THERM-003 hotspot warning for close 2W board (Tmax={:.2}C), got {:?}",
+        ev_close.thermal_map.t_max_c,
+        ev_close.thermal
+    );
+
+    // Full build outputs valid `thermal_map.png` and WASM JSON exposes `thermal_map`
+    let tmp = std::env::temp_dir().join("kirch_v2522_thermal");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build(&close_dsl, &tmp, false).expect("build thermal");
+    let png = fs::read(&out.artifacts.thermal_map_png).expect("read thermal_map.png");
+    assert!(png.len() > 200 && &png[..8] == b"\x89PNG\r\n\x1a\n", "invalid thermal_map.png");
+    let _ = fs::remove_dir_all(&tmp);
+
+    let wasm_j = evaluate_dsl_json(&close_dsl, false).expect("wasm thermal json");
+    assert!(wasm_j.contains("\"thermal_map\"") && wasm_j.contains("\"hotspot_mm\""));
+}
+
+#[test]
+fn test_v2522_spice_tc1_tc2_drift_and_rf_rollett_stability_k() {
+    // 1. Resistor TC1/TC2 temperature drift exact closed-form check (< 0.01%)
+    let tc_dsl = r#"
+        board "TC1/TC2 Drift" { size: 40mm x 26mm; layers: 2 }
+        parts {
+            R1: res_0603 = 1k (tc1=1000ppm, tc2=2e-6)
+            R2: res_0603 = 1k (tc1=0, tc2=0)
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, R2.1 }
+            GND  { R2.2 }
+        }
+        sim {
+            supply VIN = dc(10V)
+            op
+            temp -20C..100C step 20C probe(VOUT)
+        }
+    "#;
+    let c_tc = parse_kirch(tc_dsl).expect("parse tc");
+    let sim_tc = run_all_simulations(&c_tc).expect("sim tc");
+    let ts = &sim_tc.temp_sweeps[0];
+    let last_idx = ts.temps_c.len() - 1;
+    assert!((ts.temps_c[last_idx] - 100.0).abs() < 1e-6);
+    let dt = 100.0 - kirch::spice::T_NOM_C;
+    let r1_hot = 1000.0 * (1.0 + 1e-3 * dt + 2e-6 * dt * dt);
+    let exp_vout = 10.0 * (1000.0 / (r1_hot + 1000.0));
+    let act_vout = ts.traces["VOUT"][last_idx];
+    assert!(
+        ((act_vout - exp_vout) / exp_vout).abs() < 1e-4,
+        "TC1/TC2 Vout={act_vout:.6}V vs exact {exp_vout:.6}V"
+    );
+
+    // 2. Passive 6dB matched T-attenuator: unconditionally stable (K > 1, |Delta| < 1)
+    let atten_dsl = r#"
+        board "6dB RF Attenuator" { size: 40mm x 26mm; layers: 2 }
+        parts {
+            R1: res_0603 = 16.61
+            R2: res_0603 = 16.61
+            R3: res_0603 = 66.94
+        }
+        nets {
+            P1  { R1.1 }
+            MID { R1.2, R2.1, R3.1 }
+            P2  { R2.2 }
+            GND { R3.2 }
+        }
+        sim {
+            sparam 1MHz..100MHz pts 20 z0=50ohm port1(P1) port2(P2)
+        }
+    "#;
+    let c_att = parse_kirch(atten_dsl).expect("parse atten");
+    let sim_att = run_all_simulations(&c_att).expect("sim atten");
+    let sp_att = &sim_att.sparams[0];
+    assert!(sp_att.unconditionally_stable, "passive 6dB attenuator must be unconditionally stable");
+    // Analytical: |S21| = |S12| = 0.5012 => |Delta| = 0.2512, K = (1 + 0.2512^2) / (2 * 0.2512) = 2.116
+    assert!(sp_att.min_rollett_k > 2.0 && sp_att.min_rollett_k < 2.25, "K={}", sp_att.min_rollett_k);
+    assert!(sp_att.max_delta_mag < 0.30, "|Delta|={}", sp_att.max_delta_mag);
+    let diags_att = audit_pdn_impedance(&sim_att);
+    assert!(diags_att.iter().all(|d| d.code != "SIM-RFSTAB"));
+
+    // 3. Potentially unstable active RF amplifier (high gm + feedback capacitor -> K < 1 -> SIM-RFSTAB!)
+    let amp_dsl = r#"
+        board "Active RF Amp" { size: 40mm x 26mm; layers: 2 }
+        parts {
+            R1: res_0603 = 500
+            R2: res_0603 = 500
+            CFB: cap_0603 = 10pF
+        }
+        nets {
+            P1  { R1.1, CFB.1 }
+            P2  { R2.1, CFB.2 }
+            GND { R1.2, R2.2 }
+        }
+        sim {
+            vccs G1 (P2, GND, P1, GND) gm=0.12
+            sparam 10MHz..500MHz pts 40 z0=50ohm port1(P1) port2(P2)
+        }
+    "#;
+    let c_amp = parse_kirch(amp_dsl).expect("parse rf amp");
+    let sim_amp = run_all_simulations(&c_amp).expect("sim rf amp");
+    let sp_amp = &sim_amp.sparams[0];
+    assert!(
+        !sp_amp.unconditionally_stable && sp_amp.min_rollett_k < 1.0,
+        "expected potentially unstable RF amp (K < 1), got K={:.4}, |Delta|={:.4}",
+        sp_amp.min_rollett_k,
+        sp_amp.max_delta_mag
+    );
+    let diags_amp = audit_pdn_impedance(&sim_amp);
+    assert!(
+        diags_amp.iter().any(|d| d.code == "SIM-RFSTAB"),
+        "expected SIM-RFSTAB warning, got {diags_amp:?}"
+    );
+    let json_s = compile_and_simulate_json(amp_dsl).expect("wasm sparam json");
+    assert!(json_s.contains("\"min_rollett_k\"") && json_s.contains("\"unconditionally_stable\""));
+}
