@@ -916,6 +916,25 @@ pub fn evaluate_hardware(
             });
         }
     }
+    for ct in &si.crosstalk {
+        if ct.violates_3w && ct.parallel_length_mm >= 4.0 && ct.crosstalk_pct >= 2.0 {
+            si_diags.push(Diagnostic {
+                code: "SI-004".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "3W Rule / Crosstalk ({}/{} on {}): {:.2}mm parallel run at {:.2}mm spacing (< 3W={:.2}mm), NEXT ≈ {:.1}% (Kb={:.2})",
+                    ct.net_a,
+                    ct.net_b,
+                    ct.layer,
+                    ct.parallel_length_mm,
+                    ct.spacing_mm,
+                    ct.min_3w_spacing_mm,
+                    ct.crosstalk_pct,
+                    ct.kb_ratio
+                ),
+            });
+        }
+    }
 
     EvalReport {
         erc,

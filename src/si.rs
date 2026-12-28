@@ -15,6 +15,13 @@ const IPC2221_K_INNER: f64 = 0.024;
 const IPC2221_B: f64 = 0.44;
 const IPC2221_C: f64 = 0.725;
 
+/// Microstrip Near-End Crosstalk (NEXT) coupling factor `K_b ≈ 1 / (1 + (s/h)^2)`,
+/// where `spacing_mm` is center-to-center trace spacing `s` and `h_mm` is dielectric height `h`.
+pub fn microstrip_crosstalk_kb(spacing_mm: f64, h_mm: f64) -> f64 {
+    let ratio = spacing_mm.max(0.01) / h_mm.max(0.02);
+    1.0 / (1.0 + ratio * ratio)
+}
+
 /// IPC-2221 copper trace temperature rise `ΔT` (°C) for current `current_a` (A),
 /// trace width `width_mm` (mm), copper weight `copper_oz` (oz/ft²), and layer position.
 pub fn ipc2221_temp_rise_c(current_a: f64, width_mm: f64, copper_oz: f64, is_inner: bool) -> f64 {
@@ -268,11 +275,25 @@ pub struct TraceAmpacityReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct CrosstalkPairReport {
+    pub net_a: String,
+    pub net_b: String,
+    pub layer: String,
+    pub parallel_length_mm: f64,
+    pub spacing_mm: f64,
+    pub min_3w_spacing_mm: f64,
+    pub kb_ratio: f64,
+    pub crosstalk_pct: f64,
+    pub violates_3w: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct SignalIntegrityReport {
     pub stackup: StackupSummary,
     pub nets: Vec<NetImpedanceReport>,
     pub diff_pairs: Vec<DiffPairSkewReport>,
     pub ampacity: Vec<TraceAmpacityReport>,
+    pub crosstalk: Vec<CrosstalkPairReport>,
 }
 
 /// Compute stackup impedance summary from `BoardSpec`.
@@ -414,12 +435,143 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
         }
     }
 
+    let crosstalk = analyze_parallel_crosstalk(circuit, board, h);
+
     SignalIntegrityReport {
         stackup,
         nets: net_reports,
         diff_pairs,
         ampacity: Vec::new(),
+        crosstalk,
     }
+}
+
+/// Detect same-layer parallel trace runs across distinct non-ground nets (excluding intra-pair diff pairs)
+/// and evaluate 3W rule compliance & microstrip Near-End Crosstalk (`NEXT`).
+fn analyze_parallel_crosstalk(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    h_mm: f64,
+) -> Vec<CrosstalkPairReport> {
+    // Accumulate (total_parallel_mm, min_center_spacing_mm, max_width_mm) per (net_lo, net_hi, layer)
+    type PairKey = (usize, usize, u8);
+    let mut acc: BTreeMap<PairKey, (f64, f64, f64)> = BTreeMap::new();
+
+    let layer_id = |l: CopperLayer| -> u8 {
+        match l {
+            CopperLayer::FCu => 0,
+            CopperLayer::In1Cu => 1,
+            CopperLayer::In2Cu => 2,
+            CopperLayer::BCu => 3,
+        }
+    };
+
+    let same_diff_pair = |na: usize, nb: usize| -> bool {
+        matches!(
+            (&circuit.nets[na].class, &circuit.nets[nb].class),
+            (NetClass::DiffPair { pair: pa, .. }, NetClass::DiffPair { pair: pb, .. })
+                if pa.eq_ignore_ascii_case(pb)
+        )
+    };
+
+    let n_tr = board.traces.len();
+    for i in 0..n_tr {
+        let a = &board.traces[i];
+        if a.net_idx >= circuit.nets.len() || circuit.nets[a.net_idx].is_ground {
+            continue;
+        }
+        let ax = a.x1 - a.x0;
+        let ay = a.y1 - a.y0;
+        let la = ax.hypot(ay);
+        if la < 0.8 {
+            continue;
+        }
+        let uax = ax / la;
+        let uay = ay / la;
+
+        for b in board.traces.iter().skip(i + 1) {
+            if a.layer != b.layer || a.net_idx == b.net_idx || b.net_idx >= circuit.nets.len() {
+                continue;
+            }
+            if circuit.nets[b.net_idx].is_ground || same_diff_pair(a.net_idx, b.net_idx) {
+                continue;
+            }
+            let bx = b.x1 - b.x0;
+            let by = b.y1 - b.y0;
+            let lb = bx.hypot(by);
+            if lb < 0.8 {
+                continue;
+            }
+            let cos_ang = (uax * (bx / lb) + uay * (by / lb)).abs();
+            if cos_ang < 0.985 {
+                continue;
+            }
+
+            // Project B's endpoints onto A's axis
+            let t0 = (b.x0 - a.x0) * uax + (b.y0 - a.y0) * uay;
+            let t1 = (b.x1 - a.x0) * uax + (b.y1 - a.y0) * uay;
+            let ov = la.min(t0.max(t1)) - 0.0_f64.max(t0.min(t1));
+            if ov <= 0.5 {
+                continue;
+            }
+
+            // Perpendicular center-to-center spacing
+            let d0 = ((b.x0 - a.x0) * uay - (b.y0 - a.y0) * uax).abs();
+            let d1 = ((b.x1 - a.x0) * uay - (b.y1 - a.y0) * uax).abs();
+            let spacing = 0.5 * (d0 + d1);
+            let w_max = a.width.max(b.width);
+            if spacing > (5.0 * w_max).max(2.5) {
+                continue;
+            }
+
+            let (n_lo, n_hi) = if a.net_idx < b.net_idx {
+                (a.net_idx, b.net_idx)
+            } else {
+                (b.net_idx, a.net_idx)
+            };
+            let key = (n_lo, n_hi, layer_id(a.layer));
+            let entry = acc.entry(key).or_insert((0.0, f64::INFINITY, 0.0));
+            entry.0 += ov;
+            entry.1 = entry.1.min(spacing);
+            entry.2 = entry.2.max(w_max);
+        }
+    }
+
+    let mut out = Vec::new();
+    for ((n_lo, n_hi, lid), (par_len, spacing, w_max)) in acc {
+        if par_len < 2.0 {
+            continue;
+        }
+        let min_3w = 3.0 * w_max;
+        let kb = microstrip_crosstalk_kb(spacing, h_mm);
+        let len_factor = (par_len / 10.0).min(1.0);
+        let crosstalk_pct = 25.0 * kb * len_factor;
+        let violates_3w = spacing < min_3w - 1e-3;
+        let layer_name = match lid {
+            0 => "F.Cu",
+            1 => "In1.Cu",
+            2 => "In2.Cu",
+            _ => "B.Cu",
+        };
+        out.push(CrosstalkPairReport {
+            net_a: circuit.nets[n_lo].name.clone(),
+            net_b: circuit.nets[n_hi].name.clone(),
+            layer: layer_name.to_string(),
+            parallel_length_mm: par_len,
+            spacing_mm: spacing,
+            min_3w_spacing_mm: min_3w,
+            kb_ratio: kb,
+            crosstalk_pct,
+            violates_3w,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.crosstalk_pct
+            .partial_cmp(&a.crosstalk_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out.truncate(12);
+    out
 }
 
 #[cfg(test)]

@@ -18,11 +18,11 @@ use kirch::export::{
 use kirch::export_3d::validate_glb_syntax;
 use kirch::json::Json;
 use kirch::kicad_sch::{import_kicad_sch_to_dsl, parse_kicad_sch};
-use kirch::pcb::auto_place_pcb;
+use kirch::pcb::{CopperLayer, TraceSegment, auto_place_pcb};
 use kirch::pcb_render::{generate_copper_pours, place_silkscreen_labels};
 use kirch::pipeline::{run_full_build, sim_to_json};
 use kirch::router::route_pcb;
-use kirch::si::{ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c};
+use kirch::si::{ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c, microstrip_crosstalk_kb};
 use kirch::spice::run_all_simulations;
 use kirch::wasm_api::{
     bom_dsl_json, compile_and_render_svg, compile_and_simulate_json, diff_dsl_json,
@@ -1136,4 +1136,228 @@ fn test_v256_drc_010_courtyard_overlap_detection_and_autofix_separation() {
             "{path} had DRC-010 courtyard overlap: {drc:?}"
         );
     }
+}
+
+#[test]
+fn test_v257_parallel_run_crosstalk_3w_rule_and_si004() {
+    // 1. Analytical verification of microstrip crosstalk coupling ratio Kb = 1 / (1 + (s/h)^2)
+    let h = 0.21;
+    let kb_eq = microstrip_crosstalk_kb(h, h);
+    assert!(
+        (kb_eq - 0.5).abs() < 1e-9,
+        "expected Kb(s=h) == 0.5, got {kb_eq}"
+    );
+    let kb_far = microstrip_crosstalk_kb(20.0 * h, h);
+    assert!(
+        kb_far < 0.003 && (kb_far - 1.0 / 401.0).abs() < 1e-9,
+        "expected Kb(20h) == 1/401, got {kb_far}"
+    );
+    assert!(microstrip_crosstalk_kb(0.5 * h, h) > kb_eq);
+    assert!(kb_eq > microstrip_crosstalk_kb(3.0 * h, h));
+
+    // 2. Inject closely coupled parallel same-layer traces violating the 3W rule
+    let dsl = r#"
+        board "Parallel Crosstalk Test" {
+            size: 50mm x 30mm
+            layers: 4
+            thickness: 1.6mm
+            rules {
+                trace: 0.25mm
+                clearance: 0.15mm
+            }
+        }
+        parts {
+            R1: res_0603 = 1k @ (8mm, 10mm, 0deg)
+            R2: res_0603 = 1k @ (42mm, 10mm, 0deg)
+            R3: res_0603 = 1k @ (8mm, 20mm, 0deg)
+            R4: res_0603 = 1k @ (42mm, 20mm, 0deg)
+        }
+        nets {
+            CLK_A { R1.2, R2.1 }
+            SIG_B { R3.2, R4.1 }
+            GND   { R1.1, R2.2, R3.1, R4.2 } @pour
+        }
+        sim { supply CLK_A = dc(3.3V); op }
+    "#;
+    let c = parse_kirch(dsl).expect("parse crosstalk board");
+    let mut board = auto_place_pcb(&c, 0);
+    let idx_a = c.nets.iter().position(|n| n.name == "CLK_A").expect("CLK_A");
+    let idx_b = c.nets.iter().position(|n| n.name == "SIG_B").expect("SIG_B");
+
+    // Two 16 mm horizontal parallel F.Cu traces (w=0.25mm, center-to-center spacing=0.45mm < 3W=0.75mm)
+    board.traces.push(TraceSegment {
+        net_idx: idx_a,
+        layer: CopperLayer::FCu,
+        x0: 15.0,
+        y0: 15.0,
+        x1: 31.0,
+        y1: 15.0,
+        width: 0.25,
+    });
+    board.traces.push(TraceSegment {
+        net_idx: idx_b,
+        layer: CopperLayer::FCu,
+        x0: 15.0,
+        y0: 15.45,
+        x1: 31.0,
+        y1: 15.45,
+        width: 0.25,
+    });
+
+    let eval = evaluate_hardware(&c, &mut board, false);
+    assert!(
+        !eval.si.crosstalk.is_empty(),
+        "expected crosstalk pair report for closely spaced parallel traces"
+    );
+    let ct = &eval.si.crosstalk[0];
+    assert!(
+        (ct.net_a == "CLK_A" && ct.net_b == "SIG_B")
+            || (ct.net_a == "SIG_B" && ct.net_b == "CLK_A"),
+        "unexpected pair: {ct:?}"
+    );
+    assert!(ct.violates_3w, "expected 3W rule violation: {ct:?}");
+    assert!((ct.parallel_length_mm - 16.0).abs() < 0.1, "got par_len={}", ct.parallel_length_mm);
+    assert!((ct.spacing_mm - 0.45).abs() < 0.01, "got spacing={}", ct.spacing_mm);
+    assert!(ct.crosstalk_pct > 2.0, "expected crosstalk_pct > 2%, got {}", ct.crosstalk_pct);
+    assert!(
+        eval.si_diags
+            .iter()
+            .any(|d| d.code == "SI-004" && d.severity == Severity::Warning),
+        "expected SI-004 warning in si_diags, got: {:?}",
+        eval.si_diags
+    );
+
+    // Increasing spacing to 1.5mm (>= 3W = 0.75mm) must clear the 3W violation and SI-004 warning
+    board.traces[1].y0 = 16.5;
+    board.traces[1].y1 = 16.5;
+    let eval_wide = evaluate_hardware(&c, &mut board, false);
+    assert!(
+        !eval_wide.si_diags.iter().any(|d| d.code == "SI-004"),
+        "wide 1.5mm spacing must not trigger SI-004: {:?}",
+        eval_wide.si_diags
+    );
+
+    // Confirm all 5 built-in showcase boards retain 0 ERC & 0 DRC errors
+    for path in [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ] {
+        let src = fs::read_to_string(path).expect("read example");
+        let ec = parse_kirch(&src).expect("parse example");
+        let mut eb = auto_place_pcb(&ec, 0);
+        route_pcb(&ec, &mut eb, 8);
+        generate_copper_pours(&ec, &mut eb);
+        place_silkscreen_labels(&ec, &mut eb);
+        let ev = evaluate_hardware(&ec, &mut eb, false);
+        assert_eq!(ev.erc_errors(), 0, "{path} ERC errors: {:?}", ev.erc);
+        assert_eq!(ev.drc_errors(), 0, "{path} DRC errors: {:?}", ev.drc);
+    }
+}
+
+#[test]
+fn test_v257_physical_board_mass_and_symmetric_cog_telemetry() {
+    // 1. Symmetric layout: 60mm x 40mm x 1.6mm 2L FR-4 board with two identical resistors mirrored about (30, 20)
+    let sym_dsl = r#"
+        board "Symmetric Mass CoG" {
+            size: 60mm x 40mm
+            layers: 2
+            thickness: 1.6mm
+            copper_oz: 1.0
+        }
+        parts {
+            R1: res_0805 = 1k @ (15mm, 10mm, 0deg)
+            R2: res_0805 = 1k @ (45mm, 30mm, 0deg)
+        }
+        nets {
+            VIN { R1.1 }
+            MID { R1.2, R2.1 }
+            GND { R2.2 } @pour
+        }
+        sim { supply VIN = dc(5V); op }
+    "#;
+    let c_sym = parse_kirch(sym_dsl).expect("parse sym");
+    let b_sym = auto_place_pcb(&c_sym, 0);
+    let dfm_sym = analyze_dfm(&c_sym, Some(&b_sym), 10);
+    let ph = &dfm_sym.physical;
+
+    // Exact FR-4 mass: (60 * 40 * 1.6 / 1000) * 1.85 = 3.84 * 1.85 = 7.104 g
+    let expected_fr4 = (60.0 * 40.0 * 1.6 / 1000.0) * 1.85;
+    assert!(
+        (ph.fr4_mass_g - expected_fr4).abs() < 1e-6,
+        "FR4 mass mismatch: got {}, expected {expected_fr4}",
+        ph.fr4_mass_g
+    );
+    assert!(ph.copper_mass_g > 0.5 && ph.copper_mass_g < 2.0, "unexpected copper_mass_g={}", ph.copper_mass_g);
+    assert!((ph.components_mass_g - 0.020).abs() < 1e-6, "two 0805 resistors should weigh 0.020g");
+    assert!(
+        (ph.total_mass_g - (ph.fr4_mass_g + ph.copper_mass_g + ph.components_mass_g)).abs() < 1e-9
+    );
+    // Exact geometric center-of-gravity (30.0, 20.0)
+    assert!(
+        (ph.cog_x_mm - 30.0).abs() < 1e-4 && (ph.cog_y_mm - 20.0).abs() < 1e-4,
+        "expected symmetric CoG=(30.0, 20.0), got ({}, {})",
+        ph.cog_x_mm,
+        ph.cog_y_mm
+    );
+
+    // 2. Asymmetric heavy USB-C connector on the left edge shifts CoG left (cog_x < 30.0)
+    let asym_dsl = r#"
+        board "Asymmetric Mass CoG" {
+            size: 60mm x 40mm
+            layers: 2
+            thickness: 1.6mm
+        }
+        parts {
+            J1: usb_c @ (5mm, 20mm, 0deg)
+            R1: res_0805 = 1k @ (30mm, 20mm, 0deg)
+        }
+        nets {
+            VBUS { J1.VBUS, R1.1 }
+            GND  { J1.GND, R1.2 } @pour
+        }
+        sim { supply VBUS = dc(5V); op }
+    "#;
+    let c_asym = parse_kirch(asym_dsl).expect("parse asym");
+    let b_asym = auto_place_pcb(&c_asym, 0);
+    let dfm_asym = analyze_dfm(&c_asym, Some(&b_asym), 10);
+    assert!(
+        dfm_asym.physical.cog_x_mm < 28.5 && (dfm_asym.physical.cog_y_mm - 20.0).abs() < 1e-4,
+        "expected left-shifted CoG, got ({}, {})",
+        dfm_asym.physical.cog_x_mm,
+        dfm_asym.physical.cog_y_mm
+    );
+
+    // 3. Verify `kirch inspect` (terminal & --json) and `kirch bom --json` expose physical mass & CoG
+    let exe = env!("CARGO_BIN_EXE_kirch");
+    let ins_json = Command::new(exe)
+        .args(["inspect", "examples/01_usbc_ldo.kirch", "--json"])
+        .output()
+        .expect("run kirch inspect --json");
+    assert!(ins_json.status.success());
+    let ij = Json::parse(&String::from_utf8_lossy(&ins_json.stdout)).expect("valid inspect JSON");
+    let iph = ij
+        .get("dfm_summary")
+        .and_then(|d| d.get("physical"))
+        .expect("dfm_summary.physical present");
+    assert!(iph.get("total_mass_g").and_then(Json::as_f64).unwrap_or(0.0) > 2.0);
+    assert!(iph.get("cog_x_mm").and_then(Json::as_f64).unwrap_or(0.0) > 5.0);
+
+    let ins_txt = Command::new(exe)
+        .args(["inspect", "examples/01_usbc_ldo.kirch"])
+        .output()
+        .expect("run kirch inspect text");
+    assert!(ins_txt.status.success());
+    let txt = String::from_utf8_lossy(&ins_txt.stdout);
+    assert!(txt.contains("Physical: mass=") && txt.contains("CoG=("), "inspect output:\n{txt}");
+
+    let bom_json = Command::new(exe)
+        .args(["bom", "examples/01_usbc_ldo.kirch", "--json"])
+        .output()
+        .expect("run kirch bom --json");
+    assert!(bom_json.status.success());
+    let bj = Json::parse(&String::from_utf8_lossy(&bom_json.stdout)).expect("valid bom JSON");
+    assert!(bj.get("physical").and_then(|p| p.get("fr4_mass_g")).and_then(Json::as_f64).unwrap_or(0.0) > 1.0);
 }

@@ -301,3 +301,13 @@
 - **`DRC-010` 元件 Courtyard 重叠检测与 `--autofix` 自动分离 (`src/check.rs`)**：
   - 新增 `DRC-010` (Error) 检测任意两器件封装 Courtyard 重叠（防止真实 SMT 贴片吸嘴碰撞），并在 `--autofix` 启用时通过 `separate_overlapping_courtyards` 自动分离重叠器件、刷新焊盘并重新布线铺铜（全部 5 个内置真实工程 0 `DRC-010` 错误）。
 - **验证状态**：**75/75** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **935,968 B (914.0 KB <= 995 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.7` — 平行走线串扰与 3W 规则信号完整性审计 (`SI-004`) + 物理板重/铜重/2D 重心遥测
+- **平行走线串扰与 3W 规则审计 (`src/si.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - 实现 `microstrip_crosstalk_kb(s, h) = 1 / (1 + (s/h)^2)` 及 `analyze_parallel_crosstalk` 同层平行段投影重叠检测（自动跳过 GND 与 `@diff_pair` 内部成对网络），按平行长度、中心间距、3W 最小安全距与介质高度计算 `CrosstalkPairReport`（含 `kb_ratio`、`crosstalk_pct` 与 `violates_3w`），并序列化至 `si.crosstalk` JSON。
+  - 在 `evaluate_hardware` 对平行长 $\ge 4\text{ mm}$、间距违反 3W 规则且估算 NEXT $\ge 2\%$ 的网络对输出 **`SI-004`** (Warning)；理论单测校验 $K_b(s=h)=0.5$、$K_b(s=20h)=1/401$ 及紧耦合平行段触发/拉宽至 $\ge 3W$ 后消除告警，全部 5 个内置真实工程维持 **0 ERC / 0 DRC** 错误。
+- **物理整板质量、铜重与 2D 重心遥测 (`src/dfm.rs`, `src/main.rs`)**：
+  - 在 `src/dfm.rs` 新增 `PhysicalMassReport`（`fr4_mass_g`, `copper_mass_g`, `components_mass_g`, `total_mass_g`, `cog_x_mm`, `cog_y_mm`），基于真实 FR-4 密度 ($1.85\,\text{g/cm}^3$)、铜箔密度 ($8.96\,\text{g/cm}^3$)、层数/铜厚及已布局器件坐标计算整板质量与 2D 质心，输出至 `dfm_summary.physical` JSON、`kirch inspect` 与 `kirch bom` 终端报表（对称布局质心误差 `< 1e-4 mm`，非对称连接器正确偏移质心）。
+- **验证状态**：**77/77** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **952,544 B (930.2 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

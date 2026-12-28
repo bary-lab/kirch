@@ -1,6 +1,6 @@
 # `kirch` — 纯 Rust AI 原生全闭环硬件 EDA 引擎
 
-> **一个仅 `898 KB`、零第三方依赖、编译器级 `#![forbid(unsafe_code)]` 且提供浏览器 `wasm32` 内存公共 API（`wasm_api`）的纯 Rust 单二进制文件**，一站打通：**参数化层次 `subckt` 电路 + 43 种封装（含压控开关 `sw`/BGA-16/QFN-32）与原生 KiCad `.kicad_mod` / `.kicad_sch` 双向导入 → 真 MNA SPICE/RF 仿真（DC/AC/二端口 S 参数与 Touchstone `.s2p`/带断点钳位的开关电源瞬态/器件参数扫描 `sweep`/温漂/蒙特卡洛/噪声谱/FFT 失真/互感变压器 `K`/任意分段线性 `pwl`/Buck DC-DC） → 标准 SPICE3/ngspice `.cir` 导出 → 语义硬件与电气版本对比 (`kirch diff`) → 2/4 层 PCB 自动布局、BGA 45° 狗骨扇出、蛇形等长、自动 GND 缝合过孔 (`stitch_gnd`)、禁布区与泪滴 → IPC-2141 阻抗 + IPC-2221 载流温升审计与自动加宽 → 工业级多拼板 V-Cut 拼版器（`kirch panel`）→ 一键打板 `fab_gerber.zip`、Gerber/Excellon/BOM/CPL、KiCad 工程、3D `.glb` 与零 CDN 交互式 HTML5 浏览器检查器**。
+> **一个仅 `930 KB`、零第三方依赖、编译器级 `#![forbid(unsafe_code)]` 且提供浏览器 `wasm32` 内存公共 API（`wasm_api`）的纯 Rust 单二进制文件**，一站打通：**参数化层次 `subckt` 电路 + 43 种封装（含压控开关 `sw`/BGA-16/QFN-32）与原生 KiCad `.kicad_mod` / `.kicad_sch` 双向导入 → 零仿真瞬时诊断 (`kirch inspect`)、DFM/BOM 阶梯报价与整板质量/重心遥测 (`kirch bom`) → 真 MNA SPICE/RF 仿真（DC/AC/二端口 S 参数与 Touchstone `.s2p`/带断点钳位的开关电源瞬态/器件参数扫描 `sweep`/温漂/蒙特卡洛/噪声谱/FFT 失真/互感变压器 `K`/任意分段线性 `pwl`/Buck DC-DC） → 标准 SPICE3/ngspice `.cir` 导出 → 语义硬件与电气版本对比 (`kirch diff`) → 2/4 层 PCB 自动布局、BGA 45° 狗骨扇出、蛇形等长、自动 GND 缝合过孔 (`stitch_gnd`)、Courtyard 防重叠自动分离 (`DRC-010`)、禁布区与泪滴 → IPC-2141 阻抗 + IPC-2221 载流温升审计与自动加宽 + 平行走线串扰/3W 规则审计 (`SI-004`) → 工业级多拼板 V-Cut 拼版器（`kirch panel`）→ 一键打板 `fab_gerber.zip`、Gerber/Excellon/IPC-D-356/BOM/CPL、KiCad 工程、3D `.glb` 与零 CDN 交互式 HTML5 浏览器检查器**。
 
 [English README](README.md) · [竞品深度调研 (COMPETITOR_ANALYSIS.md)](COMPETITOR_ANALYSIS.md) · [性能与精度基准报告 (BENCHMARK_REPORT.md)](BENCHMARK_REPORT.md) · [全版本迭代日志 (ITERATION_LOG.md)](ITERATION_LOG.md)
 
@@ -24,8 +24,9 @@
 
 ## 核心特性与杀手级优势
 
-传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、高速信号完整性、自动布线、光学渲染和 3D/制造导出全部用纯 Rust 标准库从零实现，编译成 **832.8 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **255–342 毫秒内**一次性闭环验证电路“能不能通电、开关电源纹波稳不稳、阻抗等长达不达标、板子能不能直接打出来”。
+传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、高速信号完整性、自动布线、光学渲染和 3D/制造导出全部用纯 Rust 标准库从零实现，编译成 **930.2 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **255–342 毫秒内**一次性闭环验证电路“能不能通电、开关电源纹波稳不稳、阻抗等长与串扰达不达标、板子能不能直接打出来”。
 
+- **平行走线串扰与 3W 规则审计（`SI-004`）+ 整板物理质量与 2D 重心遥测（v2.5.7）**：在 `src/si.rs` 与 `src/check.rs` 实现同层相邻平行走线重叠段检测与微带线近端串扰耦合系数 $K_b = \frac{1}{1+(s/h)^2}$ 及 NEXT 百分比计算，对违反 3W 规则（$s < 3w$）的敏感平行段输出 **`SI-004`** 告警并接入 `si.crosstalk` JSON（全部 5 个内置真实工程维持 0 ERC / 0 DRC 错误）；在 `src/dfm.rs` 新增 FR-4 基材（$1.85\,\text{g/cm}^3$）、铜箔（$8.96\,\text{g/cm}^3$）与贴装器件质量汇总及 2D 质心 `(cog_x_mm, cog_y_mm)` 计算，同步输出至 `dfm_summary.physical` JSON 与 `kirch inspect` / `kirch bom`，便于无人机/航电质量预算与 `voigt` 模态结构联合仿真。
 - **DFM 工艺复杂度与多批量 BOM 成本估算（`kirch bom`）+ `DRC-010` 封装禁占区重叠检测与自动分离（v2.5.6）**：新增 `src/dfm.rs` 与 `kirch bom <file.kirch> [--qty 100] [--json]`，确定性计算板面积、IPC-6012 Class 2/3 与 JLCPCB Standard/Advanced 工艺档位、钻孔与焊点统计、合并 BOM 飞达数及 `qty=5/10/100/1000` 透明制板+贴片+物料阶梯报价（同步接入 `eval` / `inspect` JSON 与 `wasm_api::bom_dsl_json`）；新增 **`DRC-010`** 元件 Courtyard 重叠检测并在 `--autofix` 时自动推开重叠器件并重布线，防止 SMT 贴片吸嘴碰撞。
 - **IPC-D-356 裸板飞针电测网表与零仿真秒级诊断（`kirch inspect`，v2.5.5）**：新增标准 **IPC-D-356** 导出器（`P  JOB`、`P  UNITS CUST 1`、`317` 通孔/过孔与 `327` SMD 焊盘测试记录、`999` 终止符），随制造包自动落盘 `{slug}.ipc`（同步提供 `wasm_api::export_ipc_d356`）；新增 `kirch inspect <file.kirch> [--json]`（补齐 5/5 套件统一 `inspect` 命令），不运行仿真/布线即可毫秒级输出板材叠层、BOM 分类、网络类分布、子电路展开数、预估 Token 数与静态 ERC 汇总。
 - **射频二端口 S 参数提取（Touchstone `.s2p`）与 DRC 安全 GND 自动缝合过孔（`stitch_gnd`，v2.5.4）**：复用复数 AC MNA 引擎支持 `sparam 1kHz..100MHz pts 100 z0=50ohm port1(VIN) port2(VOUT)`，精确求解 $S_{11},S_{21},S_{12},S_{22}$、回波损耗、插入损耗与 VSWR（无损二阶 LC 巴特沃斯全频段幺正无源性 $|S_{11}|^2+|S_{21}|^2=1.0000$ 误差 `< 1e-4`）并直出 Touchstone 1.1 `.s2p` 文件；支持 `stitch_gnd: 4.0mm` / `--stitch-gnd` 自动布置板边屏蔽环与内部网格 GND 缝合过孔，严格避让禁布区/焊盘/走线，保持 **0 DRC**。
@@ -63,7 +64,7 @@
 
 ## 快速上手
 
-### 1. 编译超轻单二进制（`833 KB`）
+### 1. 编译超轻单二进制（`930 KB`）
 
 ```bash
 cargo build --profile release-lite

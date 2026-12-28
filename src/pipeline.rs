@@ -365,11 +365,30 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         })
         .collect();
 
+    let crosstalk: Vec<Json> = si
+        .crosstalk
+        .iter()
+        .map(|ct| {
+            Json::obj(vec![
+                ("net_a", Json::str_val(&ct.net_a)),
+                ("net_b", Json::str_val(&ct.net_b)),
+                ("layer", Json::str_val(&ct.layer)),
+                ("parallel_length_mm", Json::Number(r2(ct.parallel_length_mm))),
+                ("spacing_mm", Json::Number(r3(ct.spacing_mm))),
+                ("min_3w_spacing_mm", Json::Number(r3(ct.min_3w_spacing_mm))),
+                ("kb_ratio", Json::Number(r3(ct.kb_ratio))),
+                ("crosstalk_pct", Json::Number(r2(ct.crosstalk_pct))),
+                ("violates_3w", Json::Bool(ct.violates_3w)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("stackup", stackup),
         ("controlled_nets", Json::Array(nets)),
         ("diff_pairs", Json::Array(diff_pairs)),
         ("ampacity", Json::Array(ampacity)),
+        ("crosstalk", Json::Array(crosstalk)),
     ])
 }
 

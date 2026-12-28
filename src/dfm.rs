@@ -36,6 +36,16 @@ pub struct QtyQuote {
 }
 
 #[derive(Debug, Clone)]
+pub struct PhysicalMassReport {
+    pub fr4_mass_g: f64,
+    pub copper_mass_g: f64,
+    pub components_mass_g: f64,
+    pub total_mass_g: f64,
+    pub cog_x_mm: f64,
+    pub cog_y_mm: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct DfmSummary {
     pub board_area_cm2: f64,
     pub layers: u8,
@@ -51,9 +61,122 @@ pub struct DfmSummary {
     pub total_solder_joints: usize,
     pub total_drills: usize,
     pub unique_drill_tools: usize,
+    pub physical: PhysicalMassReport,
     pub bom: Vec<BomLineItem>,
     pub requested_quote: QtyQuote,
     pub price_breaks: Vec<QtyQuote>,
+}
+
+fn component_mass_g(kind: PartKind, body_w: f64, body_h: f64, pin_count: usize, footprint: &str) -> f64 {
+    let fp = footprint.to_ascii_lowercase();
+    match kind {
+        PartKind::Resistor | PartKind::Capacitor | PartKind::Fuse => {
+            if fp.contains("cp_") || fp.contains("radial") {
+                0.35
+            } else if fp.contains("1206") {
+                0.025
+            } else if fp.contains("0805") {
+                0.010
+            } else if fp.contains("0402") {
+                0.002
+            } else {
+                0.004
+            }
+        }
+        PartKind::Inductor => {
+            if fp.contains("1210") {
+                0.12
+            } else if fp.contains("0603") {
+                0.006
+            } else {
+                0.020
+            }
+        }
+        PartKind::Diode | PartKind::Schottky | PartKind::Zener | PartKind::Led => 0.015,
+        PartKind::Npn | PartKind::Pnp | PartKind::Nmos | PartKind::Pmos => {
+            if fp.contains("to-252") { 0.32 } else { 0.012 }
+        }
+        PartKind::OpAmp | PartKind::Timer555 | PartKind::VSwitch => 0.08,
+        PartKind::Ldo => {
+            if fp.contains("sot-223") { 0.12 } else { 0.018 }
+        }
+        PartKind::Crystal => 0.025,
+        PartKind::Switch => 0.18,
+        PartKind::Sensor => 0.05,
+        PartKind::Mcu => (body_w * body_h * 0.006).clamp(0.15, 2.8),
+        PartKind::Connector => {
+            if fp.contains("usb_c") {
+                0.85
+            } else if fp.contains("jack") {
+                1.40
+            } else {
+                0.08 * (pin_count.max(1) as f64)
+            }
+        }
+    }
+}
+
+fn compute_physical_mass(circuit: &Circuit, board: Option<&PcbBoard>) -> PhysicalMassReport {
+    const FR4_DENSITY_G_CM3: f64 = 1.85;
+    const CU_DENSITY_G_CM3: f64 = 8.96;
+
+    let w = circuit.board.width_mm;
+    let h = circuit.board.height_mm;
+    let area_mm2 = w * h;
+    let fr4_vol_cm3 = (area_mm2 * circuit.board.thickness_mm) / 1000.0;
+    let fr4_mass_g = fr4_vol_cm3 * FR4_DENSITY_G_CM3;
+
+    // Effective copper thickness across outer + inner layers (weighted by typical pour fill factor)
+    let outer_cu_mm = circuit.board.copper_thickness_mm();
+    let eff_cu_mm = if circuit.board.layers >= 4 {
+        2.0 * outer_cu_mm * 0.65 + 2.0 * 0.0175 * 0.85
+    } else {
+        2.0 * outer_cu_mm * 0.65
+    };
+    let copper_mass_g = ((area_mm2 * eff_cu_mm) / 1000.0) * CU_DENSITY_G_CM3;
+
+    let bare_mass = fr4_mass_g + copper_mass_g;
+    let mut sum_mx = bare_mass * (w * 0.5);
+    let mut sum_my = bare_mass * (h * 0.5);
+    let mut components_mass_g = 0.0;
+
+    for (p_idx, part) in circuit.parts.iter().enumerate() {
+        let m = component_mass_g(
+            part.spec.kind,
+            part.spec.body_w,
+            part.spec.body_h,
+            part.spec.pins.len(),
+            &part.spec.footprint_name,
+        );
+        let (px, py) = if let Some(b) = board
+            && let Some(pl) = b.placements.iter().find(|pl| pl.part_idx == p_idx)
+        {
+            (pl.x, pl.y)
+        } else if let Some((fx, fy, _)) = part.fixed_placement {
+            (fx, fy)
+        } else {
+            (w * 0.5, h * 0.5)
+        };
+        components_mass_g += m;
+        sum_mx += m * px;
+        sum_my += m * py;
+    }
+
+    let total_mass_g = bare_mass + components_mass_g;
+    let (cog_x_mm, cog_y_mm) = if total_mass_g > 1e-9 {
+        (sum_mx / total_mass_g, sum_my / total_mass_g)
+    } else {
+        (w * 0.5, h * 0.5)
+    };
+
+    PhysicalMassReport {
+        fr4_mass_g,
+        copper_mass_g,
+        components_mass_g,
+        total_mass_g,
+        cog_x_mm,
+        cog_y_mm,
+    }
 }
 
 fn base_unit_cost_usd(kind: PartKind, footprint: &str) -> f64 {
@@ -271,6 +394,8 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
         .map(|&q| compute_quote(q, &qp))
         .collect();
 
+    let physical = compute_physical_mass(circuit, board);
+
     DfmSummary {
         board_area_cm2: area_cm2,
         layers,
@@ -286,6 +411,7 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
         total_solder_joints: smd_joints + tht_joints,
         total_drills,
         unique_drill_tools: drill_tools_50um.len(),
+        physical,
         bom,
         requested_quote,
         price_breaks,
@@ -344,6 +470,17 @@ pub fn dfm_to_json(dfm: &DfmSummary) -> Json {
         ("total_solder_joints", Json::Number(dfm.total_solder_joints as f64)),
         ("total_drills", Json::Number(dfm.total_drills as f64)),
         ("unique_drill_tools", Json::Number(dfm.unique_drill_tools as f64)),
+        (
+            "physical",
+            Json::obj(vec![
+                ("fr4_mass_g", Json::Number(r3(dfm.physical.fr4_mass_g))),
+                ("copper_mass_g", Json::Number(r3(dfm.physical.copper_mass_g))),
+                ("components_mass_g", Json::Number(r3(dfm.physical.components_mass_g))),
+                ("total_mass_g", Json::Number(r3(dfm.physical.total_mass_g))),
+                ("cog_x_mm", Json::Number(r2(dfm.physical.cog_x_mm))),
+                ("cog_y_mm", Json::Number(r2(dfm.physical.cog_y_mm))),
+            ]),
+        ),
         ("requested_quote", quote_to_json(&dfm.requested_quote)),
         ("price_breaks", Json::Array(dfm.price_breaks.iter().map(quote_to_json).collect())),
         ("bom", Json::Array(bom_j)),
@@ -374,6 +511,16 @@ pub fn format_bom_table(board_name: &str, dfm: &DfmSummary) -> String {
         dfm.total_solder_joints,
         dfm.total_drills,
         dfm.unique_drill_tools
+    );
+    let _ = writeln!(
+        s,
+        "Physical: total={:.2}g (FR4={:.2}g, Cu={:.2}g, Parts={:.2}g) | CoG=({:.2}, {:.2})mm",
+        dfm.physical.total_mass_g,
+        dfm.physical.fr4_mass_g,
+        dfm.physical.copper_mass_g,
+        dfm.physical.components_mass_g,
+        dfm.physical.cog_x_mm,
+        dfm.physical.cog_y_mm
     );
     let _ = writeln!(
         s,

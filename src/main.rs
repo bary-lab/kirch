@@ -414,6 +414,17 @@ fn run() -> Result<(), String> {
                     circuit.sim.analyses.len(),
                     circuit.sim.assertions.len()
                 );
+                let dfm = analyze_dfm(&circuit, None, 10);
+                println!(
+                    "Physical: mass={:.2}g (FR4={:.2}g, Cu={:.2}g, Parts={:.2}g) | CoG=({:.2}, {:.2})mm | {}",
+                    dfm.physical.total_mass_g,
+                    dfm.physical.fr4_mass_g,
+                    dfm.physical.copper_mass_g,
+                    dfm.physical.components_mass_g,
+                    dfm.physical.cog_x_mm,
+                    dfm.physical.cog_y_mm,
+                    dfm.process_tier
+                );
                 println!(
                     "Source: {} lines, {} bytes (~{} tokens) | Static ERC: {} errors, {} warnings",
                     src.lines().count(),
