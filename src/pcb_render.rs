@@ -1079,13 +1079,37 @@ pub fn solve_board_thermal_map(
     let dy = bh_m / (rows as f64);
     let cell_area = dx * dy;
 
-    // Effective in-plane conductance kappa = k_eff * t_board (W/K)
+    // Effective in-plane conductance kappa = k_eff * t_board (W/K), enhanced locally by GND thermal vias
+    // using symmetric harmonic face conductance so global energy balance remains 100% exact!
     let t_board = (circuit.board.thickness_mm * 1e-3).clamp(0.4e-3, 5.0e-3);
     let t_cu = circuit.board.copper_thickness_mm() * 1e-3;
     let cu_cov = if board.layers >= 4 { 0.55 } else { 0.35 };
-    let kappa = 0.30 * t_board + 385.0 * t_cu * (board.layers as f64) * cu_cov;
-    let gx = kappa / (dx * dx);
-    let gy = kappa / (dy * dy);
+    let kappa_base = 0.30 * t_board + 385.0 * t_cu * (board.layers as f64) * cu_cov;
+
+    let mut kappa_cell = vec![kappa_base; rows * cols];
+    let gnd_idx = circuit.ground_net_idx();
+    let sigma_mm = 3.2_f64;
+    let inv_2s2 = 1.0 / (2.0 * sigma_mm * sigma_mm);
+    for v in &board.vias {
+        if gnd_idx.is_some_and(|gi| gi != v.net_idx) {
+            continue;
+        }
+        let c_lo = (((v.x - 8.0) / board.width_mm) * (cols as f64)).floor().clamp(0.0, (cols - 1) as f64) as usize;
+        let c_hi = (((v.x + 8.0) / board.width_mm) * (cols as f64)).ceil().clamp(0.0, (cols - 1) as f64) as usize;
+        let r_lo = (((v.y - 8.0) / board.height_mm) * (rows as f64)).floor().clamp(0.0, (rows - 1) as f64) as usize;
+        let r_hi = (((v.y + 8.0) / board.height_mm) * (rows as f64)).ceil().clamp(0.0, (rows - 1) as f64) as usize;
+        for r in r_lo..=r_hi {
+            let cy = ((r as f64 + 0.5) / (rows as f64)) * board.height_mm;
+            for c in c_lo..=c_hi {
+                let cx = ((c as f64 + 0.5) / (cols as f64)) * board.width_mm;
+                let d2 = (cx - v.x).powi(2) + (cy - v.y).powi(2);
+                let boost = 1.65 * (-d2 * inv_2s2).exp();
+                kappa_cell[r * cols + c] += kappa_base * boost;
+            }
+        }
+    }
+    let inv_dx2 = 1.0 / (dx * dx);
+    let inv_dy2 = 1.0 / (dy * dy);
 
     // Deposit each component's SPICE dissipation onto its footprint body cells (exact energy conservation)
     let mut q = vec![0.0_f64; rows * cols];
@@ -1119,6 +1143,7 @@ pub fn solve_board_thermal_map(
     // Initialize uniform steady-state mean rise so SOR converges in ~100 iterations with < 0.05% energy error
     let mean_rise = total_power_w / (h2 * bw_m * bh_m);
     let mut theta = vec![mean_rise; rows * cols];
+    let harm = |a: f64, b: f64| (2.0 * a * b) / (a + b).max(1e-18);
     if total_power_w > 1e-9 {
         let omega = 1.62_f64;
         for _iter in 0..1600 {
@@ -1126,23 +1151,28 @@ pub fn solve_board_thermal_map(
             for r in 0..rows {
                 for c in 0..cols {
                     let idx = r * cols + c;
+                    let kc = kappa_cell[idx];
                     let mut sum_nb = q[idx];
                     let mut diag = h2;
                     if c > 0 {
-                        sum_nb += gx * theta[idx - 1];
-                        diag += gx;
+                        let g = harm(kc, kappa_cell[idx - 1]) * inv_dx2;
+                        sum_nb += g * theta[idx - 1];
+                        diag += g;
                     }
                     if c + 1 < cols {
-                        sum_nb += gx * theta[idx + 1];
-                        diag += gx;
+                        let g = harm(kc, kappa_cell[idx + 1]) * inv_dx2;
+                        sum_nb += g * theta[idx + 1];
+                        diag += g;
                     }
                     if r > 0 {
-                        sum_nb += gy * theta[idx - cols];
-                        diag += gy;
+                        let g = harm(kc, kappa_cell[idx - cols]) * inv_dy2;
+                        sum_nb += g * theta[idx - cols];
+                        diag += g;
                     }
                     if r + 1 < rows {
-                        sum_nb += gy * theta[idx + cols];
-                        diag += gy;
+                        let g = harm(kc, kappa_cell[idx + cols]) * inv_dy2;
+                        sum_nb += g * theta[idx + cols];
+                        diag += g;
                     }
                     let target = sum_nb / diag;
                     let next = theta[idx] + omega * (target - theta[idx]);

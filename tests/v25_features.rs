@@ -4420,3 +4420,141 @@ fn test_v2523_copper_balance_dfm_cu_and_html_thermal_overlay() {
     assert!(!html.contains("<script src") && !html.contains("https://"));
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v2524_power_efficiency_exact_90pct_ripple_losses_and_sim_eff() {
+    // 1. Series loss network: Vin=10V, Rs=1 Ohm, RL=9 Ohm => Pin=10W, Pout=9W, eta=90.00% (< 0.1% err)
+    let exact_dsl = r#"
+        board "Series Efficiency 90pct" { size: 40mm x 26mm; layers: 2 }
+        parts {
+            RS: res_1206 = 1
+            RL: res_1206 = 9
+        }
+        nets {
+            VIN  { RS.1 }
+            VOUT { RS.2, RL.1 }
+            GND  { RL.2 }
+        }
+        sim {
+            supply VIN = dc(10V)
+            op
+            tran 0s..1ms step 25us probe(VOUT)
+            efficiency input(V_VIN) load(RL) min_eff=85 window_pct=25
+        }
+    "#;
+    let c_ex = parse_kirch(exact_dsl).expect("parse exact eff");
+    let sim_ex = run_all_simulations(&c_ex).expect("sim exact eff");
+    assert_eq!(sim_ex.efficiency.len(), 1);
+    let eff = &sim_ex.efficiency[0];
+    assert!(
+        (eff.efficiency_pct - 90.0).abs() < 0.1,
+        "expected 90.00% efficiency, got {:.4}%",
+        eff.efficiency_pct
+    );
+    assert!((eff.p_in_w - 10.0).abs() < 1e-3 && (eff.p_out_w - 9.0).abs() < 1e-3);
+    assert!((eff.p_loss_w - 1.0).abs() < 1e-3);
+    assert!(eff.meets_spec && audit_pdn_impedance(&sim_ex).iter().all(|d| d.code != "SIM-EFF"));
+    assert_eq!(eff.losses[0].designator, "RS");
+    assert!((eff.losses[0].loss_share_pct - 100.0).abs() < 0.2);
+
+    let wasm_j = compile_and_simulate_json(exact_dsl).expect("wasm eff json");
+    assert!(wasm_j.contains("\"efficiency\"") && wasm_j.contains("\"loss_share_pct\""));
+
+    // 2. Pulsed switching rectifier + RC filter -> non-zero ripple, multi-part losses & SIM-EFF trigger
+    let sw_dsl = r#"
+        board "Pulsed Rectifier Efficiency" { size: 42mm x 28mm; layers: 2 }
+        parts {
+            RS: res_0805 = 4
+            D1: schottky_sod123 = SS14
+            C1: cap_0805 = 22uF
+            RL: res_0805 = 10
+        }
+        nets {
+            VIN  { RS.1 }
+            VA   { RS.2, D1.A }
+            VOUT { D1.K, C1.1, RL.1 }
+            GND  { C1.2, RL.2 }
+        }
+        sim {
+            supply VIN = pulse(v1=0V, v2=10V, delay=0s, rise=1us, fall=1us, width=50us, period=100us)
+            tran 0s..2ms step 5us uic probe(VOUT)
+            efficiency input(V_VIN) load(RL) min_eff=90 window_pct=25
+        }
+    "#;
+    let c_sw = parse_kirch(sw_dsl).expect("parse sw eff");
+    let sim_sw = run_all_simulations(&c_sw).expect("sim sw eff");
+    let eff_sw = &sim_sw.efficiency[0];
+    assert!(eff_sw.output_ripple_pct > 0.1, "expected non-zero ripple, got {:.4}%", eff_sw.output_ripple_pct);
+    assert!(eff_sw.losses.iter().any(|l| l.designator == "RS") && eff_sw.losses.iter().any(|l| l.designator == "D1"));
+    assert!(!eff_sw.meets_spec && eff_sw.efficiency_pct < 90.0 && eff_sw.efficiency_pct > 30.0);
+    let diags_sw = audit_pdn_impedance(&sim_sw);
+    assert!(
+        diags_sw.iter().any(|d| d.code == "SIM-EFF"),
+        "expected SIM-EFF warning when eta={:.2}% < 90%, got {diags_sw:?}",
+        eff_sw.efficiency_pct
+    );
+}
+
+#[test]
+fn test_v2524_thermal_vias_drc_zero_and_2d_pde_temp_drop() {
+    let make_dsl = |tv: bool| {
+        format!(
+            r#"
+            board "Thermal Vias Coupling" {{
+                size: 50mm x 40mm
+                layers: 2
+                thermal_vias: {tv}
+            }}
+            parts {{
+                R1: res_1206 = 25 @ (22mm, 20mm, 0deg)
+                R2: res_1206 = 25 @ (28mm, 20mm, 0deg)
+            }}
+            nets {{
+                VIN {{ R1.1, R2.1 }}
+                GND {{ R1.2, R2.2 }} @pour
+            }}
+            sim {{
+                supply VIN = dc(5V)
+                op
+            }}
+        "#
+        )
+    };
+
+    let c_off = parse_kirch(&make_dsl(false)).expect("parse off");
+    let mut b_off = auto_place_pcb(&c_off, 0);
+    route_pcb(&c_off, &mut b_off, 6);
+    kirch::pcb_render::generate_copper_pours(&c_off, &mut b_off);
+    let ev_off = evaluate_hardware(&c_off, &mut b_off, false);
+
+    let c_on = parse_kirch(&make_dsl(true)).expect("parse on");
+    let mut b_on = auto_place_pcb(&c_on, 0);
+    route_pcb(&c_on, &mut b_on, 6);
+    kirch::pcb_render::generate_copper_pours(&c_on, &mut b_on);
+    let ev_on = evaluate_hardware(&c_on, &mut b_on, false);
+
+    assert!(
+        b_on.vias.len() >= b_off.vias.len() + 6,
+        "expected >=6 thermal vias added (off={}, on={})",
+        b_off.vias.len(),
+        b_on.vias.len()
+    );
+    assert_eq!(ev_on.drc_errors(), 0, "thermal vias must produce 0 DRC errors: {:?}", ev_on.drc);
+
+    // Energy conservation still holds (< 1%), while peak hotspot temperature drops > 3°C!
+    let expected_rise = 2.0 / (24.0 * 0.050 * 0.040);
+    let rise_on = ev_on.thermal_map.t_avg_c - ev_on.thermal_map.t_amb_c;
+    assert!(((rise_on - expected_rise) / expected_rise).abs() < 0.01);
+    let drop_c = ev_off.thermal_map.t_max_c - ev_on.thermal_map.t_max_c;
+    assert!(
+        drop_c > 3.0,
+        "expected thermal vias to reduce hotspot Tmax by > 3.0°C (off={:.2}°C, on={:.2}°C, drop={drop_c:.2}°C)",
+        ev_off.thermal_map.t_max_c,
+        ev_on.thermal_map.t_max_c
+    );
+
+    // Verify thermal vias are exported cleanly into Excellon drill file
+    let drl = kirch::export::generate_excellon_drill(&b_on);
+    kirch::export::validate_excellon_syntax(&drl).expect("valid drl with thermal vias");
+    assert!(drl.lines().filter(|l| l.starts_with('X')).count() >= b_on.vias.len());
+}

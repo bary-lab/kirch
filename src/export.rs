@@ -1608,6 +1608,9 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
                 let src_n = spice_card_name('V', input_source);
                 let _ = writeln!(s, ".TF V({out_n}) {src_n}");
             }
+            AnalysisSpec::Efficiency { input_source, load_part, min_eff_pct, .. } => {
+                let _ = writeln!(s, "* efficiency input={input_source} load={load_part} min_eff={min_eff_pct:.1}%");
+            }
         }
     }
 

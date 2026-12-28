@@ -1136,7 +1136,31 @@ pub fn evaluate_hardware(
     }
 
     // 2D steady-state board thermal conduction PDE solver & hotspot coupling audit (`THERM-003`)
-    let thermal_map = solve_board_thermal_map(circuit, board, &part_powers);
+    let mut thermal_map = solve_board_thermal_map(circuit, board, &part_powers);
+    if autofix {
+        let hot_des: Vec<String> = part_powers
+            .iter()
+            .filter(|pp| pp.power_w >= 0.25)
+            .map(|pp| pp.designator.clone())
+            .collect();
+        if !hot_des.is_empty() || thermal_map.t_max_c > 85.0 {
+            let prev_t = thermal_map.t_max_c;
+            let added = crate::router::place_thermal_vias(
+                circuit,
+                board,
+                if hot_des.is_empty() { None } else { Some(&hot_des) },
+            );
+            if added > 0 {
+                generate_copper_pours(circuit, board);
+                thermal_map = solve_board_thermal_map(circuit, board, &part_powers);
+                autofix_attempts += 1;
+                autofix_applied.push(format!(
+                    "Thermal autofix: placed {added} GND thermal vias (Tmax {:.1}°C -> {:.1}°C)",
+                    prev_t, thermal_map.t_max_c
+                ));
+            }
+        }
+    }
     if thermal_map.t_max_c > 85.0 {
         push_diag(&mut thermal, "THERM-003", Severity::Warning, format!(
             "Board-level coupled hotspot temperature {:.1}°C > 85.0°C at ({:.1},{:.1})mm (avg {:.1}°C, P={:.2}W) — spread hot parts or add thermal vias",
@@ -1543,6 +1567,14 @@ pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
             push_diag(&mut diags, "SIM-RFSTAB", Severity::Warning, format!(
                 "RF 2-port ({} -> {}) potentially unstable: min Rollett K={:.3}, max |Δ|={:.3} (requires K > 1 and |Δ| < 1)",
                 sp.port1_net, sp.port2_net, sp.min_rollett_k, sp.max_delta_mag
+            ));
+        }
+    }
+    for eff in &sim.efficiency {
+        if !eff.meets_spec {
+            push_diag(&mut diags, "SIM-EFF", Severity::Warning, format!(
+                "Power conversion efficiency ({} -> {}) = {:.2}% < spec {:.1}% (Pin={:.3}W, Pout={:.3}W, Ploss={:.3}W)",
+                eff.input_source, eff.load_part, eff.efficiency_pct, eff.min_eff_pct, eff.p_in_w, eff.p_out_w, eff.p_loss_w
             ));
         }
     }

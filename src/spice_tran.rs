@@ -244,6 +244,21 @@ pub(crate) fn run_transient_analysis(
     uic: bool,
     probes: &[String],
 ) -> Result<TransientResult, String> {
+    run_transient_with_states(circuit, netlist, x_op, t_start, t_stop, t_step, uic, probes, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_transient_with_states(
+    circuit: &Circuit,
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    t_start: f64,
+    t_stop: f64,
+    t_step: f64,
+    uic: bool,
+    probes: &[String],
+    capture_states: bool,
+) -> Result<TransientResult, String> {
     if t_stop <= t_start {
         return Err(format!("invalid transient window {t_start}..{t_stop}"));
     }
@@ -272,6 +287,7 @@ pub(crate) fn run_transient_analysis(
     let h_min = (h_max * 1e-4).max(1e-15);
 
     let mut time_s = Vec::with_capacity(512);
+    let mut states_flat: Vec<f64> = Vec::new();
     let mut traces: BTreeMap<String, Vec<f64>> = probe_nets
         .iter()
         .map(|p| (p.clone(), Vec::with_capacity(512)))
@@ -290,9 +306,13 @@ pub(crate) fn run_transient_analysis(
     let record_point = |t: f64,
                         x_cur: &[f64],
                         time_vec: &mut Vec<f64>,
+                        state_vec: &mut Vec<f64>,
                         trace_map: &mut BTreeMap<String, Vec<f64>>| {
         if t >= t_start - 1e-15 {
             time_vec.push(t);
+            if capture_states {
+                state_vec.extend_from_slice(x_cur);
+            }
             for p in &probe_nets {
                 let p_trim = p.trim();
                 let v = if (p_trim.starts_with("I(") || p_trim.starts_with("i(")) && p_trim.ends_with(')') {
@@ -316,7 +336,7 @@ pub(crate) fn run_transient_analysis(
     };
 
     let mut t = 0.0_f64;
-    record_point(t, &x, &mut time_s, &mut traces);
+    record_point(t, &x, &mut time_s, &mut states_flat, &mut traces);
 
     let mut h = (h_max * 0.5).max(h_min);
     let mut step_count = 0usize;
@@ -376,7 +396,7 @@ pub(crate) fn run_transient_analysis(
 
                     x = x_next;
                     t = t_next;
-                    record_point(t, &x, &mut time_s, &mut traces);
+                    record_point(t, &x, &mut time_s, &mut states_flat, &mut traces);
 
                     // Adapt next step size
                     if latch_flipped {
@@ -464,6 +484,8 @@ pub(crate) fn run_transient_analysis(
         time_s,
         traces,
         stats,
+        state_dim: if capture_states { dim } else { 0 },
+        states_flat,
     })
 }
 

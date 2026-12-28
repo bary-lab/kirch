@@ -333,6 +333,8 @@ pub struct TransientResult {
     pub time_s: Vec<f64>,
     pub traces: BTreeMap<String, Vec<f64>>,
     pub stats: BTreeMap<String, ChannelStats>,
+    pub(crate) state_dim: usize,
+    pub(crate) states_flat: Vec<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -578,6 +580,28 @@ pub struct TransferFunctionResult {
     pub r_out_ohm: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct EfficiencyLossItem {
+    pub designator: String,
+    pub power_w: f64,
+    pub loss_share_pct: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct EfficiencyResult {
+    pub input_source: String,
+    pub load_part: String,
+    pub p_in_w: f64,
+    pub p_out_w: f64,
+    pub p_loss_w: f64,
+    pub efficiency_pct: f64,
+    pub min_eff_pct: f64,
+    pub output_v_avg: f64,
+    pub output_ripple_pct: f64,
+    pub meets_spec: bool,
+    pub losses: Vec<EfficiencyLossItem>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -596,6 +620,7 @@ pub struct SimReport {
     pub psrr: Vec<PsrrResult>,
     pub sensitivity: Vec<SensitivityResult>,
     pub transfer_functions: Vec<TransferFunctionResult>,
+    pub efficiency: Vec<EfficiencyResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -1791,6 +1816,176 @@ fn run_transfer_function(
     })
 }
 
+/// Power conversion efficiency & component loss breakdown over steady-state transient window (or DC OP).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_efficiency_analysis(
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    tran: Option<&TransientResult>,
+    input_source: &str,
+    load_part: &str,
+    min_eff_pct: f64,
+    window_pct: f64,
+) -> Result<EfficiencyResult, String> {
+    let alt_src = format!("V_{input_source}");
+    let (src_name, src_np, src_nn, src_br) = netlist
+        .elements
+        .iter()
+        .find_map(|e| match e {
+            SpiceElem::VSource { name, n_pos, n_neg, branch, .. }
+                if name.eq_ignore_ascii_case(input_source) || name.eq_ignore_ascii_case(&alt_src) =>
+            {
+                Some((name.clone(), *n_pos, *n_neg, *branch))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| format!("efficiency analysis references unknown input VSource '{input_source}'"))?;
+
+    let (load_name, load_n1, load_n2, load_r) = netlist
+        .elements
+        .iter()
+        .find_map(|e| match e {
+            SpiceElem::Resistor { name, n1, n2, r, .. } if name.eq_ignore_ascii_case(load_part) => {
+                Some((name.clone(), *n1, *n2, *r))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| format!("efficiency analysis references unknown load resistor '{load_part}'"))?;
+
+    let vt = thermal_voltage(netlist.temp_c);
+    let inst_power_at = |x: &[f64]| -> (f64, f64, f64, Vec<(String, f64)>) {
+        let vin = node_v(x, src_np) - node_v(x, src_nn);
+        let i_in = -x.get(netlist.num_nodes + src_br).copied().unwrap_or(0.0);
+        let p_in = (vin * i_in).max(0.0);
+        let v_ld = node_v(x, load_n1) - node_v(x, load_n2);
+        let p_out = (v_ld * v_ld) / load_r.max(1e-6);
+
+        let mut part_p = Vec::new();
+        for elem in &netlist.elements {
+            match elem {
+                SpiceElem::Resistor { name, n1, n2, r, .. } if !name.eq_ignore_ascii_case(&load_name) => {
+                    let v = node_v(x, *n1) - node_v(x, *n2);
+                    part_p.push((name.clone(), (v * v) / r.max(1e-6)));
+                }
+                SpiceElem::Diode { name, n_a, n_k, is, n_id, vz, .. } => {
+                    let vd = node_v(x, *n_a) - node_v(x, *n_k);
+                    let (id, _) = diode_iv_vt(vd, *is, *n_id, *vz, vt);
+                    part_p.push((name.clone(), (id * vd).abs()));
+                }
+                SpiceElem::VSwitch { name, n1, n2, n_cp, n_cn, r_on, r_off, v_th, v_hyst, .. } => {
+                    let vs = node_v(x, *n1) - node_v(x, *n2);
+                    let vc = node_v(x, *n_cp) - node_v(x, *n_cn);
+                    let (g, _) = vswitch_eval(vc, *r_on, *r_off, *v_th, *v_hyst);
+                    part_p.push((name.clone(), g * vs * vs));
+                }
+                _ => {}
+            }
+        }
+        (p_in, p_out, v_ld, part_p)
+    };
+
+    let (p_in_w, p_out_w, output_v_avg, output_ripple_pct, raw_losses) =
+        if let Some(tr) = tran
+            && tr.state_dim > 0
+            && tr.time_s.len() >= 2
+            && tr.states_flat.len() == tr.time_s.len() * tr.state_dim
+        {
+            let d = tr.state_dim;
+            let state_at = |i: usize| &tr.states_flat[i * d..(i + 1) * d];
+            let t0 = tr.time_s[0];
+            let t1 = tr.time_s[tr.time_s.len() - 1];
+            let win_frac = (window_pct / 100.0).clamp(0.05, 1.0);
+            let t_cut = t1 - (t1 - t0) * win_frac;
+            let start_i = tr
+                .time_s
+                .iter()
+                .position(|&tv| tv >= t_cut)
+                .unwrap_or(0)
+                .min(tr.time_s.len() - 2);
+
+            let mut sum_dt = 0.0_f64;
+            let mut int_pin = 0.0_f64;
+            let mut int_pout = 0.0_f64;
+            let mut int_vout = 0.0_f64;
+            let mut v_min = f64::INFINITY;
+            let mut v_max = f64::NEG_INFINITY;
+
+            let (mut p_in_prev, mut p_out_prev, mut v_prev, mut pp_prev) = inst_power_at(state_at(start_i));
+            v_min = v_min.min(v_prev);
+            v_max = v_max.max(v_prev);
+            let mut acc_parts: Vec<(String, f64)> = pp_prev.iter().map(|(n, _)| (n.clone(), 0.0)).collect();
+
+            for idx in (start_i + 1)..tr.time_s.len() {
+                let dt = (tr.time_s[idx] - tr.time_s[idx - 1]).max(0.0);
+                let (p_in_c, p_out_c, v_c, pp_c) = inst_power_at(state_at(idx));
+                v_min = v_min.min(v_c);
+                v_max = v_max.max(v_c);
+                int_pin += 0.5 * (p_in_prev + p_in_c) * dt;
+                int_pout += 0.5 * (p_out_prev + p_out_c) * dt;
+                int_vout += 0.5 * (v_prev + v_c) * dt;
+                for (k, (_, acc)) in acc_parts.iter_mut().enumerate() {
+                    if k < pp_prev.len() && k < pp_c.len() {
+                        *acc += 0.5 * (pp_prev[k].1 + pp_c[k].1) * dt;
+                    }
+                }
+                sum_dt += dt;
+                p_in_prev = p_in_c;
+                p_out_prev = p_out_c;
+                v_prev = v_c;
+                pp_prev = pp_c;
+            }
+            let inv_dt = if sum_dt > 1e-18 { 1.0 / sum_dt } else { 1.0 };
+            let v_avg = int_vout * inv_dt;
+            let rip = if v_avg.abs() > 1e-9 {
+                ((v_max - v_min).max(0.0) / v_avg.abs()) * 100.0
+            } else {
+                0.0
+            };
+            for (_, v) in &mut acc_parts {
+                *v *= inv_dt;
+            }
+            (int_pin * inv_dt, int_pout * inv_dt, v_avg, rip, acc_parts)
+        } else {
+            let (p_in, p_out, v_ld, pp) = inst_power_at(x_op);
+            (p_in, p_out, v_ld, 0.0, pp)
+        };
+
+    let p_loss_w = (p_in_w - p_out_w).max(0.0);
+    let efficiency_pct = if p_in_w > 1e-12 {
+        ((p_out_w / p_in_w) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let loss_denom = p_loss_w.max(raw_losses.iter().map(|(_, p)| *p).sum::<f64>()).max(1e-12);
+    let mut losses: Vec<EfficiencyLossItem> = raw_losses
+        .into_iter()
+        .filter(|(_, p)| *p > 1e-9)
+        .map(|(designator, power_w)| EfficiencyLossItem {
+            designator,
+            power_w,
+            loss_share_pct: (power_w / loss_denom) * 100.0,
+        })
+        .collect();
+    crate::math::compact_sort_by(&mut losses, |a, b| {
+        b.power_w.partial_cmp(&a.power_w).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    Ok(EfficiencyResult {
+        input_source: src_name,
+        load_part: load_name,
+        p_in_w,
+        p_out_w,
+        p_loss_w,
+        efficiency_pct,
+        min_eff_pct,
+        output_v_avg,
+        output_ripple_pct,
+        meets_spec: efficiency_pct >= min_eff_pct,
+        losses,
+    })
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stamp_vcvs_mna(
@@ -2385,7 +2580,12 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 uic,
                 probes,
             } => {
-                let res = crate::spice_tran::run_transient_analysis(
+                let need_states = circuit
+                    .sim
+                    .analyses
+                    .iter()
+                    .any(|a| matches!(a, AnalysisSpec::Efficiency { .. }));
+                let res = crate::spice_tran::run_transient_with_states(
                     circuit,
                     &netlist,
                     &x_op,
@@ -2394,6 +2594,7 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     *t_step,
                     *uic,
                     probes,
+                    need_states,
                 )?;
                 report.transients.push(res);
             }
@@ -2584,6 +2785,23 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
             AnalysisSpec::TransferFunction { output_net, input_source } => {
                 let tf = run_transfer_function(&netlist, &x_op, output_net, input_source)?;
                 report.transfer_functions.push(tf);
+            }
+            AnalysisSpec::Efficiency {
+                input_source,
+                load_part,
+                min_eff_pct,
+                window_pct,
+            } => {
+                let eff = run_efficiency_analysis(
+                    &netlist,
+                    &x_op,
+                    report.transients.first(),
+                    input_source,
+                    load_part,
+                    *min_eff_pct,
+                    *window_pct,
+                )?;
+                report.efficiency.push(eff);
             }
         }
     }

@@ -245,6 +245,13 @@ fn print_sim_summary(rep: &kirch::spice::SimReport) {
             format_eng(t.r_out_ohm, "Ω")
         );
     }
+    for e in &rep.efficiency {
+        let st = if e.meets_spec { "PASS" } else { "LOW" };
+        println!(
+            "SPICE Eff ({}->{}): {:.2}% (>={:.1}%) Pin={:.3}W Pout={:.3}W Rip={:.2}% [{st}]",
+            e.input_source, e.load_part, e.efficiency_pct, e.min_eff_pct, e.p_in_w, e.p_out_w, e.output_ripple_pct
+        );
+    }
     for a in &rep.assertions {
         println!(
             "Assert [{}]: {} (actual={:.4})",

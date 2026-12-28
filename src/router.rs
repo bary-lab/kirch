@@ -382,6 +382,126 @@ pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usiz
 
     // Optional automatic DRC-safe GND via stitching (perimeter shielding ring + interior grid)
     let _ = stitch_gnd_vias(circuit, board);
+
+    // Optional automatic DRC-safe thermal via arrays around high-power components
+    if circuit.board.thermal_vias {
+        let _ = place_thermal_vias(circuit, board, None);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn is_gnd_via_spot_safe(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    gnd_idx: usize,
+    vp: Point,
+    vr: f64,
+    clr: f64,
+    gnd_via_min_sep: f64,
+) -> bool {
+    circuit
+        .board
+        .keepouts
+        .iter()
+        .all(|ko| ko.rect.dist_to_point(vp) >= vr + clr)
+        && circuit
+            .board
+            .cutouts
+            .iter()
+            .all(|co| co.rect.dist_to_point(vp) >= vr + clr + 0.15)
+        && circuit
+            .board
+            .mounting_holes
+            .iter()
+            .all(|mh| vp.dist(Point::new(mh.x_mm, mh.y_mm)) >= mh.keepout_radius_mm() + vr + clr)
+        && board
+            .pads
+            .iter()
+            .all(|p| p.rect().dist_to_point(vp) >= vr + clr)
+        && board.traces.iter().all(|tr| {
+            tr.net_idx == gnd_idx
+                || point_to_segment_dist(vp, Point::new(tr.x0, tr.y0), Point::new(tr.x1, tr.y1))
+                    >= vr + tr.width * 0.5 + clr
+        })
+        && board.vias.iter().all(|v| {
+            let min_d = if v.net_idx == gnd_idx {
+                gnd_via_min_sep
+            } else {
+                vr + v.size * 0.5 + clr
+            };
+            vp.dist(Point::new(v.x, v.y)) >= min_d
+        })
+}
+
+/// Place DRC-safe GND thermal via arrays (`0.30 mm` drill / `0.60 mm` pad) under/around hot components.
+/// Strictly checks board edges, keepouts, cutouts, mounting holes, all pads, foreign traces, and vias (0 DRC).
+#[inline(never)]
+pub fn place_thermal_vias(
+    circuit: &Circuit,
+    board: &mut PcbBoard,
+    hot_parts: Option<&[String]>,
+) -> usize {
+    let Some(gnd_idx) = circuit.ground_net_idx() else {
+        return 0;
+    };
+    let rules = &circuit.board.rules;
+    let via_drill = rules.via_drill_mm.min(0.30);
+    let via_size = rules.via_size_mm.max(via_drill + 0.28).min(0.62);
+    let vr = via_size * 0.5;
+    let clr = rules.clearance_mm + 0.06;
+    let edge_m = (rules.edge_clearance_mm + vr + 0.15).max(1.0);
+    let pitch = (via_size + clr + 0.30).max(1.10);
+
+    let mut added = 0usize;
+    for pl in &board.placements {
+        let part = &circuit.parts[pl.part_idx];
+        let is_hot = if let Some(list) = hot_parts {
+            list.iter().any(|d| d.eq_ignore_ascii_case(&part.designator))
+        } else {
+            let fp = part.spec.footprint_name.to_ascii_uppercase();
+            fp.contains("SOT-223")
+                || fp.contains("TO-252")
+                || fp.contains("QFN")
+                || fp.contains("2512")
+                || fp.contains("1206")
+                || matches!(
+                    part.spec.kind,
+                    crate::library::PartKind::Ldo | crate::library::PartKind::Nmos | crate::library::PartKind::Pmos
+                )
+        };
+        if !is_hot {
+            continue;
+        }
+
+        let br = pl.body_rect(circuit).expand(2.2);
+        let x0 = br.min_x.max(edge_m);
+        let x1 = br.max_x.min(board.width_mm - edge_m);
+        let y0 = br.min_y.max(edge_m);
+        let y1 = br.max_y.min(board.height_mm - edge_m);
+        let mut part_added = 0usize;
+        let mut gy = y0;
+        while gy <= y1 + 1e-6 && part_added < 16 {
+            let mut gx = x0;
+            while gx <= x1 + 1e-6 && part_added < 16 {
+                let vp = Point::new(gx, gy);
+                if is_gnd_via_spot_safe(circuit, board, gnd_idx, vp, vr, clr, via_size + clr) {
+                    board.vias.push(Via {
+                        net_idx: gnd_idx,
+                        x: gx,
+                        y: gy,
+                        drill: via_drill,
+                        size: via_size,
+                    });
+                    part_added += 1;
+                    added += 1;
+                }
+                gx += pitch;
+            }
+            gy += pitch;
+        }
+    }
+    added
 }
 
 /// Place DRC-safe GND stitching vias on a perimeter + interior grid when `board.stitch_gnd_mm` is set.
@@ -440,54 +560,9 @@ pub fn stitch_gnd_vias(circuit: &Circuit, board: &mut PcbBoard) -> usize {
     }
 
     let mut added = 0usize;
+    let gnd_sep = (via_size + clr).max(pitch * 0.65);
     for (vx, vy) in candidates {
-        let vp = Point::new(vx, vy);
-        // Keepouts & mechanical mounting holes
-        let ko_ok = circuit
-            .board
-            .keepouts
-            .iter()
-            .all(|ko| ko.rect.dist_to_point(vp) >= vr + clr)
-            && circuit
-                .board
-                .cutouts
-                .iter()
-                .all(|co| co.rect.dist_to_point(vp) >= vr + clr + 0.15)
-            && circuit
-                .board
-                .mounting_holes
-                .iter()
-                .all(|mh| vp.dist(Point::new(mh.x_mm, mh.y_mm)) >= mh.keepout_radius_mm() + vr + clr);
-        if !ko_ok {
-            continue;
-        }
-        // Avoid drilling over ANY pad (both foreign and same-net SMD pads)
-        let pad_ok = board
-            .pads
-            .iter()
-            .all(|p| p.rect().dist_to_point(vp) >= vr + clr);
-        if !pad_ok {
-            continue;
-        }
-        // Foreign traces
-        let trace_ok = board.traces.iter().all(|tr| {
-            tr.net_idx == gnd_idx
-                || point_to_segment_dist(vp, Point::new(tr.x0, tr.y0), Point::new(tr.x1, tr.y1))
-                    >= vr + tr.width * 0.5 + clr
-        });
-        if !trace_ok {
-            continue;
-        }
-        // Existing vias (foreign and previously placed GND stitching vias)
-        let via_ok = board.vias.iter().all(|v| {
-            let min_d = if v.net_idx == gnd_idx {
-                (via_size + clr).max(pitch * 0.65)
-            } else {
-                vr + v.size * 0.5 + clr
-            };
-            vp.dist(Point::new(v.x, v.y)) >= min_d
-        });
-        if !via_ok {
+        if !is_gnd_via_spot_safe(circuit, board, gnd_idx, Point::new(vx, vy), vr, clr, gnd_sep) {
             continue;
         }
 

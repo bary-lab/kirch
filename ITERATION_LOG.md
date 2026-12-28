@@ -495,3 +495,14 @@
   - `compute_copper_balance` 在 0.5 mm 栅格上去重统计 `F.Cu`/`B.Cu` 铺铜、走线、焊盘与过孔实际铜覆率，失衡差 `> 20%` 时触发 **`DFM-CU`** 告警防回流焊翘曲，并输出 `copper_balance` 至 `dfm_summary` JSON（内置均衡工程 0 误报）。
   - `board_viewer.html` 新增 `Thermal` 复选框开关与紧凑 0..255 热场网格叠加渲染（含热点白色十字与温度读数，支持 Top/Bottom 翻转）。
 - **验证状态**：**112/112** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **968,736 B (946.0 KB, 仅增 +32 B)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.24` — 电源瞬态转换效率与损耗分解 (`efficiency` / `SIM-EFF`) + 散热过孔阵列与 2D 热场 PDE 耦合 (`thermal_vias`)
+- **电源瞬态转换效率与器件损耗分解审计 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/spice_tran.rs`, `src/check.rs`, `src/pipeline.rs`, `src/wasm_api.rs`, `src/main.rs`)**：
+  - `sim { ... }` 新增 `efficiency input(V_IN) load(RL) [min_eff=80] [window_pct=25]`，对瞬态稳态末段窗口执行精确梯形积分（无 `tran` 时自动回退 DC OP），输出 $P_{\text{in}}$、$P_{\text{out}}$、$P_{\text{loss}}$、转换效率 $\eta\%$、输出纹波百分比及各非负载电阻/二极管/压控开关损耗占比至 `simulation.efficiency` JSON，低于 `min_eff` 触发 **`SIM-EFF`** 告警。
+  - **解析验证**：`Rs=1Ω, RL=9Ω` 串联损耗网络瞬态末段实测转换效率精确等于 **`90.00%`**（误差 `< 0.1%`）；脉动整流滤波电路精准分解 `RS` + `D1` 损耗与输出纹波并触发 `SIM-EFF`。
+- **DRC 安全散热过孔阵列 (`thermal_vias`) 与 2D 热场 PDE 物理耦合 (`src/circuit.rs`, `src/dsl.rs`, `src/router.rs`, `src/pcb_render.rs`, `src/check.rs`)**：
+  - `board { ... }` 新增 `thermal_vias: true`（`--autofix` 对 `>= 0.25W` 或热点 `> 85°C` 器件亦可自动布置），围绕发热器件安全放置 `0.30/0.60 mm` GND 散热过孔阵列（全套 DRC 校验，0 违例，同步落盘 Gerber/Excellon/KiCad/2D/3D/HTML5）。
+  - `solve_board_thermal_map` 引入过孔高斯热扩散增强 + 对称调和面导热有限体积格式，在保持全局能量守恒误差 `< 1.0%` 的前提下，开启 `thermal_vias` 使 2W 双电阻热点板峰值温度显著下降 **`> 3°C`**！
+- **验证状态**：**114/114** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,296 B (962.2 KB <= 975 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

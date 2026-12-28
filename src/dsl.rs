@@ -594,6 +594,13 @@ impl Parser {
                     }
                     board.stitch_gnd_mm = Some(v);
                 }
+                "thermal_vias" | "thermal_via" => {
+                    if matches!(self.peek().kind, TokKind::Colon | TokKind::Eq) {
+                        self.bump();
+                    }
+                    let (v, _, _) = self.expect_atom()?;
+                    board.thermal_vias = matches!(v.to_ascii_lowercase().as_str(), "true" | "on" | "yes" | "1");
+                }
                 "corner_radius" | "corner_r" | "radius" => {
                     if matches!(self.peek().kind, TokKind::Colon | TokKind::Eq) {
                         self.bump();
@@ -691,7 +698,7 @@ impl Parser {
                         self.bump();
                         c_name = s;
                     }
-                    let is_rect_pts = self.eat_kw(&["rect"]);
+                    let is_rect_pts = self.eat_kw("rect");
                     self.expect_tok(&TokKind::LParen)?;
                     let a = self.expect_eng()?;
                     self.expect_tok(&TokKind::Comma)?;
@@ -1177,9 +1184,9 @@ impl Parser {
     }
 
     #[inline(never)]
-    fn eat_kw(&mut self, kws: &[&str]) -> bool {
+    fn eat_kw(&mut self, kws: &str) -> bool {
         if let TokKind::Ident(ref s) = self.peek().kind
-            && kws.iter().any(|k| s.eq_ignore_ascii_case(k))
+            && kws.split('|').any(|k| s.eq_ignore_ascii_case(k))
         {
             self.bump();
             return true;
@@ -1444,9 +1451,9 @@ impl Parser {
                     let mut step = (stop - start).abs() / 50.0;
                     let mut probes = Vec::new();
                     loop {
-                        if self.eat_kw(&["step"]) {
+                        if self.eat_kw("step") {
                             step = self.expect_eng()?;
-                        } else if self.eat_kw(&["probe"]) {
+                        } else if self.eat_kw("probe") {
                             probes = self.parse_name_list_parens()?;
                         } else {
                             break;
@@ -1468,13 +1475,13 @@ impl Parser {
                     let mut input_source = String::new();
                     let mut output_net = String::new();
                     loop {
-                        if self.eat_kw(&["pts", "points"]) {
+                        if self.eat_kw("pts|points") {
                             points = self.expect_eng()? as usize;
-                        } else if self.eat_kw(&["input", "in"]) {
+                        } else if self.eat_kw("input|in") {
                             if let Some(s) = self.parse_first_name_parens()? {
                                 input_source = s;
                             }
-                        } else if self.eat_kw(&["output", "out", "probe"]) {
+                        } else if self.eat_kw("output|out|probe") {
                             if let Some(s) = self.parse_first_name_parens()? {
                                 output_net = s;
                             }
@@ -1503,11 +1510,11 @@ impl Parser {
                     let mut uic = false;
                     let mut probes = Vec::new();
                     loop {
-                        if self.eat_kw(&["step"]) {
+                        if self.eat_kw("step") {
                             t_step = self.expect_eng()?;
-                        } else if self.eat_kw(&["uic"]) {
+                        } else if self.eat_kw("uic") {
                             uic = true;
-                        } else if self.eat_kw(&["probe"]) {
+                        } else if self.eat_kw("probe") {
                             probes = self.parse_name_list_parens()?;
                         } else {
                             break;
@@ -1528,9 +1535,9 @@ impl Parser {
                     let mut step_c = ((t_stop_c - t_start_c).abs() / 5.0).max(5.0);
                     let mut probes = Vec::new();
                     loop {
-                        if self.eat_kw(&["step"]) {
+                        if self.eat_kw("step") {
                             step_c = self.expect_eng()?.abs().max(0.5);
-                        } else if self.eat_kw(&["probe"]) {
+                        } else if self.eat_kw("probe") {
                             probes = self.parse_name_list_parens()?;
                         } else {
                             break;
@@ -1556,7 +1563,7 @@ impl Parser {
                                 "seed" => seed = v.abs().round() as u64,
                                 _ => {}
                             }
-                        } else if self.eat_kw(&["probe"]) {
+                        } else if self.eat_kw("probe") {
                             probes = self.parse_name_list_parens()?;
                         } else {
                             break;
@@ -1637,7 +1644,7 @@ impl Parser {
                                 "peak" | "max_peak" | "peaking" => max_peaking_db = v.clamp(0.0, 40.0),
                                 _ => {}
                             }
-                        } else if self.eat_kw(&["output", "out", "probe"]) {
+                        } else if self.eat_kw("output|out|probe") {
                             output_net = self.parse_first_name_parens()?;
                         } else {
                             break;
@@ -1673,11 +1680,11 @@ impl Parser {
                         } else if let Some((a, b)) = self.try_range_eng()? {
                             f_start = a.max(1.0);
                             f_stop = b.max(10.0);
-                        } else if self.eat_kw(&["rail", "net", "probe", "output"]) {
+                        } else if self.eat_kw("rail|net|probe|output") {
                             if let Some(r) = self.parse_first_name_parens()? {
                                 rail_net = r;
                             }
-                        } else if self.eat_kw(&["pts", "points"]) {
+                        } else if self.eat_kw("pts|points") {
                             points = (self.expect_eng()?.round() as usize).clamp(16, 2000);
                         } else {
                             break;
@@ -1706,13 +1713,13 @@ impl Parser {
                     let mut output_net = String::new();
                     let mut ref_signal_vrms = 1.0_f64;
                     loop {
-                        if self.eat_kw(&["pts", "points"]) {
+                        if self.eat_kw("pts|points") {
                             points = self.expect_eng()? as usize;
-                        } else if self.eat_kw(&["output", "out", "probe"]) {
+                        } else if self.eat_kw("output|out|probe") {
                             if let Some(s) = self.parse_first_name_parens()? {
                                 output_net = s;
                             }
-                        } else if self.eat_kw(&["ref", "vref"]) {
+                        } else if self.eat_kw("ref|vref") {
                             self.expect_tok(&TokKind::LParen)?;
                             ref_signal_vrms = self.expect_eng()?.abs().max(1e-6);
                             self.expect_tok(&TokKind::RParen)?;
@@ -1735,9 +1742,9 @@ impl Parser {
                     let mut points = 1024usize;
                     let mut probes = Vec::new();
                     loop {
-                        if self.eat_kw(&["pts", "points"]) {
+                        if self.eat_kw("pts|points") {
                             points = self.expect_eng()? as usize;
-                        } else if self.eat_kw(&["probe", "output", "out"]) {
+                        } else if self.eat_kw("probe|output|out") {
                             probes = self.parse_name_list_parens()?;
                         } else {
                             break;
@@ -1763,13 +1770,13 @@ impl Parser {
                     let mut log_scale = false;
                     let mut probes = Vec::new();
                     loop {
-                        if self.eat_kw(&["pts", "points", "steps"]) {
+                        if self.eat_kw("pts|points|steps") {
                             points = self.expect_eng()?.round() as usize;
-                        } else if self.eat_kw(&["log", "dec"]) {
+                        } else if self.eat_kw("log|dec") {
                             log_scale = true;
-                        } else if self.eat_kw(&["lin", "linear"]) {
+                        } else if self.eat_kw("lin|linear") {
                             log_scale = false;
-                        } else if self.eat_kw(&["probe", "output", "out"]) {
+                        } else if self.eat_kw("probe|output|out") {
                             probes = self.parse_name_list_parens()?;
                         } else {
                             break;
@@ -1803,13 +1810,13 @@ impl Parser {
                             if matches!(k.as_str(), "z0" | "r0" | "zref") {
                                 z0_ohm = v.max(1.0);
                             }
-                        } else if self.eat_kw(&["pts", "points"]) {
+                        } else if self.eat_kw("pts|points") {
                             points = self.expect_eng()?.round() as usize;
-                        } else if self.eat_kw(&["port1", "p1", "in", "input"]) {
+                        } else if self.eat_kw("port1|p1|in|input") {
                             if let Some(s) = self.parse_first_name_parens()? {
                                 port1_net = s;
                             }
-                        } else if self.eat_kw(&["port2", "p2", "out", "output"]) {
+                        } else if self.eat_kw("port2|p2|out|output") {
                             if let Some(s) = self.parse_first_name_parens()? {
                                 port2_net = s;
                             }
@@ -1845,11 +1852,11 @@ impl Parser {
                                 "points" | "pts" => points = v.round() as usize,
                                 _ => {}
                             }
-                        } else if self.eat_kw(&["node", "net", "port", "output", "input"]) {
+                        } else if self.eat_kw("node|net|port|output|input") {
                             if let Some(s) = self.parse_first_name_parens()? {
                                 node_net = s;
                             }
-                        } else if self.eat_kw(&["pts", "points"]) {
+                        } else if self.eat_kw("pts|points") {
                             points = self.expect_eng()?.round() as usize;
                         } else {
                             break;
@@ -1882,15 +1889,15 @@ impl Parser {
                                 "points" | "pts" => points = v.round() as usize,
                                 _ => {}
                             }
-                        } else if self.eat_kw(&["supply", "rail", "in", "input"]) {
+                        } else if self.eat_kw("supply|rail|in|input") {
                             if let Some(s) = self.parse_first_name_parens()? {
                                 supply_net = s;
                             }
-                        } else if self.eat_kw(&["output", "out"]) {
+                        } else if self.eat_kw("output|out") {
                             if let Some(s) = self.parse_first_name_parens()? {
                                 output_net = s;
                             }
-                        } else if self.eat_kw(&["pts", "points"]) {
+                        } else if self.eat_kw("pts|points") {
                             points = self.expect_eng()?.round() as usize;
                         } else {
                             break;
@@ -1910,7 +1917,7 @@ impl Parser {
                 }
                 "sens" | "sensitivity" => {
                     let mut output_net = String::new();
-                    if self.eat_kw(&["output", "out", "probe", "node", "net"])
+                    if self.eat_kw("output|out|probe|node|net")
                         || matches!(self.peek().kind, TokKind::LParen)
                     {
                         if let Some(s) = self.parse_first_name_parens()? {
@@ -1930,11 +1937,11 @@ impl Parser {
                     let mut output_net = String::new();
                     let mut input_source = String::new();
                     loop {
-                        if self.eat_kw(&["output", "out", "probe", "node"]) {
+                        if self.eat_kw("output|out|probe|node") {
                             if let Some(s) = self.parse_first_name_parens()? {
                                 output_net = s;
                             }
-                        } else if self.eat_kw(&["input", "in", "source", "src"]) {
+                        } else if self.eat_kw("input|in|source|src") {
                             if let Some(s) = self.parse_first_name_parens()? {
                                 input_source = s;
                             }
@@ -1958,6 +1965,41 @@ impl Parser {
                     sim.analyses.push(AnalysisSpec::TransferFunction {
                         output_net,
                         input_source,
+                    });
+                }
+                "efficiency" | "eff" => {
+                    // efficiency input(V_IN) load(R_LOAD) [min_eff=80] [window_pct=25]
+                    let mut input_source = String::new();
+                    let mut load_part = String::new();
+                    let mut min_eff_pct = 80.0_f64;
+                    let mut window_pct = 25.0_f64;
+                    loop {
+                        if let Some((k, v)) = self.try_kv_eng()? {
+                            match k.as_str() {
+                                "min_eff" | "min" | "target" => min_eff_pct = v.clamp(1.0, 99.9),
+                                "window_pct" | "window" => window_pct = v.clamp(5.0, 100.0),
+                                _ => {}
+                            }
+                        } else if self.eat_kw("input|in|source|src") {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                input_source = s;
+                            }
+                        } else if self.eat_kw("load|rload|out") {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                load_part = s;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if input_source.is_empty() || load_part.is_empty() {
+                        return Err(format!("line {line}:{col}: efficiency requires input(SRC) and load(PART)"));
+                    }
+                    sim.analyses.push(AnalysisSpec::Efficiency {
+                        input_source,
+                        load_part,
+                        min_eff_pct,
+                        window_pct,
                     });
                 }
                 "assert" => {

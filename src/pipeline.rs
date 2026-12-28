@@ -940,6 +940,37 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let eff_json: Vec<Json> = sim
+        .efficiency
+        .iter()
+        .map(|e| {
+            let losses: Vec<Json> = e
+                .losses
+                .iter()
+                .map(|l| {
+                    Json::obj(vec![
+                        ("designator", Json::str_val(&l.designator)),
+                        ("power_w", j_r4(l.power_w)),
+                        ("loss_share_pct", j_r2(l.loss_share_pct)),
+                    ])
+                })
+                .collect();
+            Json::obj(vec![
+                ("input_source", Json::str_val(&e.input_source)),
+                ("load_part", Json::str_val(&e.load_part)),
+                ("p_in_w", j_r4(e.p_in_w)),
+                ("p_out_w", j_r4(e.p_out_w)),
+                ("p_loss_w", j_r4(e.p_loss_w)),
+                ("efficiency_pct", j_r2(e.efficiency_pct)),
+                ("min_eff_pct", j_r2(e.min_eff_pct)),
+                ("output_v_avg", j_r4(e.output_v_avg)),
+                ("output_ripple_pct", j_r3(e.output_ripple_pct)),
+                ("meets_spec", Json::Bool(e.meets_spec)),
+                ("losses", Json::Array(losses)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -956,6 +987,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("psrr", Json::Array(psrr_json)),
         ("sensitivity", Json::Array(sens_json)),
         ("transfer_function", Json::Array(tf_json)),
+        ("efficiency", Json::Array(eff_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }

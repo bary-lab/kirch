@@ -115,6 +115,8 @@ pub struct BoardSpec {
     pub prepreg_mm: Option<f64>,
     /// Optional automatic GND stitching via grid pitch in mm (e.g. `stitch_gnd: 4.0mm`).
     pub stitch_gnd_mm: Option<f64>,
+    /// Enable automatic DRC-safe GND thermal via arrays around high-power components.
+    pub thermal_vias: bool,
     /// Board outline corner fillet radius in mm (`0.0` = sharp rectangle).
     pub corner_radius_mm: f64,
     pub mounting_holes: Vec<MountingHole>,
@@ -159,6 +161,7 @@ impl Default for BoardSpec {
             copper_oz: 1.0,
             prepreg_mm: None,
             stitch_gnd_mm: None,
+            thermal_vias: false,
             corner_radius_mm: 0.0,
             mounting_holes: Vec::new(),
             keepouts: Vec::new(),
@@ -534,6 +537,13 @@ pub enum AnalysisSpec {
     TransferFunction {
         output_net: String,
         input_source: String,
+    },
+    /// Power conversion efficiency & component loss breakdown audit (`efficiency input(V_IN) load(RL) [min_eff=80] [window_pct=25]`).
+    Efficiency {
+        input_source: String,
+        load_part: String,
+        min_eff_pct: f64,
+        window_pct: f64,
     },
 }
 
