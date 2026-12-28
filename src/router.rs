@@ -154,6 +154,9 @@ fn generate_bga_dogbone_fanout(circuit: &Circuit, board: &PcbBoard) -> BgaFanout
             let safe_ko = circuit.board.keepouts.iter().all(|ko| {
                 ko.rect.dist_to_point(vp) >= via_r + clr
                     && segment_to_rect_dist(pp, vp, ko.rect) >= tr_w * 0.5 + clr
+            }) && circuit.board.cutouts.iter().all(|co| {
+                co.rect.dist_to_point(vp) >= via_r + clr
+                    && segment_to_rect_dist(pp, vp, co.rect) >= tr_w * 0.5 + clr
             });
 
             if safe_pads && safe_vias && safe_ko {
@@ -447,6 +450,11 @@ pub fn stitch_gnd_vias(circuit: &Circuit, board: &mut PcbBoard) -> usize {
             .all(|ko| ko.rect.dist_to_point(vp) >= vr + clr)
             && circuit
                 .board
+                .cutouts
+                .iter()
+                .all(|co| co.rect.dist_to_point(vp) >= vr + clr + 0.15)
+            && circuit
+                .board
                 .mounting_holes
                 .iter()
                 .all(|mh| vp.dist(Point::new(mh.x_mm, mh.y_mm)) >= mh.keepout_radius_mm() + vr + clr);
@@ -550,6 +558,9 @@ fn chamfer_traces(circuit: &Circuit, board: &mut PcbBoard) {
             && circuit.board.keepouts.iter().all(|ko| {
                 segment_to_rect_dist(p_cut_a, p_cut_b, ko.rect) >= hw + clr
             })
+            && circuit.board.cutouts.iter().all(|co| {
+                segment_to_rect_dist(p_cut_a, p_cut_b, co.rect) >= hw + clr
+            })
             && board.traces.iter().all(|tr| {
                 tr.net_idx == a.net_idx
                     || tr.layer != a.layer
@@ -613,6 +624,11 @@ fn is_meander_seg_safe(
 
     for ko in &circuit.board.keepouts {
         if segment_to_rect_dist(p0, p1, ko.rect) < hw + clr {
+            return false;
+        }
+    }
+    for co in &circuit.board.cutouts {
+        if segment_to_rect_dist(p0, p1, co.rect) < hw + clr {
             return false;
         }
     }
@@ -881,6 +897,9 @@ pub fn generate_teardrops(circuit: &Circuit, board: &mut PcbBoard) {
             }) && circuit.board.keepouts.iter().all(|ko| {
                 segment_to_rect_dist(p_b0, p_t0, ko.rect) >= clr
                     && segment_to_rect_dist(p_b1, p_t1, ko.rect) >= clr
+            }) && circuit.board.cutouts.iter().all(|co| {
+                segment_to_rect_dist(p_b0, p_t0, co.rect) >= clr
+                    && segment_to_rect_dist(p_b1, p_t1, co.rect) >= clr
             });
 
             if safe {
@@ -966,9 +985,15 @@ fn route_single_connection(
             }
         }
     }
-    for ko in &circuit.board.keepouts {
-        let ko_trace = ko.rect.expand(clr + half_w + SAFETY_MM);
-        let ko_via = ko.rect.expand(clr + via_r + SAFETY_MM);
+    for rect in circuit
+        .board
+        .keepouts
+        .iter()
+        .map(|k| k.rect)
+        .chain(circuit.board.cutouts.iter().map(|c| c.rect))
+    {
+        let ko_trace = rect.expand(clr + half_w + SAFETY_MM);
+        let ko_via = rect.expand(clr + via_r + SAFETY_MM);
         for l_idx in 0..n_layers {
             mark_rect_blocked(
                 &mut blocked[l_idx * plane_size..(l_idx + 1) * plane_size],

@@ -132,9 +132,12 @@ pub fn generate_copper_pours(circuit: &Circuit, board: &mut PcbBoard) {
             clear_circle(&mut cells, cols, rows, v.x, v.y, rad);
         }
 
-        // 4b. Subtract board keepout zones & mechanical mounting holes from copper pour
+        // 4b. Subtract board keepout zones, internal cutouts & mechanical mounting holes from copper pour
         for ko in &circuit.board.keepouts {
             clear_rect(&mut cells, cols, rows, ko.rect.expand(clearance));
+        }
+        for co in &circuit.board.cutouts {
+            clear_rect(&mut cells, cols, rows, co.rect.expand(clearance.max(0.25)));
         }
         let pour_net_name = &circuit.nets[net_idx].name;
         for mh in &circuit.board.mounting_holes {
@@ -505,6 +508,11 @@ pub fn place_silkscreen_labels(circuit: &Circuit, board: &mut PcbBoard) {
                     score += 5_000.0;
                 }
             }
+            for co in &circuit.board.cutouts {
+                if bb.intersects(co.rect.expand(0.2)) {
+                    score += 6_000.0;
+                }
+            }
             // Penalty for overlapping other silkscreen labels
             for ob in &placed_boxes {
                 if bb.intersects(*ob) {
@@ -743,9 +751,15 @@ pub fn render_pcb_png(
             }
         }
 
-        // Carve board keepout zones from copper pour
-        for ko in &circuit.board.keepouts {
-            let kr = ko.rect.expand(moat);
+        // Carve board keepout zones & internal mechanical cutouts from copper pour
+        for rect in circuit
+            .board
+            .keepouts
+            .iter()
+            .map(|k| k.rect)
+            .chain(circuit.board.cutouts.iter().map(|co| co.rect))
+        {
+            let kr = rect.expand(moat);
             let kx0 = to_px_x(kr.min_x).min(to_px_x(kr.max_x));
             let kx1 = to_px_x(kr.min_x).max(to_px_x(kr.max_x));
             let ky0 = to_px_y(kr.min_y);
@@ -977,6 +991,18 @@ pub fn render_pcb_png(
             ko_col,
             TextAlign::Center,
         );
+    }
+
+    // 6c. Render internal mechanical board cutouts / HV isolation slots
+    for co in &circuit.board.cutouts {
+        let cx0 = to_px_x(co.rect.min_x).min(to_px_x(co.rect.max_x));
+        let cx1 = to_px_x(co.rect.min_x).max(to_px_x(co.rect.max_x));
+        let cy0 = to_px_y(co.rect.min_y);
+        let cy1 = to_px_y(co.rect.max_y);
+        let cw = (cx1 - cx0).max(2.0);
+        let ch = (cy1 - cy0).max(2.0);
+        c.fill_rect(cx0, cy0, cw, ch, Color::rgb(13, 17, 23));
+        c.stroke_rect(cx0, cy0, cw, ch, 1.6, Color::rgb(180, 172, 120));
     }
 
     // 7. Unrouted airwires in bright magenta (should be ZERO on clean boards!)

@@ -525,7 +525,7 @@ fn generate_outline_gerber(circuit: &Circuit, board: &PcbBoard) -> String {
         .min(board.height_mm * 0.45);
     let w = mm_to_gerber_coord(board.width_mm);
     let h = mm_to_gerber_coord(board.height_mm);
-    let body = if r_mm > 0.05 {
+    let mut body = if r_mm > 0.05 {
         let r = mm_to_gerber_coord(r_mm);
         let wr = w - r;
         let hr = h - r;
@@ -535,6 +535,17 @@ fn generate_outline_gerber(circuit: &Circuit, board: &PcbBoard) -> String {
     } else {
         format!("D{edge_ap}*\nX0Y0D02*\nX{w}Y0D01*\nX{w}Y{h}D01*\nX0Y{h}D01*\nX0Y0D01*\n")
     };
+    // Internal milled board cutouts / HV isolation slots
+    for co in &circuit.board.cutouts {
+        let x0 = mm_to_gerber_coord(co.rect.min_x);
+        let x1 = mm_to_gerber_coord(co.rect.max_x);
+        let y0 = mm_to_gerber_coord(board.height_mm - co.rect.max_y);
+        let y1 = mm_to_gerber_coord(board.height_mm - co.rect.min_y);
+        let _ = writeln!(
+            body,
+            "X{x0}Y{y0}D02*\nX{x1}Y{y0}D01*\nX{x1}Y{y1}D01*\nX{x0}Y{y1}D01*\nX{x0}Y{y0}D01*"
+        );
+    }
     finish_gerber("Profile,NP", &circuit.board.name, &ap, &body)
 }
 
@@ -861,7 +872,7 @@ pub fn generate_kicad_pcb(circuit: &Circuit, board: &PcbBoard) -> String {
         }
     }
 
-    // Board keepout zones (KiCad rule areas forbidding tracks, vias, pads, pours, and footprints)
+    // Board keepout zones & internal mechanical cutouts
     for (ki, ko) in circuit.board.keepouts.iter().enumerate() {
         let r = ko.rect;
         let _ = writeln!(
@@ -877,6 +888,18 @@ pub fn generate_kicad_pcb(circuit: &Circuit, board: &PcbBoard) -> String {
             oy + r.max_y,
             ox + r.min_x,
             oy + r.max_y,
+        );
+    }
+    for (ci, co) in circuit.board.cutouts.iter().enumerate() {
+        let r = co.rect;
+        let _ = writeln!(
+            s,
+            "  (gr_rect (start {:.3} {:.3}) (end {:.3} {:.3}) (stroke (width 0.1) (type solid)) (fill none) (layer \"Edge.Cuts\") (uuid \"{}\"))",
+            ox + r.min_x,
+            oy + r.min_y,
+            ox + r.max_x,
+            oy + r.max_y,
+            det_uuid(1350, ci)
         );
     }
 
@@ -1580,6 +1603,11 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
                 let out_n = spice_net_lookup(circuit, output_net);
                 let _ = writeln!(s, ".SENS V({out_n})");
             }
+            AnalysisSpec::TransferFunction { output_net, input_source } => {
+                let out_n = spice_net_lookup(circuit, output_net);
+                let src_n = spice_card_name('V', input_source);
+                let _ = writeln!(s, ".TF V({out_n}) {src_n}");
+            }
         }
     }
 
@@ -1820,11 +1848,11 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
     );
     let _ = writeln!(
         s,
-        r##"<style>text{{font-family:monospace;fill:#111827}}.edge{{fill:#ffffff;stroke:#111827;stroke-width:0.35}}.dim{{stroke:#64748b;stroke-width:0.15}}.cy{{fill:none;stroke:#94a3b8;stroke-width:0.10;stroke-dasharray:0.5 0.35}}.body{{fill:#f8fafc;stroke:#1e293b;stroke-width:0.22}}.pin1-dot{{fill:#dc2626}}.fid{{fill:#0284c7}}.fid-r{{fill:none;stroke:#0284c7;stroke-width:0.16}}.hole{{fill:#e2e8f0;stroke:#334155;stroke-width:0.18}}.refdes{{font-weight:700;text-anchor:middle;dominant-baseline:central}}.tb{{fill:#f1f5f9;stroke:#334155;stroke-width:0.25}}</style>"##
+        r##"<style>text{{font-family:monospace;fill:#111827}}.edge{{fill:#ffffff;stroke:#111827;stroke-width:0.35}}.cutout{{fill:#e2e8f0;stroke:#111827;stroke-width:0.25;stroke-dasharray:0.8 0.4}}.dim{{stroke:#64748b;stroke-width:0.15}}.cy{{fill:none;stroke:#94a3b8;stroke-width:0.10;stroke-dasharray:0.5 0.35}}.body{{fill:#f8fafc;stroke:#1e293b;stroke-width:0.22}}.pin1-dot{{fill:#dc2626}}.fid{{fill:#0284c7}}.fid-r{{fill:none;stroke:#0284c7;stroke-width:0.16}}.hole{{fill:#e2e8f0;stroke:#334155;stroke-width:0.18}}.refdes{{font-weight:700;text-anchor:middle;dominant-baseline:central}}.tb{{fill:#f1f5f9;stroke:#334155;stroke-width:0.25}}</style>"##
     );
     let _ = writeln!(s, r##"<rect x="0" y="0" width="{vw:.2}" height="{vh:.2}" fill="#ffffff"/>"##);
 
-    // 1. Board outline + dimension ticks
+    // 1. Board outline + internal cutouts + dimension ticks
     let cr_svg = circuit
         .board
         .corner_radius_mm
@@ -1835,6 +1863,16 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
         s,
         r##"<rect class="edge" x="{pad_l:.2}" y="{pad_t:.2}" width="{bw:.2}" height="{bh:.2}" rx="{cr_svg:.2}" ry="{cr_svg:.2}"/>"##
     );
+    for co in &circuit.board.cutouts {
+        let rx0 = map_x(co.rect.min_x).min(map_x(co.rect.max_x));
+        let ry0 = map_y(co.rect.min_y);
+        let _ = writeln!(
+            s,
+            r##"<rect class="cutout" x="{rx0:.2}" y="{ry0:.2}" width="{:.2}" height="{:.2}"/>"##,
+            co.rect.width(),
+            co.rect.height()
+        );
+    }
     let dim_y = pad_t - 3.0;
     let _ = writeln!(
         s,
@@ -2079,6 +2117,11 @@ pub fn generate_board_dxf(circuit: &Circuit, board: &PcbBoard) -> String {
     for ko in &circuit.board.keepouts {
         let kr = ko.rect;
         dxf_rect(&mut s, "KEEPOUTS", kr.min_x, h - kr.max_y, kr.max_x, h - kr.min_y);
+    }
+    for co in &circuit.board.cutouts {
+        let cr = co.rect;
+        dxf_rect(&mut s, "BOARD_OUTLINE", cr.min_x, h - cr.max_y, cr.max_x, h - cr.min_y);
+        dxf_rect(&mut s, "CUTOUTS", cr.min_x, h - cr.max_y, cr.max_x, h - cr.min_y);
     }
 
     s.push_str("0\nENDSEC\n0\nEOF\n");

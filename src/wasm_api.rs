@@ -242,6 +242,7 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
                 AnalysisSpec::Impedance { is_input, .. } => if *is_input { "zin" } else { "zout" },
                 AnalysisSpec::Psrr { .. } => "psrr",
                 AnalysisSpec::Sensitivity { .. } => "sensitivity",
+                AnalysisSpec::TransferFunction { .. } => "tf",
             };
             Json::str_val(tag)
         })
@@ -263,6 +264,7 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
             circuit.board.stitch_gnd_mm.map(Json::Number).unwrap_or(Json::Null),
         ),
         ("keepouts", Json::Number(circuit.board.keepouts.len() as f64)),
+        ("cutouts", Json::Number(circuit.board.cutouts.len() as f64)),
         (
             "stackup_si",
             Json::obj(vec![

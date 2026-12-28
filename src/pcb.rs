@@ -391,6 +391,14 @@ fn eval_placement_energy(
                 bound_pen += (ox * oy + ox + oy + 1.0) * 1800.0;
             }
         }
+        for co in &circuit.board.cutouts {
+            let co_exp = co.rect.expand(0.45);
+            if r.intersects(co_exp) {
+                let ox = r.max_x.min(co_exp.max_x) - r.min_x.max(co_exp.min_x);
+                let oy = r.max_y.min(co_exp.max_y) - r.min_y.max(co_exp.min_y);
+                bound_pen += (ox * oy + ox + oy + 1.0) * 2400.0;
+            }
+        }
         for mh in &circuit.board.mounting_holes {
             let mh_rect = mh.keepout_rect().expand(0.25);
             if r.intersects(mh_rect) {

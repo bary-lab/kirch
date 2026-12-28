@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::circuit::{Circuit, NetClass, SourceKind};
 use crate::library::{PartKind, PinElecType};
-use crate::math::{Point, point_to_segment_dist, segment_to_rect_dist, segment_to_segment_dist};
+use crate::math::{Point, Rect, point_to_segment_dist, segment_to_rect_dist, segment_to_segment_dist};
 use crate::pcb::{CopperLayer, PcbBoard, auto_place_pcb};
 use crate::pcb_render::{
     count_floating_copper_islands, generate_copper_pours, place_silkscreen_labels,
@@ -472,25 +472,31 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
         }
     }
 
-    // 8. Board keepout zone violations (traces, vias, and non-fixed part courtyards)
-    for ko in &circuit.board.keepouts {
+    // 8. Board keepout zone & internal mechanical cutout violations (traces, vias, and non-fixed part courtyards)
+    for (label, rect, is_cutout) in circuit
+        .board
+        .keepouts
+        .iter()
+        .map(|k| (k.name.as_str(), k.rect, false))
+        .chain(circuit.board.cutouts.iter().map(|c| (c.name.as_str(), c.rect, true)))
+    {
+        let kind_lbl = if is_cutout { "board cutout" } else { "keepout zone" };
         for (ti, tr) in board.traces.iter().enumerate() {
-            let d = segment_to_rect_dist(Point::new(tr.x0, tr.y0), Point::new(tr.x1, tr.y1), ko.rect);
+            let d = segment_to_rect_dist(Point::new(tr.x0, tr.y0), Point::new(tr.x1, tr.y1), rect);
             if d < tr.width * 0.5 + clr - tol {
                 push_diag(&mut diags, "DRC-009", Severity::Error, format!(
-                        "Trace #{ti} ('{}') on {} violates keepout zone '{}'",
+                        "Trace #{ti} ('{}') on {} violates {kind_lbl} '{label}'",
                         circuit.nets[tr.net_idx].name,
-                        tr.layer.kicad_name(),
-                        ko.name
+                        tr.layer.kicad_name()
                     ));
             }
         }
         for (vi, v) in board.vias.iter().enumerate() {
-            let d = ko.rect.dist_to_point(Point::new(v.x, v.y));
+            let d = rect.dist_to_point(Point::new(v.x, v.y));
             if d < v.size * 0.5 + clr - tol {
                 push_diag(&mut diags, "DRC-009", Severity::Error, format!(
-                        "Via #{vi} ('{}') violates keepout zone '{}'",
-                        circuit.nets[v.net_idx].name, ko.name
+                        "Via #{vi} ('{}') violates {kind_lbl} '{label}'",
+                        circuit.nets[v.net_idx].name
                     ));
             }
         }
@@ -498,10 +504,10 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
             if pl.fixed {
                 continue;
             }
-            if pl.courtyard(circuit).intersects(ko.rect) {
+            if pl.courtyard(circuit).intersects(rect) {
                 push_diag(&mut diags, "DRC-009", Severity::Error, format!(
-                        "Component {} courtyard intrudes into keepout zone '{}'",
-                        circuit.parts[pl.part_idx].designator, ko.name
+                        "Component {} courtyard intrudes into {kind_lbl} '{label}'",
+                        circuit.parts[pl.part_idx].designator
                     ));
             }
         }
@@ -1533,7 +1539,145 @@ pub fn audit_mc_yield(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
     diags
 }
 
-/// IPC-2221B Voltage-Aware High-Voltage Clearance DRC (`DRC-HV`):
+fn segment_enters_rect_interior(a: Point, b: Point, r: Rect) -> bool {
+    let eps = 1e-4;
+    if r.width() <= 2.0 * eps || r.height() <= 2.0 * eps {
+        return false;
+    }
+    let min_x = r.min_x + eps;
+    let max_x = r.max_x - eps;
+    let min_y = r.min_y + eps;
+    let max_y = r.max_y - eps;
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [
+        (-dx, a.x - min_x),
+        (dx, max_x - a.x),
+        (-dy, a.y - min_y),
+        (dy, max_y - a.y),
+    ] {
+        if p.abs() < 1e-12 {
+            if q <= 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return false;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 {
+                    return false;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+    t1 > t0 + 1e-6
+}
+
+/// Shortest surface creepage distance between `pa` and `pb` routing around a physical board cutout slot.
+pub fn compute_hv_creepage_mm(pa: Point, pb: Point, cutouts: &[crate::circuit::BoardCutout]) -> f64 {
+    let direct = pa.dist(pb);
+    let mut best = direct;
+    for co in cutouts {
+        let r = co.rect;
+        if r.width().min(r.height()) < 0.3 || !segment_enters_rect_interior(pa, pb, r) {
+            continue;
+        }
+        let pts = [
+            pa,
+            Point::new(r.min_x, r.min_y),
+            Point::new(r.max_x, r.min_y),
+            Point::new(r.max_x, r.max_y),
+            Point::new(r.min_x, r.max_y),
+            pb,
+        ];
+        let mut d = [[f64::INFINITY; 6]; 6];
+        for i in 0..6 {
+            d[i][i] = 0.0;
+            for j in (i + 1)..6 {
+                if !segment_enters_rect_interior(pts[i], pts[j], r) {
+                    let w = pts[i].dist(pts[j]);
+                    d[i][j] = w;
+                    d[j][i] = w;
+                }
+            }
+        }
+        for k in 0..6 {
+            for i in 0..6 {
+                for j in 0..6 {
+                    let cand = d[i][k] + d[k][j];
+                    if cand < d[i][j] {
+                        d[i][j] = cand;
+                    }
+                }
+            }
+        }
+        if d[0][5].is_finite() {
+            best = best.max(d[0][5]);
+        }
+    }
+    best
+}
+
+fn closest_pt_on_seg(p: Point, a: Point, b: Point) -> Point {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let l2 = dx * dx + dy * dy;
+    if l2 < 1e-12 {
+        return a;
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / l2).clamp(0.0, 1.0);
+    Point::new(a.x + t * dx, a.y + t * dy)
+}
+
+fn closest_pts_segments(a0: Point, a1: Point, b0: Point, b1: Point) -> (Point, Point) {
+    let cands = [
+        (a0, closest_pt_on_seg(a0, b0, b1)),
+        (a1, closest_pt_on_seg(a1, b0, b1)),
+        (closest_pt_on_seg(b0, a0, a1), b0),
+        (closest_pt_on_seg(b1, a0, a1), b1),
+    ];
+    let mut best = cands[0];
+    let mut best_d = best.0.dist(best.1);
+    for cand in cands.iter().skip(1) {
+        let d = cand.0.dist(cand.1);
+        if d < best_d {
+            best_d = d;
+            best = *cand;
+        }
+    }
+    best
+}
+
+fn closest_pt_on_rect(p: Point, r: Rect) -> Point {
+    Point::new(p.x.clamp(r.min_x, r.max_x), p.y.clamp(r.min_y, r.max_y))
+}
+
+fn effective_hv_gap_mm(
+    pa: Point,
+    pb: Point,
+    air_gap: f64,
+    margin_sub: f64,
+    req: f64,
+    cutouts: &[crate::circuit::BoardCutout],
+) -> f64 {
+    if cutouts.is_empty() || air_gap >= req - 1e-3 || air_gap < 0.50 * req {
+        return air_gap;
+    }
+    (compute_hv_creepage_mm(pa, pb, cutouts) - margin_sub).max(air_gap)
+}
+
+/// IPC-2221B Voltage-Aware High-Voltage Clearance & Cutout-Aware Creepage DRC (`DRC-HV`):
 /// Checks all same-layer copper pairs whose DC voltage difference requires wider clearance than nominal rules.
 pub fn run_hv_clearance_drc(
     circuit: &Circuit,
@@ -1564,25 +1708,30 @@ pub fn run_hv_clearance_drc(
         return Vec::new();
     }
 
+    let cutouts = &circuit.board.cutouts;
     // Track worst clearance violation per ordered net pair `(min_ni, max_ni) -> (dv, actual_mm, req_mm)`
     type HvPairEntry = ((usize, usize), (f64, f64, f64));
     let mut worst: Vec<HvPairEntry> = Vec::new();
-    let mut record = |na: usize, nb: usize, actual_mm: f64| {
+    let mut record = |na: usize, nb: usize, pa: Point, pb: Point, air_mm: f64, margin_sub: f64| {
         if na == nb || na >= net_v.len() || nb >= net_v.len() {
             return;
         }
         let dv = (net_v[na] - net_v[nb]).abs();
         let req = ipc2221b_min_clearance_mm(dv);
-        if req <= base_clr + 1e-4 || actual_mm >= req - 1e-3 {
+        if req <= base_clr + 1e-4 {
+            return;
+        }
+        let eff_mm = effective_hv_gap_mm(pa, pb, air_mm, margin_sub, req, cutouts);
+        if eff_mm >= req - 1e-3 {
             return;
         }
         let key = if na < nb { (na, nb) } else { (nb, na) };
         if let Some((_, entry)) = worst.iter_mut().find(|(k, _)| *k == key) {
-            if actual_mm < entry.1 {
-                *entry = (dv, actual_mm, req);
+            if eff_mm < entry.1 {
+                *entry = (dv, eff_mm, req);
             }
         } else {
-            worst.push((key, (dv, actual_mm, req)));
+            worst.push((key, (dv, eff_mm, req)));
         }
     };
 
@@ -1595,9 +1744,12 @@ pub fn run_hv_clearance_drc(
             if a.layer != b.layer || a.net_idx == b.net_idx {
                 continue;
             }
-            let d = segment_to_segment_dist(a0, a1, Point::new(b.x0, b.y0), Point::new(b.x1, b.y1))
-                - 0.5 * (a.width + b.width);
-            record(a.net_idx, b.net_idx, d.max(0.0));
+            let b0 = Point::new(b.x0, b.y0);
+            let b1 = Point::new(b.x1, b.y1);
+            let m = 0.5 * (a.width + b.width);
+            let d = (segment_to_segment_dist(a0, a1, b0, b1) - m).max(0.0);
+            let (pa, pb) = closest_pts_segments(a0, a1, b0, b1);
+            record(a.net_idx, b.net_idx, pa, pb, d, m);
         }
     }
 
@@ -1615,7 +1767,10 @@ pub fn run_hv_clearance_drc(
                 || pb.is_through_hole()
                 || pa.on_bottom == pb.on_bottom;
             if share_layer {
-                record(na, nb, ra.dist_to_rect(pb.rect()));
+                let rb = pb.rect();
+                let qa = closest_pt_on_rect(Point::new(pb.x, pb.y), ra);
+                let qb = closest_pt_on_rect(qa, rb);
+                record(na, nb, qa, qb, ra.dist_to_rect(rb), 0.0);
             }
         }
     }
@@ -1624,13 +1779,17 @@ pub fn run_hv_clearance_drc(
     for tr in &board.traces {
         let p0 = Point::new(tr.x0, tr.y0);
         let p1 = Point::new(tr.x1, tr.y1);
+        let m = 0.5 * tr.width;
         for pad in &board.pads {
             let Some(pn) = pad.net_idx else { continue };
             if pn == tr.net_idx || !pad.on_layer(tr.layer) {
                 continue;
             }
-            let d = segment_to_rect_dist(p0, p1, pad.rect()) - 0.5 * tr.width;
-            record(tr.net_idx, pn, d.max(0.0));
+            let r = pad.rect();
+            let d = (segment_to_rect_dist(p0, p1, r) - m).max(0.0);
+            let pt = closest_pt_on_seg(Point::new(pad.x, pad.y), p0, p1);
+            let pr = closest_pt_on_rect(pt, r);
+            record(tr.net_idx, pn, pt, pr, d, m);
         }
     }
 

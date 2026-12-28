@@ -393,6 +393,13 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
             m_gold.push_cylinder(mx, y_bot - pad_h, y_top + pad_h, mz, r, 12);
         }
     }
+    for co in &circuit.board.cutouts {
+        let cx = to_x((co.rect.min_x + co.rect.max_x) * 0.5);
+        let cz = to_z((co.rect.min_y + co.rect.max_y) * 0.5);
+        let sx = (co.rect.width() as f32) * MM_TO_M;
+        let sz = (co.rect.height() as f32) * MM_TO_M;
+        m_ic_black.push_box(cx, 0.0, cz, sx, thick + 2.0 * pad_h, sz);
+    }
 
     // 4. Extruded 3D Component Packages (supports both top `+Y` and `@bottom` `-Y` SMT placement)
     for pl in &board.placements {

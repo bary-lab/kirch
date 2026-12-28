@@ -900,6 +900,20 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let tf_json: Vec<Json> = sim
+        .transfer_functions
+        .iter()
+        .map(|t| {
+            Json::obj(vec![
+                ("output_net", Json::str_val(&t.output_net)),
+                ("input_source", Json::str_val(&t.input_source)),
+                ("gain", Json::Number(t.gain)),
+                ("r_in_ohm", Json::Number(t.r_in_ohm)),
+                ("r_out_ohm", Json::Number(t.r_out_ohm)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -915,6 +929,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("impedances", Json::Array(imp_json)),
         ("psrr", Json::Array(psrr_json)),
         ("sensitivity", Json::Array(sens_json)),
+        ("transfer_function", Json::Array(tf_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }

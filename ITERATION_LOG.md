@@ -461,3 +461,14 @@
   - 按 $|S_{\text{rel}}|$ 降序输出至 `simulation.sensitivity` JSON、CLI 汇总、`wasm_api` 及标准 SPICE3 `.cir` `.SENS V(<node>)` 卡片。
   - **黄金解析验证**：电阻分压器（$R_1=3\text{k}, R_2=1\text{k}, V_{\text{in}}=10\text{V}$）精确命中 $S_{V_{\text{in}}}=+1.0000$、$S_{R_1}=-0.7500$、$S_{R_2}=+0.7500$（误差 `< 0.01%`）；非线性 1N4148 二极管并联电阻电路与 `vcvs` 闭环反馈放大器（含 `E1.gain`）全部参数伴随灵敏度与中心有限差分相对误差均 `< 0.1%`。
 - **验证状态**：**106/106** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **952,096 B (929.8 KB < 930 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.21` — SPICE3 小信号直流传输函数 (`tf` / `.TF`) + PCB 内部机械开槽 (`cutout`) 六视图闭环与绕槽爬电感知 `DRC-HV`
+- **SPICE3 小信号直流传输函数 (`tf output(VOUT) input(V_VIN)` / `.TF`, `src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/export.rs`, `src/pipeline.rs`, `src/wasm_api.rs`, `src/main.rs`)**：
+  - 复用精确收敛工作点雅可比矩阵 $\mathbf{J}(\mathbf{x}^*)$，2 次 `solve_linear_real` 即可精确计算小信号直流增益 $A_v = \partial V_{\text{out}}/\partial V_{\text{in}}$、输入电阻 $R_{\text{in}}$（兼容电压源/电流源）与输出电阻 $R_{\text{out}}$，同步支持 `.cir` 标准 `.TF V(<out>) <src>` 卡片导出、`simulation.transfer_function` JSON、CLI 汇总与 `wasm_api`，正式集齐经典 SPICE3 静态小信号三件套（`.OP` / `.SENS` / `.TF`）。
+  - **解析黄金验证**：T 型电阻网络（$R_1=2\text{k}, R_2=3\text{k}, R_3=1\text{k}, R_4=4\text{k}$）精确命中 $A_v=12/31$、$R_{\text{in}}=3875\,\Omega$、$R_{\text{out}}=44000/31\,\Omega$（误差 `< 0.01%`）；非线性 1N4148 二极管网络相对小扰动有限差分误差 `< 0.1%`；`vcvs` 闭环反馈放大器输出阻抗收缩至 `4.7596 Ω` 误差 `< 0.05%`。
+- **PCB 内部机械开槽/高压安规隔离槽 (`cutout`) 全链路六视图贯通 + 绕槽爬电感知 `DRC-HV` (`src/circuit.rs`, `src/dsl.rs`, `src/pcb.rs`, `src/router.rs`, `src/pcb_render.rs`, `src/export.rs`, `src/export_3d.rs`, `src/html_viewer.rs`, `src/check.rs`)**：
+  - `board { ... }` 新增 `cutout ["NAME"] (x, y, w, h)`（及 `rect(...)` 兼容语法），全链路贯通 `Edge.Cuts.gm1` 闭合铣槽轮廓、AutoCAD R12 `board_outline.dxf` (`BOARD_OUTLINE` + `CUTOUTS` 图层)、`kicad_pcb` (`gr_rect` on `Edge.Cuts`)、`assembly_top/bot.svg` (`class="cutout"`)、2D `pcb_top/bottom.png`、3D `.glb` 与 `board_viewer.html`（含 Top/Bottom 翻转镜像），并自动作为 SA 布局、A* 路由器、缝合过孔、蛇形绕线、泪滴、GND 铺铜与 `DRC-009` 的硬禁布区。
+  - `run_hv_clearance_drc` 升级为绕槽爬电感知安规审计：基于 Liang-Barsky 线段裁剪 + 6 节点栈上可见图最短路（`compute_hv_creepage_mm`）精确计算沿板面绕过隔离槽的最短爬电距离，同时强制保留空气电气间隙 `>= 50%` 规范底线防止空气击穿拉弧。
+- **验证状态**：**108/108** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **952,160 B (929.8 KB, 仅增 +64 B)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

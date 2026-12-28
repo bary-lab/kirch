@@ -151,6 +151,21 @@ pub fn generate_html_viewer(
         })
         .collect();
 
+    let cutouts_json: Vec<Json> = circuit
+        .board
+        .cutouts
+        .iter()
+        .map(|co| {
+            Json::obj(vec![
+                ("name", Json::str_val(&co.name)),
+                ("x0", Json::Number(r3(co.rect.min_x))),
+                ("y0", Json::Number(r3(co.rect.min_y))),
+                ("w", Json::Number(r3(co.rect.width()))),
+                ("h", Json::Number(r3(co.rect.height()))),
+            ])
+        })
+        .collect();
+
     let silk_json: Vec<Json> = board
         .silk_labels
         .iter()
@@ -234,6 +249,7 @@ pub fn generate_html_viewer(
         ("teardrops", Json::Array(tds_json)),
         ("vias", Json::Array(vias_json)),
         ("keepouts", Json::Array(keepouts_json)),
+        ("cutouts", Json::Array(cutouts_json)),
         ("mhs", Json::Array(mhs_json)),
         ("silk", Json::Array(silk_json)),
     ]);
@@ -285,6 +301,7 @@ pub fn generate_html_viewer(
             r#"dt(l=>l!=topL,l=>(l=='B.Cu'||l=='F.Cu')?'#3b82f6':'#a855f7');if(G('lT').checked&&vis(topL)){{for(const td of D.teardrops){{if(td.layer!=topL)continue;const hi=a!==null&&td.net===a;C.fillStyle=hi?'#ffe047':M[2];C.globalAlpha=a!==null&&!hi?.25:1;C.beginPath();td.pts.forEach((p,i)=>i?C.lineTo(tx(p[0]),ty(p[1])):C.moveTo(tx(p[0]),ty(p[1])));C.closePath();C.fill();}}C.globalAlpha=1;}}dt(l=>l==topL,()=>M[2]);"#,
             r#"for(const v of D.vias){{C.fillStyle=a!==null&&v.net===a?'#ffe047':'#e4bc44';C.beginPath();C.arc(tx(v.x),ty(v.y),v.sz*.5*sc,0,6.283);C.fill();C.fillStyle='#0d1117';C.beginPath();C.arc(tx(v.x),ty(v.y),Math.max(1.2,v.dr*.5*sc),0,6.283);C.fill();}}"#,
             r#"for(const m of D.mhs||[]){{if(m.p){{C.fillStyle='#e4bc44';C.beginPath();C.arc(tx(m.x),ty(m.y),m.p*.5*sc,0,6.283);C.fill();}}C.fillStyle='#0d1117';C.beginPath();C.arc(tx(m.x),ty(m.y),Math.max(1.8,m.d*.5*sc),0,6.283);C.fill();}}"#,
+            r#"for(const co of D.cutouts||[]){{C.fillStyle='#0a0e14';C.strokeStyle='#b4ac78';C.lineWidth=Math.max(1.2,.2*sc);C.fillRect(rx(co.x0,co.w),ty(co.y0),co.w*sc,co.h*sc);C.strokeRect(rx(co.x0,co.w),ty(co.y0),co.w*sc,co.h*sc);}}"#,
             r#"for(const p of D.pads){{if(!p.tht&&!!p.bot!=!!bot)continue;const hi=a!==null&&p.net===a;C.fillStyle=hi?'#ffe047':'#e4bc44';C.globalAlpha=a!==null&&!hi?.4:1;if(p.circ){{C.beginPath();C.arc(tx(p.x),ty(p.y),Math.max(p.w,p.h)*.5*sc,0,6.283);C.fill();}}else C.fillRect(tx(p.x)-p.w*.5*sc,ty(p.y)-p.h*.5*sc,p.w*sc,p.h*sc);if(p.drill){{C.fillStyle='#0d1117';C.beginPath();C.arc(tx(p.x),ty(p.y),Math.max(1.4,p.drill*.5*sc),0,6.283);C.fill();}}}}C.globalAlpha=1;"#,
             r#"if(G('lS').checked){{C.strokeStyle='rgba(244,247,250,.8)';C.lineWidth=Math.max(1,.14*sc);for(const p of D.parts)if(!!p.bot==!!bot)C.strokeRect(rx(p.bx0,p.bw),ty(p.by0),p.bw*sc,p.bh*sc);C.fillStyle='#f4f7fa';C.textAlign='center';C.textBaseline='middle';for(const s of D.silk)if(!!s.bot==!!bot){{C.save();C.translate(tx(s.x),ty(s.y));C.rotate(s.rot*Math.PI/180);C.font=`600 ${{Math.max(8,s.h*sc)}}px monospace`;C.fillText(s.t,0,0);C.restore();}}}}"#,
             r#"if(G('lK').checked){{C.save();C.setLineDash([6,4]);C.strokeStyle='#f5b242';C.lineWidth=1.5;for(const k of D.keepouts){{C.fillStyle='rgba(245,178,66,.14)';C.fillRect(rx(k.x0,k.w),ty(k.y0),k.w*sc,k.h*sc);C.strokeRect(rx(k.x0,k.w),ty(k.y0),k.w*sc,k.h*sc);C.fillStyle='#f5b242';C.font='11px monospace';C.textAlign='center';C.fillText('KO:'+k.name,tx(k.x0+k.w/2),ty(k.y0+k.h/2));}}C.restore();}}}}"#,

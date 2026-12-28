@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::circuit::{
-    AnalysisSpec, BoardSpec, Circuit, ControlledSourceSpec, CouplingSpec,
+    AnalysisSpec, BoardCutout, BoardSpec, Circuit, ControlledSourceSpec, CouplingSpec,
     CurrentControlledSourceSpec, DesignRules, KeepoutZone, LengthMatchGroup, MaskColor,
     MountingHole, Net, NetClass, PartInstance, PinRef, SimAssertion, SimSpec, SourceKind,
     SourceSpec, TLineNetAuditSpec, TLineSpec, Waveform,
@@ -680,6 +680,39 @@ impl Parser {
                         name: ko_name,
                         rect: Rect::new(x0, y0, x1, y1),
                     });
+                }
+                "cutout" | "slot" => {
+                    // `cutout ["NAME"] (x, y, w, h)` OR `cutout ["NAME"] rect(x0, y0, x1, y1)`
+                    if matches!(self.peek().kind, TokKind::Colon) {
+                        self.bump();
+                    }
+                    let mut c_name = format!("SLOT{}", board.cutouts.len() + 1);
+                    if let TokKind::Str(s) = self.peek().kind.clone() {
+                        self.bump();
+                        c_name = s;
+                    }
+                    let is_rect_pts = self.eat_kw(&["rect"]);
+                    self.expect_tok(&TokKind::LParen)?;
+                    let a = self.expect_eng()?;
+                    self.expect_tok(&TokKind::Comma)?;
+                    let b = self.expect_eng()?;
+                    self.expect_tok(&TokKind::Comma)?;
+                    let c = self.expect_eng()?;
+                    self.expect_tok(&TokKind::Comma)?;
+                    let d = self.expect_eng()?;
+                    self.expect_tok(&TokKind::RParen)?;
+                    let rect = if is_rect_pts {
+                        Rect::new(a, b, c, d)
+                    } else {
+                        if c < 0.3 || d < 0.3 {
+                            return Err(format!("line {line}:{col}: cutout dimensions ({c}x{d}mm) must be >= 0.3mm"));
+                        }
+                        Rect::new(a, b, a + c, b + d)
+                    };
+                    if rect.width() < 0.3 || rect.height() < 0.3 {
+                        return Err(format!("line {line}:{col}: cutout has degenerate area"));
+                    }
+                    board.cutouts.push(BoardCutout { name: c_name, rect });
                 }
                 "length_match" | "bus_match" => {
                     if matches!(self.peek().kind, TokKind::Colon) {
@@ -1891,6 +1924,41 @@ impl Parser {
                         return Err(format!("line {line}:{col}: sens requires output(NET)"));
                     }
                     sim.analyses.push(AnalysisSpec::Sensitivity { output_net });
+                }
+                "tf" | "transfer_function" => {
+                    // tf output(VOUT) input(V_VIN)  OR  tf VOUT V_VIN
+                    let mut output_net = String::new();
+                    let mut input_source = String::new();
+                    loop {
+                        if self.eat_kw(&["output", "out", "probe", "node"]) {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                output_net = s;
+                            }
+                        } else if self.eat_kw(&["input", "in", "source", "src"]) {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                input_source = s;
+                            }
+                        } else if output_net.is_empty()
+                            && let TokKind::Ident(s) = self.peek().kind.clone()
+                        {
+                            self.bump();
+                            output_net = s;
+                        } else if input_source.is_empty()
+                            && let TokKind::Ident(s) = self.peek().kind.clone()
+                        {
+                            self.bump();
+                            input_source = s;
+                        } else {
+                            break;
+                        }
+                    }
+                    if output_net.is_empty() || input_source.is_empty() {
+                        return Err(format!("line {line}:{col}: tf requires output(NET) and input(SOURCE)"));
+                    }
+                    sim.analyses.push(AnalysisSpec::TransferFunction {
+                        output_net,
+                        input_source,
+                    });
                 }
                 "assert" => {
                     let (mode, mline, mcol) = self.expect_atom()?;

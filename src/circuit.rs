@@ -60,6 +60,13 @@ pub struct KeepoutZone {
     pub rect: Rect,
 }
 
+/// Internal mechanical board cutout / HV isolation slot (`cutout (x, y, w, h)`).
+#[derive(Debug, Clone)]
+pub struct BoardCutout {
+    pub name: String,
+    pub rect: Rect,
+}
+
 /// Mechanical PCB mounting hole (NPTH when `pad_mm` is `None`, or PTH/grounded boss when `pad_mm` is `Some`).
 #[derive(Debug, Clone)]
 pub struct MountingHole {
@@ -112,6 +119,7 @@ pub struct BoardSpec {
     pub corner_radius_mm: f64,
     pub mounting_holes: Vec<MountingHole>,
     pub keepouts: Vec<KeepoutZone>,
+    pub cutouts: Vec<BoardCutout>,
     pub length_match_groups: Vec<LengthMatchGroup>,
     pub rules: DesignRules,
 }
@@ -154,6 +162,7 @@ impl Default for BoardSpec {
             corner_radius_mm: 0.0,
             mounting_holes: Vec::new(),
             keepouts: Vec::new(),
+            cutouts: Vec::new(),
             length_match_groups: Vec::new(),
             rules: DesignRules::default(),
         }
@@ -520,6 +529,11 @@ pub enum AnalysisSpec {
     /// Adjoint-matrix DC sensitivity analysis (`.SENS V(OUT)`).
     Sensitivity {
         output_net: String,
+    },
+    /// Small-signal DC transfer function analysis (`.TF V(OUT) VIN` -> gain, Rin, Rout).
+    TransferFunction {
+        output_net: String,
+        input_source: String,
     },
 }
 

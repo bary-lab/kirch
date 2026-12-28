@@ -235,6 +235,16 @@ fn print_sim_summary(rep: &kirch::spice::SimReport) {
             );
         }
     }
+    for t in &rep.transfer_functions {
+        println!(
+            "SPICE TF ({} / {}): Av={:+.4} | Rin={} | Rout={}",
+            t.output_net,
+            t.input_source,
+            t.gain,
+            format_eng(t.r_in_ohm, "Ω"),
+            format_eng(t.r_out_ohm, "Ω")
+        );
+    }
     for a in &rep.assertions {
         println!(
             "Assert [{}]: {} (actual={:.4})",

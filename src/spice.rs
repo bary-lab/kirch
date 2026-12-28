@@ -544,6 +544,16 @@ pub struct SensitivityResult {
     pub entries: Vec<SensitivityEntry>,
 }
 
+/// SPICE3 `.TF` small-signal DC transfer function result (`Av = dV_out/dV_in`, `Rin`, `Rout`).
+#[derive(Debug, Clone)]
+pub struct TransferFunctionResult {
+    pub output_net: String,
+    pub input_source: String,
+    pub gain: f64,
+    pub r_in_ohm: f64,
+    pub r_out_ohm: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -561,6 +571,7 @@ pub struct SimReport {
     pub impedances: Vec<ImpedanceResult>,
     pub psrr: Vec<PsrrResult>,
     pub sensitivity: Vec<SensitivityResult>,
+    pub transfer_functions: Vec<TransferFunctionResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -1667,6 +1678,85 @@ fn run_dc_sensitivity(
     })
 }
 
+/// SPICE3 `.TF` small-signal DC transfer function: solves `J x1 = e_in` and `J x2 = e_out`
+/// using the exact converged operating-point Jacobian to obtain `(Av, Rin, Rout)`.
+#[inline(never)]
+fn run_transfer_function(
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    output_net: &str,
+    input_source: &str,
+) -> Result<TransferFunctionResult, String> {
+    let dim = netlist.dim();
+    let out_node = netlist
+        .node_id(output_net)
+        .ok_or_else(|| format!("tf analysis references unknown output net '{output_net}'"))?;
+    let vt = thermal_voltage(netlist.temp_c);
+    let mut dummy_junc = Vec::new();
+    let (jac, _, _) = assemble_dc_system(
+        netlist, x_op, None, 1.0, GMIN_DEFAULT, vt, false, usize::MAX, &mut dummy_junc,
+    );
+
+    let alt_name = format!("V_{input_source}");
+    let mut found_v: Option<(String, usize)> = None;
+    let mut found_i: Option<(String, usize, usize)> = None;
+    for elem in &netlist.elements {
+        match elem {
+            SpiceElem::VSource { name, branch, .. }
+                if name.eq_ignore_ascii_case(input_source) || name.eq_ignore_ascii_case(&alt_name) =>
+            {
+                found_v = Some((name.clone(), *branch));
+                break;
+            }
+            SpiceElem::ISource { name, n_pos, n_neg, .. }
+                if name.eq_ignore_ascii_case(input_source) =>
+            {
+                found_i = Some((name.clone(), *n_pos, *n_neg));
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // Solve 1: unit excitation on input source -> gain & Rin
+    let mut rhs1 = vec![0.0_f64; dim];
+    let (resolved_src, gain, r_in_ohm) = if let Some((sname, branch)) = found_v {
+        let row = netlist.num_nodes + branch;
+        rhs1[row] = 1.0;
+        let x1 = solve_linear_real(dim, &jac, &rhs1)?;
+        let av = node_v(&x1, out_node);
+        let i_in = -x1[row];
+        let rin = if i_in.abs() > 1e-15 { 1.0 / i_in } else { 1e12 };
+        (sname, av, rin)
+    } else if let Some((sname, np, nn)) = found_i {
+        stamp_rhs(&mut rhs1, np, nn, 1.0);
+        let x1 = solve_linear_real(dim, &jac, &rhs1)?;
+        let av = node_v(&x1, out_node);
+        let rin = (node_v(&x1, nn) - node_v(&x1, np)).abs();
+        (sname, av, rin)
+    } else {
+        return Err(format!("tf analysis references unknown input source '{input_source}'"));
+    };
+
+    // Solve 2: unit test current injected at output node -> Rout
+    let r_out_ohm = if out_node == 0 {
+        0.0
+    } else {
+        let mut rhs2 = vec![0.0_f64; dim];
+        rhs2[out_node - 1] = 1.0;
+        let x2 = solve_linear_real(dim, &jac, &rhs2)?;
+        x2[out_node - 1]
+    };
+
+    Ok(TransferFunctionResult {
+        output_net: output_net.to_string(),
+        input_source: resolved_src,
+        gain,
+        r_in_ohm,
+        r_out_ohm,
+    })
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stamp_vcvs_mna(
@@ -2456,6 +2546,10 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
             AnalysisSpec::Sensitivity { output_net } => {
                 let s = run_dc_sensitivity(&netlist, &x_op, output_net)?;
                 report.sensitivity.push(s);
+            }
+            AnalysisSpec::TransferFunction { output_net, input_source } => {
+                let tf = run_transfer_function(&netlist, &x_op, output_net, input_source)?;
+                report.transfer_functions.push(tf);
             }
         }
     }

@@ -3910,3 +3910,243 @@ fn test_v2520_dc_sensitivity_nonlinear_diode_and_vcvs_vs_finite_diff() {
     assert!(((find_v("R2") - fd_v_r2) / fd_v_r2).abs() < 1e-3, "vcvs dV/dR2 adj={} vs fd={fd_v_r2}", find_v("R2"));
     assert!(((find_v("E1") - fd_v_a) / fd_v_a).abs() < 1e-3, "vcvs dV/dA adj={} vs fd={fd_v_a}", find_v("E1"));
 }
+
+#[test]
+fn test_v2521_spice_tf_linear_t_network_and_nonlinear_vcvs_exact() {
+    // 1. T-network exact analytical verification (< 0.01% error):
+    // R1=2k, R2=3k, R3=1k, R4=4k => Rin=3875 Ohm, Av=12/31, Rout=44000/31 Ohm
+    let t_dsl = r#"
+        board "T-Network TF" { size: 42mm x 28mm; layers: 2 }
+        parts {
+            R1: res_0603 = 2k
+            R2: res_0603 = 3k
+            R3: res_0603 = 1k
+            R4: res_0603 = 4k
+        }
+        nets {
+            VIN  { R1.1 }
+            VMID { R1.2, R2.1, R3.1 }
+            VOUT { R3.2, R4.1 }
+            GND  { R2.2, R4.2 }
+        }
+        sim {
+            supply VIN = dc(10V)
+            op
+            tf output(VOUT) input(V_VIN)
+        }
+    "#;
+    let c_t = parse_kirch(t_dsl).expect("parse T-network tf");
+    let sim_t = run_all_simulations(&c_t).expect("sim T-network tf");
+    assert_eq!(sim_t.transfer_functions.len(), 1);
+    let tf = &sim_t.transfer_functions[0];
+    let exp_av = 12.0 / 31.0;
+    let exp_rin = 3875.0;
+    let exp_rout = 44_000.0 / 31.0;
+    assert!(((tf.gain - exp_av) / exp_av).abs() < 1e-4, "Av={} vs {exp_av}", tf.gain);
+    assert!(((tf.r_in_ohm - exp_rin) / exp_rin).abs() < 1e-4, "Rin={} vs {exp_rin}", tf.r_in_ohm);
+    assert!(((tf.r_out_ohm - exp_rout) / exp_rout).abs() < 1e-4, "Rout={} vs {exp_rout}", tf.r_out_ohm);
+
+    let cir = export_spice_cir(t_dsl).expect("export tf cir");
+    assert!(cir.contains(".TF V(VOUT) V_VIN"), "missing .TF card:\n{cir}");
+    let json_s = compile_and_simulate_json(t_dsl).expect("wasm tf json");
+    assert!(json_s.contains("\"transfer_function\"") && json_s.contains("\"r_out_ohm\""));
+
+    // 2. Nonlinear Silicon Diode network vs small-perturbation finite difference (< 0.1%)
+    let make_diode = |vin: f64, i_out: f64| {
+        format!(
+            r#"
+            board "Nonlinear Diode TF" {{ size: 40mm x 26mm; layers: 2 }}
+            parts {{
+                R1: res_0603 = 1k
+                R2: res_0603 = 2k
+                D1: diode_sod123 = 1N4148 (is=2.52e-9, n=1.75)
+            }}
+            nets {{
+                VIN  {{ R1.1 }}
+                VOUT {{ R1.2, R2.1, D1.A }}
+                GND  {{ R2.2, D1.K }}
+            }}
+            sim {{
+                supply VIN = dc({vin:.8})
+                isource ITEST(GND, VOUT) = dc({i_out:.10})
+                op
+                tf output(VOUT) input(VIN)
+            }}
+        "#
+        )
+    };
+    let c_d = parse_kirch(&make_diode(5.0, 0.0)).expect("parse diode tf");
+    let sim_d = run_all_simulations(&c_d).expect("sim diode tf");
+    let tf_d = &sim_d.transfer_functions[0];
+    let dv = 1e-4;
+    let op_p = run_all_simulations(&parse_kirch(&make_diode(5.0 + dv, 0.0)).expect("p")).expect("p").op.expect("op");
+    let op_m = run_all_simulations(&parse_kirch(&make_diode(5.0 - dv, 0.0)).expect("m")).expect("m").op.expect("op");
+    let fd_av = (op_p.node_voltages["VOUT"] - op_m.node_voltages["VOUT"]) / (2.0 * dv);
+    let fd_iin = ((-op_p.source_currents["V_VIN"]) - (-op_m.source_currents["V_VIN"])) / (2.0 * dv);
+    let fd_rin = 1.0 / fd_iin;
+    let di = 1e-7;
+    let op_ip = run_all_simulations(&parse_kirch(&make_diode(5.0, di)).expect("ip")).expect("ip").op.expect("op");
+    let op_im = run_all_simulations(&parse_kirch(&make_diode(5.0, -di)).expect("im")).expect("im").op.expect("op");
+    let fd_rout = (op_ip.node_voltages["VOUT"] - op_im.node_voltages["VOUT"]) / (2.0 * di);
+    assert!(((tf_d.gain - fd_av) / fd_av).abs() < 1e-3, "diode Av={} vs fd={fd_av}", tf_d.gain);
+    assert!(((tf_d.r_in_ohm - fd_rin) / fd_rin).abs() < 1e-3, "diode Rin={} vs fd={fd_rin}", tf_d.r_in_ohm);
+    assert!(((tf_d.r_out_ohm - fd_rout) / fd_rout).abs() < 1e-3, "diode Rout={} vs fd={fd_rout}", tf_d.r_out_ohm);
+
+    // 3. VCVS feedback amplifier output impedance reduction: Ro=100, A=200, beta=0.1 => Rout = (100/21) || 10k
+    let fb_dsl = r#"
+        board "VCVS Feedback TF" { size: 40mm x 26mm; layers: 2 }
+        parts {
+            R1: res_0603 = 1k
+            R2: res_0603 = 9k
+            RO: res_0603 = 100
+        }
+        nets {
+            VIN  { }
+            VF   { R1.1, R2.1 }
+            VINT { RO.1 }
+            VOUT { RO.2, R2.2 }
+            GND  { R1.2 }
+        }
+        sim {
+            supply VIN = dc(1V)
+            vcvs E1 (VINT, GND, VIN, VF) gain=200
+            op
+            tf output(VOUT) input(V_VIN)
+        }
+    "#;
+    let c_fb = parse_kirch(fb_dsl).expect("parse fb tf");
+    let sim_fb = run_all_simulations(&c_fb).expect("sim fb tf");
+    let tf_fb = &sim_fb.transfer_functions[0];
+    // Exact Rout = 1 / (1/100 + 200*0.1/100 + 1/10000) = 1 / (0.2101) = 4.759638 Ohm
+    let exp_fb_rout = 1.0 / (0.01 + 0.2 + 1e-4);
+    assert!(
+        ((tf_fb.r_out_ohm - exp_fb_rout) / exp_fb_rout).abs() < 5e-4,
+        "VCVS feedback Rout={} vs {exp_fb_rout}",
+        tf_fb.r_out_ohm
+    );
+}
+
+#[test]
+fn test_v2521_board_cutout_six_views_router_avoidance_and_hv_creepage() {
+    // 1. Full pipeline with internal mechanical cutout slot across all 6 views + router/pour avoidance
+    let dsl = r#"
+        board "HV Isolation Cutout" {
+            size: 50mm x 30mm
+            layers: 2
+            cutout "HV_SLOT" (24mm, 7mm, 2mm, 16mm)
+        }
+        parts {
+            R1: res_0805 = 10k @ (14mm, 15mm, 0deg)
+            R2: res_0805 = 10k @ (36mm, 15mm, 0deg)
+        }
+        nets {
+            VIN  { R1.1 }
+            VMID { R1.2, R2.1 }
+            GND  { R2.2 } @pour
+        }
+        sim {
+            supply VIN = dc(5V)
+            op
+        }
+    "#;
+    let tmp = std::env::temp_dir().join("kirch_v2521_cutout");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build_opts(dsl, None, &tmp, true, true, false).expect("build cutout");
+    assert_eq!(out.eval.drc_errors(), 0, "DRC errors: {:?}", out.eval.drc);
+
+    let slot = out.circuit.board.cutouts[0].rect;
+    // Verify 0 traces and 0 copper pour strips intrude into the cutout slot
+    for tr in &out.board.traces {
+        let d = kirch::math::segment_to_rect_dist(
+            kirch::math::Point::new(tr.x0, tr.y0),
+            kirch::math::Point::new(tr.x1, tr.y1),
+            slot,
+        );
+        assert!(d >= tr.width * 0.5 + 0.15, "trace intruded into cutout slot: d={d}");
+    }
+    for pour in &out.board.pours {
+        for r in 0..pour.rows {
+            for c in 0..pour.cols {
+                if pour.cells[r * pour.cols + c] {
+                    let cx = (c as f64 + 0.5) * pour.resolution_mm;
+                    let cy = (r as f64 + 0.5) * pour.resolution_mm;
+                    assert!(
+                        !(cx >= slot.min_x && cx <= slot.max_x && cy >= slot.min_y && cy <= slot.max_y),
+                        "copper pour cell ({cx:.2},{cy:.2}) intruded into cutout slot"
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify all 6 views contain the cutout geometry
+    let edge_file = out
+        .artifacts
+        .export
+        .gerber_files
+        .iter()
+        .find(|p| p.to_string_lossy().contains("Edge.Cuts"))
+        .expect("Edge.Cuts");
+    let edge_txt = fs::read_to_string(edge_file).expect("read Edge.Cuts");
+    assert!(edge_txt.contains("X24000000Y7000000D02*"), "Edge.Cuts missing cutout:\n{edge_txt}");
+    let dxf_txt = fs::read_to_string(&out.artifacts.export.board_dxf).expect("read dxf");
+    assert!(dxf_txt.contains("CUTOUTS") && dxf_txt.contains("24.0000"), "DXF missing cutout");
+    let kpcb_txt = fs::read_to_string(&out.artifacts.export.kicad_pcb).expect("read kicad_pcb");
+    assert!(kpcb_txt.contains("(gr_rect (start ") && kpcb_txt.contains("(layer \"Edge.Cuts\")"));
+    let asm_txt = fs::read_to_string(&out.artifacts.export.assembly_top_svg).expect("read asm");
+    assert!(asm_txt.contains(r#"class="cutout""#), "assembly SVG missing cutout");
+    let html_txt = fs::read_to_string(out.artifacts.html_viewer.as_ref().expect("html")).expect("read html");
+    assert!(html_txt.contains("\"cutouts\"") && html_txt.contains("HV_SLOT"));
+    let _ = fs::remove_dir_all(&tmp);
+
+    // 2. Cutout-aware HV creepage DRC-HV verification (400V requires 1.50mm surface creepage)
+    let hv_dsl = r#"
+        board "HV Creepage Slot" { size: 44mm x 26mm; layers: 2 }
+        parts {
+            R1: res_0805 = 100k @ (10mm, 13mm, 0deg)
+            R2: res_0805 = 100k @ (34mm, 13mm, 0deg)
+        }
+        nets {
+            HV400 { R1.1 }
+            MID   { R1.2, R2.1 }
+            GND   { R2.2 }
+        }
+        sim {
+            supply HV400 = dc(400V)
+            op
+        }
+    "#;
+    let mut c_hv = parse_kirch(hv_dsl).expect("parse hv");
+    let op_v = run_all_simulations(&c_hv).expect("sim hv").op.expect("op").node_voltages;
+    let mut board = auto_place_pcb(&c_hv, 0);
+    // Two parallel traces 1.20mm copper-edge gap apart (< 1.50mm required for 400V, >= 0.75mm air clearance)
+    board.traces = vec![
+        kirch::pcb::TraceSegment { net_idx: 0, layer: kirch::pcb::CopperLayer::FCu, x0: 20.0, y0: 10.0, x1: 20.0, y1: 16.0, width: 0.20 },
+        kirch::pcb::TraceSegment { net_idx: 2, layer: kirch::pcb::CopperLayer::FCu, x0: 21.4, y0: 10.0, x1: 21.4, y1: 16.0, width: 0.20 },
+    ];
+    // Without slot -> DRC-HV violation!
+    let d_noslot = kirch::check::run_hv_clearance_drc(&c_hv, &board, &op_v);
+    assert_eq!(d_noslot.len(), 1, "expected DRC-HV without cutout slot, got {d_noslot:?}");
+    assert_eq!(d_noslot[0].code, "DRC-HV");
+
+    // Add physical 0.6mm x 8.0mm isolation slot between the traces -> creepage > 4.5mm >= 1.50mm -> 0 violations!
+    c_hv.board.cutouts.push(kirch::circuit::BoardCutout {
+        name: "ISO".to_string(),
+        rect: kirch::math::Rect::new(20.4, 9.0, 21.0, 17.0),
+    });
+    let creep = kirch::check::compute_hv_creepage_mm(
+        kirch::math::Point::new(20.0, 13.0),
+        kirch::math::Point::new(21.4, 13.0),
+        &c_hv.board.cutouts,
+    );
+    assert!(creep > 8.0, "expected creepage around 8mm slot > 8.0mm, got {creep:.3}mm");
+    let d_slotted = kirch::check::run_hv_clearance_drc(&c_hv, &board, &op_v);
+    assert!(d_slotted.is_empty(), "expected 0 DRC-HV with adequate HV cutout slot, got {d_slotted:?}");
+
+    // Air-arc guard: if gap drops to 0.40mm (< 0.50 * 1.50 = 0.75mm), even a slot cannot prevent air breakdown!
+    board.traces[1].x0 = 20.6;
+    board.traces[1].x1 = 20.6;
+    c_hv.board.cutouts[0].rect = kirch::math::Rect::new(20.15, 9.0, 20.45, 17.0);
+    let d_arc = kirch::check::run_hv_clearance_drc(&c_hv, &board, &op_v);
+    assert_eq!(d_arc.len(), 1, "expected DRC-HV when air gap < 50% of HV spec");
+}
