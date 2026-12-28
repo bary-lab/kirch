@@ -13,6 +13,11 @@ use crate::kicad_mod::load_kicad_mod;
 use crate::library::lookup_component;
 use crate::math::{Rect, parse_eng_value};
 
+#[inline(never)]
+fn err_at(line: usize, col: usize, msg: &str) -> String {
+    format!("line {line}:{col}: {msg}")
+}
+
 #[derive(Clone, PartialEq)]
 enum TokKind {
     Ident(String),
@@ -209,7 +214,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     }
                 }
                 if !closed {
-                    return Err(format!("line {line}:{start_col}: unterminated string literal"));
+                    return Err(err_at(line, start_col, "unterminated string literal"));
                 }
                 tokens.push(Token { kind: TokKind::Str(s), line, col: start_col });
             }
@@ -522,7 +527,7 @@ impl Parser {
                     let w = self.expect_eng()?;
                     let (sep, sline, scol) = self.expect_atom()?;
                     if !sep.eq_ignore_ascii_case("x") {
-                        return Err(format!("line {sline}:{scol}: expected 'x' in board size"));
+                        return Err(err_at(sline, scol, "expected 'x' in board size"));
                     }
                     let h = self.expect_eng()?;
                     if w <= 5.0 || h <= 5.0 {
@@ -681,7 +686,7 @@ impl Parser {
                     let y1 = self.expect_eng()?;
                     self.expect_tok(&TokKind::RParen)?;
                     if (x1 - x0).abs() < 0.1 || (y1 - y0).abs() < 0.1 {
-                        return Err(format!("line {line}:{col}: keepout rect has degenerate zero area"));
+                        return Err(err_at(line, col, "keepout rect has degenerate zero area"));
                     }
                     board.keepouts.push(KeepoutZone {
                         name: ko_name,
@@ -717,7 +722,7 @@ impl Parser {
                         Rect::new(a, b, a + c, b + d)
                     };
                     if rect.width() < 0.3 || rect.height() < 0.3 {
-                        return Err(format!("line {line}:{col}: cutout has degenerate area"));
+                        return Err(err_at(line, col, "cutout has degenerate area"));
                     }
                     board.cutouts.push(BoardCutout { name: c_name, rect });
                 }
@@ -895,7 +900,7 @@ impl Parser {
         let k = if matches!(self.peek_offset(1).kind, TokKind::Eq) {
             let (kw, kline, kcol) = self.expect_atom()?;
             if !kw.eq_ignore_ascii_case("k") {
-                return Err(format!("line {kline}:{kcol}: expected 'k=<value>' in couple directive"));
+                return Err(err_at(kline, kcol, "expected 'k=<value>' in couple directive"));
             }
             self.expect_tok(&TokKind::Eq)?;
             self.expect_eng()?
@@ -1410,7 +1415,7 @@ impl Parser {
                 "tline_net" | "post_route_si" => {
                     let net_name = if matches!(self.peek().kind, TokKind::LParen) {
                         self.parse_first_name_parens()?
-                            .ok_or_else(|| format!("line {line}:{col}: tline_net requires a net name"))?
+                            .ok_or_else(|| err_at(line, col, "tline_net requires a net name"))?
                     } else {
                         self.expect_atom()?.0
                     };
@@ -1691,7 +1696,7 @@ impl Parser {
                         }
                     }
                     if rail_net.is_empty() {
-                        return Err(format!("line {line}:{col}: pdn analysis requires rail(NET)"));
+                        return Err(err_at(line, col, "pdn analysis requires rail(NET)"));
                     }
                     let z_target = z_target_ohm.unwrap_or_else(|| match (v_ripple, i_step) {
                         (Some(dv), Some(di)) if di > 1e-9 => (dv / di).max(1e-4),
@@ -1728,7 +1733,7 @@ impl Parser {
                         }
                     }
                     if output_net.is_empty() {
-                        return Err(format!("line {line}:{col}: noise analysis requires output(NET)"));
+                        return Err(err_at(line, col, "noise analysis requires output(NET)"));
                     }
                     sim.analyses.push(AnalysisSpec::Noise {
                         f_start,
@@ -1904,7 +1909,7 @@ impl Parser {
                         }
                     }
                     if supply_net.is_empty() || output_net.is_empty() {
-                        return Err(format!("line {line}:{col}: psrr requires supply(VCC) and output(VOUT)"));
+                        return Err(err_at(line, col, "psrr requires supply(VCC) and output(VOUT)"));
                     }
                     sim.analyses.push(AnalysisSpec::Psrr {
                         supply_net,
@@ -1928,7 +1933,7 @@ impl Parser {
                         output_net = s;
                     }
                     if output_net.is_empty() {
-                        return Err(format!("line {line}:{col}: sens requires output(NET)"));
+                        return Err(err_at(line, col, "sens requires output(NET)"));
                     }
                     sim.analyses.push(AnalysisSpec::Sensitivity { output_net });
                 }
@@ -1960,7 +1965,7 @@ impl Parser {
                         }
                     }
                     if output_net.is_empty() || input_source.is_empty() {
-                        return Err(format!("line {line}:{col}: tf requires output(NET) and input(SOURCE)"));
+                        return Err(err_at(line, col, "tf requires output(NET) and input(SOURCE)"));
                     }
                     sim.analyses.push(AnalysisSpec::TransferFunction {
                         output_net,
@@ -1993,7 +1998,7 @@ impl Parser {
                         }
                     }
                     if input_source.is_empty() || load_part.is_empty() {
-                        return Err(format!("line {line}:{col}: efficiency requires input(SRC) and load(PART)"));
+                        return Err(err_at(line, col, "efficiency requires input(SRC) and load(PART)"));
                     }
                     sim.analyses.push(AnalysisSpec::Efficiency {
                         input_source,
@@ -2002,22 +2007,65 @@ impl Parser {
                         window_pct,
                     });
                 }
+                "eye" => {
+                    // eye input(V_IN) output(VOUT) bitrate=100M [bits=24] [rise=0.5ns] [min_eye=50]
+                    let mut input_source = String::new();
+                    let mut output_net = String::new();
+                    let mut bitrate_bps = 100e6_f64;
+                    let mut bits = 24usize;
+                    let mut rise_s: Option<f64> = None;
+                    let mut min_eye_pct = 50.0_f64;
+                    loop {
+                        if let Some((k, v)) = self.try_kv_eng()? {
+                            match k.as_str() {
+                                "bitrate" | "rate" | "bps" => bitrate_bps = v.max(1e3),
+                                "bits" | "n" => bits = (v.round() as usize).clamp(8, 64),
+                                "rise" | "tr" => rise_s = Some(v.max(1e-12)),
+                                "min_eye" | "min" => min_eye_pct = v.clamp(1.0, 99.0),
+                                _ => {}
+                            }
+                        } else if self.eat_kw("input|in|source|src") {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                input_source = s;
+                            }
+                        } else if self.eat_kw("output|out|probe|node") {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                output_net = s;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if input_source.is_empty() || output_net.is_empty() {
+                        return Err(err_at(line, col, "eye requires input(SRC) and output(NET)"));
+                    }
+                    let ui_s = 1.0 / bitrate_bps;
+                    let rise = rise_s.unwrap_or(0.05 * ui_s).min(0.45 * ui_s);
+                    sim.analyses.push(AnalysisSpec::Eye {
+                        input_source,
+                        output_net,
+                        bitrate_bps,
+                        bits,
+                        rise_s: rise,
+                        min_eye_pct,
+                    });
+                }
                 "assert" => {
                     let (mode, mline, mcol) = self.expect_atom()?;
                     match mode.to_ascii_lowercase().as_str() {
                         "op" => {
                             let (fn_name, _, _) = self.expect_atom()?;
                             if !fn_name.eq_ignore_ascii_case("v") {
-                                return Err(format!("line {mline}:{mcol}: expected V(net) in assert op"));
+                                return Err(err_at(mline, mcol, "expected V(net) in assert op"));
                             }
                             let nets = self.parse_name_list_parens()?;
                             let net = nets
                                 .first()
-                                .ok_or_else(|| format!("line {mline}:{mcol}: missing net name"))?
+                                .ok_or_else(|| err_at(mline, mcol, "missing net name"))?
                                 .clone();
                             let (in_kw, _, _) = self.expect_atom()?;
                             if !in_kw.eq_ignore_ascii_case("in") {
-                                return Err(format!("line {mline}:{mcol}: expected 'in' range in assert"));
+                                return Err(err_at(mline, mcol, "expected 'in' range in assert"));
                             }
                             let min_v = self.expect_eng()?;
                             self.expect_tok(&TokKind::DotDot)?;
@@ -2028,16 +2076,16 @@ impl Parser {
                         "ac" => {
                             let (fn_name, _, _) = self.expect_atom()?;
                             if !fn_name.eq_ignore_ascii_case("fc") {
-                                return Err(format!("line {mline}:{mcol}: expected fc(net) in assert ac"));
+                                return Err(err_at(mline, mcol, "expected fc(net) in assert ac"));
                             }
                             let nets = self.parse_name_list_parens()?;
                             let net = nets
                                 .first()
-                                .ok_or_else(|| format!("line {mline}:{mcol}: missing net name"))?
+                                .ok_or_else(|| err_at(mline, mcol, "missing net name"))?
                                 .clone();
                             let (in_kw, _, _) = self.expect_atom()?;
                             if !in_kw.eq_ignore_ascii_case("in") {
-                                return Err(format!("line {mline}:{mcol}: expected 'in' range in assert"));
+                                return Err(err_at(mline, mcol, "expected 'in' range in assert"));
                             }
                             let min_hz = self.expect_eng()?;
                             self.expect_tok(&TokKind::DotDot)?;
@@ -2048,16 +2096,16 @@ impl Parser {
                         "noise" => {
                             let (fn_name, _, _) = self.expect_atom()?;
                             if !fn_name.eq_ignore_ascii_case("rms") {
-                                return Err(format!("line {mline}:{mcol}: expected rms(net) in assert noise"));
+                                return Err(err_at(mline, mcol, "expected rms(net) in assert noise"));
                             }
                             let nets = self.parse_name_list_parens()?;
                             let net = nets
                                 .first()
-                                .ok_or_else(|| format!("line {mline}:{mcol}: missing net name"))?
+                                .ok_or_else(|| err_at(mline, mcol, "missing net name"))?
                                 .clone();
                             let (in_kw, _, _) = self.expect_atom()?;
                             if !in_kw.eq_ignore_ascii_case("in") {
-                                return Err(format!("line {mline}:{mcol}: expected 'in' range in assert"));
+                                return Err(err_at(mline, mcol, "expected 'in' range in assert"));
                             }
                             let min_v = self.expect_eng()?;
                             self.expect_tok(&TokKind::DotDot)?;
@@ -2068,12 +2116,12 @@ impl Parser {
                         "fft" => {
                             let (fn_name, _, _) = self.expect_atom()?;
                             if !fn_name.eq_ignore_ascii_case("thd") {
-                                return Err(format!("line {mline}:{mcol}: expected thd(net) in assert fft"));
+                                return Err(err_at(mline, mcol, "expected thd(net) in assert fft"));
                             }
                             let nets = self.parse_name_list_parens()?;
                             let net = nets
                                 .first()
-                                .ok_or_else(|| format!("line {mline}:{mcol}: missing net name"))?
+                                .ok_or_else(|| err_at(mline, mcol, "missing net name"))?
                                 .clone();
                             if matches!(self.peek().kind, TokKind::Lt) {
                                 self.bump();
@@ -2084,7 +2132,7 @@ impl Parser {
                             } else {
                                 let (in_kw, _, _) = self.expect_atom()?;
                                 if !in_kw.eq_ignore_ascii_case("in") {
-                                    return Err(format!("line {mline}:{mcol}: expected '<' or 'in' in assert fft"));
+                                    return Err(err_at(mline, mcol, "expected '<' or 'in' in assert fft"));
                                 }
                                 let min_thd_pct = self.expect_eng()? * 100.0;
                                 self.expect_tok(&TokKind::DotDot)?;
@@ -2105,7 +2153,7 @@ impl Parser {
                             let nets = self.parse_name_list_parens()?;
                             let net = nets
                                 .first()
-                                .ok_or_else(|| format!("line {mline}:{mcol}: missing net name"))?
+                                .ok_or_else(|| err_at(mline, mcol, "missing net name"))?
                                 .clone();
                             self.expect_tok(&TokKind::Lt)?;
                             match metric.to_ascii_lowercase().as_str() {
@@ -2295,7 +2343,7 @@ impl Parser {
                 }
                 self.expect_tok(&TokKind::RParen)?;
                 if pts.len() < 2 {
-                    return Err(format!("line {line}:{col}: pwl waveform requires at least 2 (time, value) points"));
+                    return Err(err_at(line, col, "pwl waveform requires at least 2 (time, value) points"));
                 }
                 Ok(Waveform::Pwl(pts))
             }

@@ -602,6 +602,27 @@ pub struct EfficiencyResult {
     pub losses: Vec<EfficiencyLossItem>,
 }
 
+#[derive(Debug, Clone)]
+pub struct EyeDiagramResult {
+    pub input_source: String,
+    pub output_net: String,
+    pub bitrate_bps: f64,
+    pub ui_s: f64,
+    pub bits: usize,
+    pub v_low: f64,
+    pub v_high: f64,
+    pub eye_height_v: f64,
+    pub eye_height_pct: f64,
+    pub eye_width_ui: f64,
+    pub jitter_pp_ps: f64,
+    pub min_eye_pct: f64,
+    pub meets_spec: bool,
+    /// Number of samples per folded 1.5-UI trace (`[-0.25 UI .. +1.25 UI]`).
+    pub samples_per_trace: usize,
+    /// Flat row-major folded traces (`n_traces * samples_per_trace`).
+    pub folded_flat: Vec<f64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -621,6 +642,7 @@ pub struct SimReport {
     pub sensitivity: Vec<SensitivityResult>,
     pub transfer_functions: Vec<TransferFunctionResult>,
     pub efficiency: Vec<EfficiencyResult>,
+    pub eye: Vec<EyeDiagramResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -2022,6 +2044,270 @@ fn run_efficiency_analysis(
     })
 }
 
+/// PRBS-7 high-speed digital channel eye diagram margin analysis via PWL transient simulation.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_eye_analysis(
+    circuit: &Circuit,
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    input_source: &str,
+    output_net: &str,
+    bitrate_bps: f64,
+    bits: usize,
+    rise_s: f64,
+    min_eye_pct: f64,
+) -> Result<EyeDiagramResult, String> {
+    if netlist.node_id(output_net).is_none() {
+        return Err(format!("eye analysis references unknown output net '{output_net}'"));
+    }
+    let alt_src = format!("V_{input_source}");
+    let mut prbs_nl = netlist.clone();
+    let (src_idx, src_name, v_lo_in, v_hi_in) = prbs_nl
+        .elements
+        .iter()
+        .enumerate()
+        .find_map(|(i, e)| match e {
+            SpiceElem::VSource { name, waveform, .. }
+                if name.eq_ignore_ascii_case(input_source) || name.eq_ignore_ascii_case(&alt_src) =>
+            {
+                let (lo, hi) = match waveform {
+                    Waveform::Pulse { v1, v2, .. } if (v2 - v1).abs() > 1e-4 => (*v1, *v2),
+                    Waveform::Dc(v) if v.abs() > 0.05 => (0.0, *v),
+                    _ => (0.0, 1.0),
+                };
+                Some((i, name.clone(), lo, hi))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| format!("eye analysis references unknown input VSource '{input_source}'"))?;
+
+    let ui_s = 1.0 / bitrate_bps.max(1e3);
+    let tr = rise_s.clamp(0.01 * ui_s, 0.45 * ui_s);
+
+    // 8-bit calibration preamble (00001111) + deterministic PRBS-7 (x^7 + x^6 + 1) data bits + 1 trailing bit
+    let preamble: [u8; 8] = [0, 0, 0, 0, 1, 1, 1, 1];
+    let mut seq: Vec<u8> = Vec::with_capacity(8 + bits + 2);
+    seq.extend_from_slice(&preamble);
+    let mut lfsr: u8 = 0x5A;
+    for _ in 0..(bits + 2) {
+        let b = lfsr & 1;
+        seq.push(b);
+        let fb = ((lfsr >> 6) ^ (lfsr >> 5)) & 1;
+        lfsr = ((lfsr << 1) | fb) & 0x7F;
+        if lfsr == 0 {
+            lfsr = 1;
+        }
+    }
+
+    // Build exact piecewise-linear PRBS stimulus
+    let mut pwl: Vec<(f64, f64)> = Vec::with_capacity(seq.len() * 2 + 2);
+    let lvl = |b: u8| if b != 0 { v_hi_in } else { v_lo_in };
+    pwl.push((0.0, lvl(seq[0])));
+    for i in 1..seq.len() {
+        let t_edge = (i as f64) * ui_s;
+        if seq[i] != seq[i - 1] {
+            let t0 = (t_edge - 0.5 * tr).max(0.0);
+            let t1 = t_edge + 0.5 * tr;
+            pwl.push((t0, lvl(seq[i - 1])));
+            pwl.push((t1, lvl(seq[i])));
+        }
+    }
+    let t_stop = (seq.len() as f64) * ui_s;
+    pwl.push((t_stop, lvl(seq[seq.len() - 1])));
+
+    if let SpiceElem::VSource { waveform, .. } = &mut prbs_nl.elements[src_idx] {
+        *waveform = Waveform::Pwl(pwl);
+    }
+
+    let t_step = (ui_s / 16.0).min(0.5 * tr).max(ui_s / 40.0);
+    let tran = crate::spice_tran::run_transient_with_states(
+        circuit,
+        &prbs_nl,
+        x_op,
+        0.0,
+        t_stop,
+        t_step,
+        false,
+        &[output_net.to_string()],
+        false,
+    )?;
+    let trace = tran
+        .traces
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(output_net))
+        .map(|(_, v)| v)
+        .ok_or_else(|| format!("eye transient missing probed net '{output_net}'"))?;
+
+    // Uniformly resample output at M = 40 samples/UI across full record
+    const M: usize = 40;
+    let total_samp = seq.len() * M;
+    let dt_u = ui_s / (M as f64);
+    let mut uni = vec![0.0_f64; total_samp];
+    let mut ti = 0usize;
+    let n_tr = tran.time_s.len();
+    for (s, slot) in uni.iter_mut().enumerate() {
+        let tq = (s as f64) * dt_u;
+        while ti + 1 < n_tr && tran.time_s[ti + 1] < tq {
+            ti += 1;
+        }
+        *slot = if ti + 1 >= n_tr {
+            trace[n_tr - 1]
+        } else {
+            let dt = (tran.time_s[ti + 1] - tran.time_s[ti]).max(1e-24);
+            let f = ((tq - tran.time_s[ti]) / dt).clamp(0.0, 1.0);
+            trace[ti] + f * (trace[ti + 1] - trace[ti])
+        };
+    }
+
+    // Calibrate full DC logic swing from preamble + steady-state range
+    let mut v_low = f64::INFINITY;
+    let mut v_high = f64::NEG_INFINITY;
+    for &v in uni.iter().skip(M) {
+        v_low = v_low.min(v);
+        v_high = v_high.max(v);
+    }
+    let v_swing = (v_high - v_low).max(1e-9);
+    let v_mid = 0.5 * (v_high + v_low);
+
+    // Cross-correlate against ideal PRBS stream to lock exact channel propagation delay (CDR)
+    let data_start = 8usize;
+    let data_end = 8 + bits;
+    let max_lag = (2 * M).min(total_samp.saturating_sub(data_end * M));
+    let mut best_lag = 0usize;
+    let mut best_corr = f64::NEG_INFINITY;
+    for lag in 0..=max_lag {
+        let mut corr = 0.0_f64;
+        for (b, &bit) in seq.iter().enumerate().take(data_end).skip(data_start) {
+            let sign = if bit != 0 { 1.0 } else { -1.0 };
+            let idx = b * M + M / 2 + lag;
+            if idx < uni.len() {
+                corr += sign * (uni[idx] - v_mid);
+            }
+        }
+        if corr > best_corr {
+            best_corr = corr;
+            best_lag = lag;
+        }
+    }
+    // Check inverted channel polarity just in case (inverting amplifier)
+    let invert = best_corr < 0.0;
+
+    // Evaluate eye height & width across every phase slot k in [0..M] using true transmitted bits
+    let mut open_h = vec![0.0_f64; M];
+    let mut eye_height_v = 0.0_f64;
+    let mut best_k = M / 2;
+    for (k, slot) in open_h.iter_mut().enumerate() {
+        let mut min_hi = f64::INFINITY;
+        let mut max_lo = f64::NEG_INFINITY;
+        for (b, &bit) in seq.iter().enumerate().take(data_end).skip(data_start) {
+            let idx = b * M + k + best_lag;
+            if idx >= uni.len() {
+                continue;
+            }
+            let v = uni[idx];
+            let is_one = (bit != 0) ^ invert;
+            if is_one {
+                min_hi = min_hi.min(v);
+            } else {
+                max_lo = max_lo.max(v);
+            }
+        }
+        let h = if min_hi.is_finite() && max_lo.is_finite() {
+            (min_hi - max_lo).max(0.0)
+        } else {
+            0.0
+        };
+        *slot = h;
+        if h > eye_height_v {
+            eye_height_v = h;
+            best_k = k;
+        }
+    }
+
+    // Contiguous open eye width around best_k (in UI)
+    let mut open_slots = 0usize;
+    if eye_height_v > 1e-6 {
+        open_slots = 1;
+        let mut l = best_k;
+        while l > 0 && open_h[l - 1] > 0.02 * v_swing {
+            l -= 1;
+            open_slots += 1;
+        }
+        let mut r = best_k;
+        while r + 1 < M && open_h[r + 1] > 0.02 * v_swing {
+            r += 1;
+            open_slots += 1;
+        }
+    }
+    let eye_width_ui = ((open_slots as f64) / (M as f64)).clamp(0.0, 1.0);
+    let eye_height_pct = ((eye_height_v / v_swing) * 100.0).clamp(0.0, 100.0);
+
+    // Measure peak-to-peak crossing jitter around UI boundaries
+    let mut cross_min = f64::INFINITY;
+    let mut cross_max = f64::NEG_INFINITY;
+    let half_m = (M / 2) as isize;
+    for b in data_start..data_end {
+        if seq[b] == seq[b - 1] {
+            continue;
+        }
+        let center = (b * M + best_lag) as isize;
+        for off in (-half_m)..half_m {
+            let i0 = (center + off) as usize;
+            let i1 = i0 + 1;
+            if i1 >= uni.len() {
+                break;
+            }
+            let d0 = uni[i0] - v_mid;
+            let d1 = uni[i1] - v_mid;
+            if (d0 <= 0.0 && d1 >= 0.0) || (d0 >= 0.0 && d1 <= 0.0) {
+                let frac = if (d1 - d0).abs() > 1e-12 { (-d0 / (d1 - d0)).clamp(0.0, 1.0) } else { 0.5 };
+                let t_rel = ((off as f64) + frac) * dt_u;
+                cross_min = cross_min.min(t_rel);
+                cross_max = cross_max.max(t_rel);
+                break;
+            }
+        }
+    }
+    let jitter_pp_ps = if cross_max >= cross_min {
+        ((cross_max - cross_min).min(ui_s)) * 1e12
+    } else {
+        0.0
+    };
+
+    // Fold 1.5-UI traces centered at best_k (`[-0.75 UI .. +0.75 UI]` around eye center -> 61 samples)
+    let samples_per_trace = 61usize;
+    let half_span = 30isize; // 0.75 UI on each side of best_k
+    let mut folded_flat = Vec::with_capacity(bits * samples_per_trace);
+    for b in data_start..data_end {
+        let ctr = (b * M + best_k + best_lag) as isize;
+        if ctr - half_span < 0 || (ctr + half_span) as usize >= uni.len() {
+            continue;
+        }
+        for off in (-half_span)..=half_span {
+            folded_flat.push(uni[(ctr + off) as usize]);
+        }
+    }
+
+    Ok(EyeDiagramResult {
+        input_source: src_name,
+        output_net: output_net.to_string(),
+        bitrate_bps,
+        ui_s,
+        bits,
+        v_low,
+        v_high,
+        eye_height_v,
+        eye_height_pct,
+        eye_width_ui,
+        jitter_pp_ps,
+        min_eye_pct,
+        meets_spec: eye_height_pct >= min_eye_pct,
+        samples_per_trace,
+        folded_flat,
+    })
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stamp_vcvs_mna(
@@ -2838,6 +3124,27 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     *window_pct,
                 )?;
                 report.efficiency.push(eff);
+            }
+            AnalysisSpec::Eye {
+                input_source,
+                output_net,
+                bitrate_bps,
+                bits,
+                rise_s,
+                min_eye_pct,
+            } => {
+                let eye = run_eye_analysis(
+                    circuit,
+                    &netlist,
+                    &x_op,
+                    input_source,
+                    output_net,
+                    *bitrate_bps,
+                    *bits,
+                    *rise_s,
+                    *min_eye_pct,
+                )?;
+                report.eye.push(eye);
             }
         }
     }

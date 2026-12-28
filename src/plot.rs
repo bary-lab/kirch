@@ -5,8 +5,8 @@ use std::path::Path;
 use crate::canvas::{Canvas, Color, TextAlign};
 use crate::math::format_eng;
 use crate::spice::{
-    AcResult, DcSweepResult, FftResult, MonteCarloResult, NoiseResult, PdnResult, SParamResult,
-    TransientResult,
+    AcResult, DcSweepResult, EyeDiagramResult, FftResult, MonteCarloResult, NoiseResult, PdnResult,
+    SParamResult, TransientResult,
 };
 
 const BG_OUTER: Color = Color::rgb(10, 15, 24);
@@ -1107,6 +1107,105 @@ pub fn render_smith_chart_png(title: &str, sp: &SParamResult, path: &Path) -> Re
         11.5,
         1.2,
         TEXT_MUTED,
+        TextAlign::Center,
+    );
+    c.save_png(path)
+}
+
+/// Render a phosphor-style PRBS digital channel Eye Diagram PNG with center Eye Mask (`eye_diagram.png`).
+#[inline(never)]
+pub fn render_eye_diagram_png(title: &str, eye: &EyeDiagramResult, path: &Path) -> Result<(), String> {
+    let (w, h) = (1200u32, 720u32);
+    let mut c = Canvas::new(w, h, BG_OUTER);
+    let badge = format!(
+        "H:{:.1}% ({:.2}V) | W:{:.2}UI | Jpp:{:.0}ps",
+        eye.eye_height_pct, eye.eye_height_v, eye.eye_width_ui, eye.jitter_pp_ps
+    );
+    let bcol = if eye.meets_spec { CH_COLORS[2] } else { CH_COLORS[3] };
+    draw_plot_header(
+        &mut c,
+        w,
+        "EYE DIAGRAM",
+        Color::rgb(0, 131, 143),
+        &format!("{title} — {} @ {}bps", eye.output_net, format_eng(eye.bitrate_bps, "")),
+        Some((&badge, bcol)),
+    );
+
+    let (px, py, pw, ph) = (96.0_f32, 92.0_f32, 1068.0_f32, 540.0_f32);
+    draw_plot_box(&mut c, px, py, pw, ph);
+
+    let (y_lo, y_hi, y_step) = nice_bounds(eye.v_low, eye.v_high, 6);
+    let y_span = (y_hi - y_lo).max(1e-6);
+    let y_to_px = |v: f64| -> f32 { py + ph - (((v - y_lo) / y_span).clamp(0.0, 1.0) as f32) * ph };
+
+    // Horizontal voltage grid & ticks
+    let mut yv = y_lo;
+    while yv <= y_hi + 0.25 * y_step {
+        let sy = y_to_px(yv);
+        c.draw_line(px, sy, px + pw, sy, 1.0, GRID_MAJOR);
+        c.draw_text(&format_tick(yv, "V"), px - 10.0, sy - 5.0, 11.0, 1.2, TEXT_MUTED, TextAlign::Right);
+        yv += y_step;
+    }
+    // Vertical UI grid (-0.75..+0.75 UI in 0.25 UI steps)
+    for k in 0..=6 {
+        let frac = (k as f32) / 6.0;
+        let sx = px + frac * pw;
+        c.draw_line(sx, py, sx, py + ph, 1.0, if k == 3 { ZERO_LINE } else { GRID_MAJOR });
+        let ui_lbl = -0.75 + 0.25 * (k as f64);
+        c.draw_text(&format!("{ui_lbl:+.2}UI"), sx, py + ph + 14.0, 11.0, 1.2, TEXT_MUTED, TextAlign::Center);
+    }
+
+    // Phosphor folded UI traces
+    let spt = eye.samples_per_trace;
+    if spt >= 2 {
+        let n_tr = eye.folded_flat.len() / spt;
+        let col_trace = Color::rgba(41, 212, 246, 155);
+        for t in 0..n_tr {
+            let row = &eye.folded_flat[t * spt..(t + 1) * spt];
+            for k in 0..(spt - 1) {
+                let x0 = px + (k as f32 / (spt - 1) as f32) * pw;
+                let x1 = px + ((k + 1) as f32 / (spt - 1) as f32) * pw;
+                c.draw_line(x0, y_to_px(row[k]), x1, y_to_px(row[k + 1]), 1.6, col_trace);
+            }
+        }
+    }
+
+    // Center hexagonal red Eye Mask scaled to `min_eye_pct`
+    let v_mid = 0.5 * (eye.v_low + eye.v_high);
+    let half_h = 0.5 * (eye.v_high - eye.v_low) * (eye.min_eye_pct / 100.0);
+    let cx = px + 0.5 * pw;
+    let dx_in = pw * 0.14;
+    let dx_out = pw * 0.22;
+    let ym = y_to_px(v_mid);
+    let yt = y_to_px(v_mid + half_h);
+    let yb = y_to_px(v_mid - half_h);
+    let mask_pts = [
+        (cx - dx_out, ym),
+        (cx - dx_in, yt),
+        (cx + dx_in, yt),
+        (cx + dx_out, ym),
+        (cx + dx_in, yb),
+        (cx - dx_in, yb),
+    ];
+    let mcol = Color::rgb(248, 81, 73);
+    for i in 0..mask_pts.len() {
+        let p0 = mask_pts[i];
+        let p1 = mask_pts[(i + 1) % mask_pts.len()];
+        c.draw_line(p0.0, p0.1, p1.0, p1.1, 2.2, mcol);
+    }
+
+    c.draw_text(
+        &format!(
+            "PRBS-7 ({} UI) | Spec Mask: {:.0}% | Status: {}",
+            eye.bits,
+            eye.min_eye_pct,
+            if eye.meets_spec { "PASS" } else { "FAIL (SI-EYE)" }
+        ),
+        cx,
+        (h as f32) - 24.0,
+        12.0,
+        1.2,
+        bcol,
         TextAlign::Center,
     );
     c.save_png(path)

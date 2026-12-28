@@ -46,8 +46,9 @@ use crate::pcb_render::{
     render_thermal_map_png,
 };
 use crate::plot::{
-    render_bode_png, render_dc_sweep_png, render_fft_png, render_mc_hist_png, render_noise_png,
-    render_pdn_png, render_smith_chart_png, render_transient_png,
+    render_bode_png, render_dc_sweep_png, render_eye_diagram_png, render_fft_png,
+    render_mc_hist_png, render_noise_png, render_pdn_png, render_smith_chart_png,
+    render_transient_png,
 };
 use crate::router::route_pcb;
 use crate::schematic::{SchematicLayout, layout_schematic, render_schematic_png, render_schematic_svg};
@@ -76,6 +77,7 @@ pub struct BuildArtifacts {
     pub pdn_pngs: Vec<PathBuf>,
     pub mc_pngs: Vec<PathBuf>,
     pub smith_pngs: Vec<PathBuf>,
+    pub eye_pngs: Vec<PathBuf>,
     pub pcb_top_png: PathBuf,
     pub pcb_bottom_png: PathBuf,
     pub thermal_map_png: PathBuf,
@@ -106,6 +108,7 @@ pub struct SimPlotPaths {
     pub pdn_pngs: Vec<PathBuf>,
     pub mc_pngs: Vec<PathBuf>,
     pub smith_pngs: Vec<PathBuf>,
+    pub eye_pngs: Vec<PathBuf>,
 }
 
 /// Render all SPICE simulation plots (Transient, Bode, DC, Noise, FFT, PDN, MC Histogram) into `out_dir`.
@@ -155,6 +158,11 @@ pub fn render_all_sim_plots(
         let p = indexed_png_path(out_dir, "smith_chart", i);
         render_smith_chart_png(board_name, sp, &p)?;
         out.smith_pngs.push(p);
+    }
+    for (i, eye) in sim.eye.iter().enumerate() {
+        let p = indexed_png_path(out_dir, "eye_diagram", i);
+        render_eye_diagram_png(board_name, eye, &p)?;
+        out.eye_pngs.push(p);
     }
     Ok(out)
 }
@@ -333,6 +341,7 @@ pub fn run_full_build_opts(
             pdn_pngs: sim_plots.pdn_pngs,
             mc_pngs: sim_plots.mc_pngs,
             smith_pngs: sim_plots.smith_pngs,
+            eye_pngs: sim_plots.eye_pngs,
             pcb_top_png,
             pcb_bottom_png,
             thermal_map_png,
@@ -529,6 +538,24 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         })
         .collect();
 
+    let return_path: Vec<Json> = si
+        .return_path
+        .iter()
+        .map(|r| {
+            Json::obj(vec![
+                ("net", Json::str_val(&r.net_name)),
+                ("layer", Json::str_val(&r.layer)),
+                ("cause", Json::str_val(&r.cause)),
+                ("cross_mm", j_r3(r.cross_mm)),
+                ("detour_mm", j_r3(r.detour_mm)),
+                ("delta_l_nh", j_r3(r.delta_l_nh)),
+                ("x_mm", j_r2(r.x_mm)),
+                ("y_mm", j_r2(r.y_mm)),
+                ("exceeds_limit", Json::Bool(r.exceeds_limit)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("stackup", stackup),
         ("controlled_nets", Json::Array(nets)),
@@ -539,6 +566,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         ("post_route_si", Json::Array(post_route_si)),
         ("bus_skew", Json::Array(bus_skew)),
         ("stubs", Json::Array(stubs)),
+        ("return_path", Json::Array(return_path)),
     ])
 }
 
@@ -990,6 +1018,25 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let eye_json: Vec<Json> = sim
+        .eye
+        .iter()
+        .map(|e| {
+            Json::obj(vec![
+                ("input_source", Json::str_val(&e.input_source)),
+                ("output_net", Json::str_val(&e.output_net)),
+                ("bitrate_bps", Json::Number(e.bitrate_bps)),
+                ("bits", Json::Number(e.bits as f64)),
+                ("eye_height_v", j_r4(e.eye_height_v)),
+                ("eye_height_pct", j_r2(e.eye_height_pct)),
+                ("eye_width_ui", j_r3(e.eye_width_ui)),
+                ("jitter_pp_ps", j_r2(e.jitter_pp_ps)),
+                ("min_eye_pct", j_r2(e.min_eye_pct)),
+                ("meets_spec", Json::Bool(e.meets_spec)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -1007,6 +1054,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("sensitivity", Json::Array(sens_json)),
         ("transfer_function", Json::Array(tf_json)),
         ("efficiency", Json::Array(eff_json)),
+        ("eye", Json::Array(eye_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }

@@ -545,6 +545,15 @@ pub enum AnalysisSpec {
         min_eff_pct: f64,
         window_pct: f64,
     },
+    /// High-speed PRBS digital channel eye diagram margin analysis (`eye input(V_IN) output(VOUT) bitrate=100M [bits=24] [rise=0.5ns] [min_eye=50]`).
+    Eye {
+        input_source: String,
+        output_net: String,
+        bitrate_bps: f64,
+        bits: usize,
+        rise_s: f64,
+        min_eye_pct: f64,
+    },
 }
 
 #[derive(Debug, Clone)]

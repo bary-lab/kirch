@@ -1126,6 +1126,14 @@ pub fn evaluate_hardware(
             ));
         }
     }
+    for rp in &si.return_path {
+        if rp.exceeds_limit {
+            push_diag(&mut si_diags, "SI-RET", Severity::Warning, format!(
+                "Return-path split ({}) under '{}' on {} (cross={:.2}mm, detour={:.2}mm, ΔL≈{:.2}nH at ({:.1},{:.1})mm) — reroute around void or add stitching cap",
+                rp.cause, rp.net_name, rp.layer, rp.cross_mm, rp.detour_mm, rp.delta_l_nh, rp.x_mm, rp.y_mm
+            ));
+        }
+    }
 
     // IPC-7525 solder-paste stencil aperture Area Ratio DFM audit (0.12mm stencil, 5% shrink, AR >= 0.66)
     let st_audit = crate::dfm::compute_stencil_audit(circuit);
@@ -1588,6 +1596,20 @@ pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
             push_diag(&mut diags, "SIM-EFF", Severity::Warning, format!(
                 "Power conversion efficiency ({} -> {}) = {:.2}% < spec {:.1}% (Pin={:.3}W, Pout={:.3}W, Ploss={:.3}W)",
                 eff.input_source, eff.load_part, eff.efficiency_pct, eff.min_eff_pct, eff.p_in_w, eff.p_out_w, eff.p_loss_w
+            ));
+        }
+    }
+    for eye in &sim.eye {
+        if !eye.meets_spec {
+            push_diag(&mut diags, "SI-EYE", Severity::Warning, format!(
+                "Eye diagram margin failure on '{}' @ {}bps: height {:.1}% ({:.3}V) < min {:.1}% (width={:.2}UI, jitter={:.0}ps)",
+                eye.output_net,
+                crate::math::format_eng(eye.bitrate_bps, ""),
+                eye.eye_height_pct,
+                eye.eye_height_v,
+                eye.min_eye_pct,
+                eye.eye_width_ui,
+                eye.jitter_pp_ps
             ));
         }
     }

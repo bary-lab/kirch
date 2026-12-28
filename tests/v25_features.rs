@@ -4842,3 +4842,196 @@ fn test_v2525_efficiency_mosfet_bjt_ldo_energy_conservation_and_html_badge() {
         loss_sum_bjt
     );
 }
+
+#[test]
+fn test_v2526_return_path_split_plane_emc_si_ret_and_examples_clean() {
+    // 1. High-speed trace crossing over a keepout reference-plane void -> triggers SI-RET
+    let dsl_ko = r#"
+        board "Split Plane Audit" {
+            size: 60mm x 40mm
+            layers: 2
+            thickness: 1.6mm
+            keepout "SPLIT" rect(26mm, 14mm, 34mm, 26mm)
+        }
+        parts {
+            R1: res_0603 = 50 @ (15mm, 20mm, 0deg)
+            R2: res_0603 = 50 @ (45mm, 20mm, 0deg)
+        }
+        nets {
+            SIG { R1.2, R2.1 } @impedance(50ohm)
+            GND { R1.1, R2.2 } @pour
+        }
+    "#;
+    let c_ko = parse_kirch(dsl_ko).expect("parse split board");
+    let mut b_ko = auto_place_pcb(&c_ko, 0);
+    let sig_idx = c_ko.nets.iter().position(|n| n.name == "SIG").expect("SIG");
+    let sp: Vec<(f64, f64)> = b_ko.pads.iter().filter(|p| p.net_idx == Some(sig_idx)).map(|p| (p.x, p.y)).collect();
+    b_ko.traces.push(TraceSegment {
+        net_idx: sig_idx,
+        layer: CopperLayer::FCu,
+        x0: sp[0].0,
+        y0: sp[0].1,
+        x1: sp[1].0,
+        y1: sp[1].1,
+        width: 0.25,
+    });
+    let ev_ko = evaluate_hardware(&c_ko, &mut b_ko, false);
+    let rp = ev_ko
+        .si
+        .return_path
+        .iter()
+        .find(|r| r.net_name == "SIG" && r.cause == "keepout_split")
+        .expect("expected keepout_split return-path entry");
+    assert!((rp.cross_mm - 8.0).abs() < 0.2, "expected ~8mm void crossing, got {:.2}mm", rp.cross_mm);
+    assert!(rp.detour_mm > 8.0 && rp.delta_l_nh > 1.0 && rp.exceeds_limit);
+    assert!(
+        ev_ko.si_diags.iter().any(|d| d.code == "SI-RET"),
+        "expected SI-RET warning on split-plane crossing, got {:?}",
+        ev_ko.si_diags
+    );
+    let si_j = kirch::pipeline::si_to_json(&ev_ko.si);
+    assert!(matches!(si_j.get("return_path"), Some(Json::Array(a)) if !a.is_empty()));
+
+    // 2. 2-layer opposite-layer perpendicular non-GND trace slicing the B.Cu GND return pour
+    let dsl_2l = r#"
+        board "2L Ref Slot" {
+            size: 60mm x 40mm
+            layers: 2
+            thickness: 1.6mm
+        }
+        parts {
+            R1: res_0603 = 50 @ (15mm, 20mm, 0deg)
+            R2: res_0603 = 50 @ (45mm, 20mm, 0deg)
+            R3: res_0603 = 1k @ (30mm, 8mm, 0deg)
+            R4: res_0603 = 1k @ (30mm, 32mm, 0deg)
+        }
+        nets {
+            SIG  { R1.2, R2.1 } @impedance(50ohm)
+            SLOW { R3.2, R4.1 }
+            GND  { R1.1, R2.2, R3.1, R4.2 } @pour
+        }
+    "#;
+    let c2 = parse_kirch(dsl_2l).expect("parse 2L slot");
+    let mut b2 = auto_place_pcb(&c2, 0);
+    let sig2 = c2.nets.iter().position(|n| n.name == "SIG").expect("SIG");
+    let slow2 = c2.nets.iter().position(|n| n.name == "SLOW").expect("SLOW");
+    b2.traces.push(TraceSegment { net_idx: sig2, layer: CopperLayer::FCu, x0: 15.0, y0: 20.0, x1: 45.0, y1: 20.0, width: 0.25 });
+    b2.traces.push(TraceSegment { net_idx: slow2, layer: CopperLayer::BCu, x0: 30.0, y0: 10.0, x1: 30.0, y1: 30.0, width: 0.30 });
+    let ev2 = evaluate_hardware(&c2, &mut b2, false);
+    assert!(
+        ev2.si.return_path.iter().any(|r| r.net_name == "SIG" && r.cause == "ref_trace_slot" && r.exceeds_limit),
+        "expected ref_trace_slot on 2L crossing: {:?}",
+        ev2.si.return_path
+    );
+    assert!(ev2.si_diags.iter().any(|d| d.code == "SI-RET"));
+
+    // Remove the crossing trace -> SI-RET clears cleanly
+    b2.traces.pop();
+    let ev2_clean = evaluate_hardware(&c2, &mut b2, false);
+    assert!(!ev2_clean.si_diags.iter().any(|d| d.code == "SI-RET"));
+
+    // 3. All 5 built-in example boards must produce 0 SI-RET false alarms
+    for ex in [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ] {
+        let src = fs::read_to_string(ex).expect("read example");
+        let ce = parse_kirch(&src).expect("parse example");
+        let mut be = auto_place_pcb(&ce, 0);
+        route_pcb(&ce, &mut be, 6);
+        let eve = evaluate_hardware(&ce, &mut be, false);
+        assert!(
+            !eve.si_diags.iter().any(|d| d.code == "SI-RET"),
+            "example {ex} triggered unexpected SI-RET: {:?}",
+            eve.si_diags
+        );
+    }
+}
+
+#[test]
+fn test_v2526_prbs_eye_diagram_wideband_vs_isi_closed_si_eye_and_png() {
+    // 1. Wideband channel (R=50, C=1pF -> fc=3.18GHz >> 100Mbps): eye height > 90%, width > 0.85 UI, 0 SI-EYE
+    let wb_dsl = r#"
+        board "Wideband Eye" { size: 40mm x 26mm }
+        parts {
+            R1: res_0603 = 50
+            C1: cap_0603 = 1pF
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, C1.1 }
+            GND  { C1.2 } @pour
+        }
+        sim {
+            supply VIN = dc(1V)
+            op
+            eye input(V_VIN) output(VOUT) bitrate=100M bits=24 rise=0.5ns min_eye=50
+        }
+    "#;
+    let c_wb = parse_kirch(wb_dsl).expect("parse wb eye");
+    let sim_wb = run_all_simulations(&c_wb).expect("sim wb eye");
+    assert_eq!(sim_wb.eye.len(), 1);
+    let e_wb = &sim_wb.eye[0];
+    assert!(
+        e_wb.eye_height_pct > 90.0 && e_wb.eye_width_ui > 0.85 && e_wb.meets_spec,
+        "wideband channel should have wide open eye: H={:.1}%, W={:.2}UI, J={:.1}ps",
+        e_wb.eye_height_pct,
+        e_wb.eye_width_ui,
+        e_wb.jitter_pp_ps
+    );
+    assert!(!audit_pdn_impedance(&sim_wb).iter().any(|d| d.code == "SI-EYE"));
+
+    // 2. Bandwidth-limited ISI channel (R=100, C=80pF -> fc=19.9MHz ≈ 0.20*bitrate @ 100Mbps):
+    // Analytical 1st-order RC eye opening at optimal sample instant ≈ 1 - 2*exp(-UI/tau) = 42.7% (< 55%) -> triggers SI-EYE
+    let isi_dsl = r#"
+        board "ISI Closed Eye" { size: 40mm x 26mm }
+        parts {
+            R1: res_0603 = 100
+            C1: cap_0603 = 80pF
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, C1.1 }
+            GND  { C1.2 } @pour
+        }
+        sim {
+            supply VIN = dc(1V)
+            op
+            eye input(V_VIN) output(VOUT) bitrate=100M bits=24 rise=0.5ns min_eye=55
+        }
+    "#;
+    let c_isi = parse_kirch(isi_dsl).expect("parse isi eye");
+    let sim_isi = run_all_simulations(&c_isi).expect("sim isi eye");
+    let e_isi = &sim_isi.eye[0];
+    assert!(
+        e_isi.eye_height_pct < 55.0 && !e_isi.meets_spec && e_isi.jitter_pp_ps > 10.0,
+        "ISI channel should close eye < 55% and show jitter: H={:.1}%, W={:.2}UI, J={:.1}ps",
+        e_isi.eye_height_pct,
+        e_isi.eye_width_ui,
+        e_isi.jitter_pp_ps
+    );
+    let diags = audit_pdn_impedance(&sim_isi);
+    assert!(
+        diags.iter().any(|d| d.code == "SI-EYE"),
+        "expected SI-EYE warning on closed eye, got {diags:?}"
+    );
+
+    // 3. Full build emits valid `eye_diagram.png` and WASM JSON exposes `simulation.eye`
+    let tmp = std::env::temp_dir().join("kirch_v2526_eye_png");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build(isi_dsl, &tmp, false).expect("build isi eye");
+    assert_eq!(out.artifacts.eye_pngs.len(), 1);
+    let png = fs::read(&out.artifacts.eye_pngs[0]).expect("read eye_diagram.png");
+    assert!(png.len() > 10_000 && &png[0..8] == b"\x89PNG\r\n\x1a\n");
+
+    let wasm_sim = compile_and_simulate_json(isi_dsl).expect("wasm compile_and_simulate_json");
+    let wj = Json::parse(&wasm_sim).expect("parse wasm sim json");
+    assert!(matches!(
+        wj.get("simulation").and_then(|s| s.get("eye")),
+        Some(Json::Array(a)) if a.len() == 1
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+}

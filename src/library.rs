@@ -823,53 +823,10 @@ fn build_qfn_32() -> ComponentSpec {
 }
 
 /// Return list of all canonical built-in component type names (for self-check and docs).
-pub fn all_canonical_types() -> &'static [&'static str] {
-    &[
-        "res_0402",
-        "res_0603",
-        "res_0805",
-        "res_1206",
-        "cap_0402",
-        "cap_0603",
-        "cap_0805",
-        "cap_1206",
-        "cap_elec_5mm",
-        "ind_0603",
-        "ind_0805",
-        "ind_1210",
-        "fuse_0805",
-        "diode_sod123",
-        "schottky_sod123",
-        "zener_sod123",
-        "led_0603",
-        "led_0805",
-        "npn_sot23",
-        "pnp_sot23",
-        "nmos_sot23",
-        "pmos_sot23",
-        "mosfet_to252",
-        "opamp_soic8",
-        "timer555_soic8",
-        "ldo_sot223",
-        "ldo_sot23_5",
-        "xtal_3225",
-        "tact_sw",
-        "sw",
-        "i2c_sensor_lga8",
-        "rp2040_mod",
-        "esp32_mod",
-        "stm32_lqfp32",
-        "bga_16",
-        "qfn_32",
-        "usb_c_power",
-        "audio_jack",
-        "header_1x2",
-        "header_1x3",
-        "header_1x4",
-        "header_1x6",
-        "header_2x4",
-        "tp_1mm",
-    ]
+pub fn all_canonical_types() -> Vec<&'static str> {
+    "res_0402|res_0603|res_0805|res_1206|cap_0402|cap_0603|cap_0805|cap_1206|cap_elec_5mm|ind_0603|ind_0805|ind_1210|fuse_0805|diode_sod123|schottky_sod123|zener_sod123|led_0603|led_0805|npn_sot23|pnp_sot23|nmos_sot23|pmos_sot23|mosfet_to252|opamp_soic8|timer555_soic8|ldo_sot223|ldo_sot23_5|xtal_3225|tact_sw|sw|i2c_sensor_lga8|rp2040_mod|esp32_mod|stm32_lqfp32|bga_16|qfn_32|usb_c_power|audio_jack|header_1x2|header_1x3|header_1x4|header_1x6|header_2x4|tp_1mm"
+        .split('|')
+        .collect()
 }
 
 #[cfg(test)]
@@ -878,7 +835,7 @@ mod tests {
 
     #[test]
     fn test_all_library_footprints_have_safe_pad_clearance() {
-        for &ty in all_canonical_types() {
+        for ty in all_canonical_types() {
             let spec = lookup_component(ty).unwrap_or_else(|| panic!("missing component {ty}"));
             assert!(!spec.pins.is_empty(), "{ty} has no pins");
             for (i, a) in spec.pins.iter().enumerate() {

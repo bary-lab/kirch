@@ -346,6 +346,19 @@ pub struct StubAuditReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct ReturnPathReport {
+    pub net_name: String,
+    pub layer: String,
+    pub cause: String,
+    pub cross_mm: f64,
+    pub detour_mm: f64,
+    pub delta_l_nh: f64,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub exceeds_limit: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct SignalIntegrityReport {
     pub stackup: StackupSummary,
     pub nets: Vec<NetImpedanceReport>,
@@ -356,6 +369,7 @@ pub struct SignalIntegrityReport {
     pub post_route_si: Vec<PostRouteSiReport>,
     pub bus_skew: Vec<BusSkewReport>,
     pub stubs: Vec<StubAuditReport>,
+    pub return_path: Vec<ReturnPathReport>,
 }
 
 /// Quarter-wave stub resonance notch frequency in GHz: `f_null = c / (4 * L_mm * sqrt(eps_eff))`.
@@ -641,6 +655,7 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
     }
 
     let stubs = analyze_stubs(circuit, board, h, t, er);
+    let return_path = analyze_return_path(circuit, board, h);
 
     SignalIntegrityReport {
         stackup,
@@ -652,7 +667,187 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
         post_route_si,
         bus_skew,
         stubs,
+        return_path,
     }
+}
+
+/// Liang-Barsky segment-to-rect clipping returning `(t_enter, t_exit)` in `[0, 1]` if intersecting.
+fn clip_seg_rect(x0: f64, y0: f64, x1: f64, y1: f64, r: crate::math::Rect) -> Option<(f64, f64)> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let checks = [
+        (-dx, x0 - r.min_x),
+        (dx, r.max_x - x0),
+        (-dy, y0 - r.min_y),
+        (dy, r.max_y - y0),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let u = q / p;
+            if p < 0.0 {
+                if u > t1 { return None; }
+                if u > t0 { t0 = u; }
+            } else {
+                if u < t0 { return None; }
+                if u < t1 { t1 = u; }
+            }
+        }
+    }
+    if t1 > t0 + 1e-6 { Some((t0, t1)) } else { None }
+}
+
+#[inline(never)]
+fn high_speed_net_mask(circuit: &Circuit) -> Vec<bool> {
+    let mut is_hs = vec![false; circuit.nets.len()];
+    for (ni, net) in circuit.nets.iter().enumerate() {
+        if matches!(net.class, NetClass::DiffPair { .. }) || net.target_impedance_ohm.is_some() {
+            is_hs[ni] = true;
+        }
+    }
+    for grp in &circuit.board.length_match_groups {
+        for name in &grp.nets {
+            if let Some((ni, _)) = circuit.find_net(name) {
+                is_hs[ni] = true;
+            }
+        }
+    }
+    for tl in &circuit.sim.tline_nets {
+        if let Some((ni, _)) = circuit.find_net(&tl.net_name) {
+            is_hs[ni] = true;
+        }
+    }
+    is_hs
+}
+
+/// Audit high-speed return-path discontinuities (`SI-RET`): crossing keepout/cutout voids
+/// or 2-layer opposite-layer perpendicular non-GND trace slots breaking the reference plane.
+#[inline(never)]
+fn analyze_return_path(circuit: &Circuit, board: &PcbBoard, h_mm: f64) -> Vec<ReturnPathReport> {
+    let bspec = &circuit.board;
+    let is_hs = high_speed_net_mask(circuit);
+
+    let mut out = Vec::new();
+    let slot_l_nh = |cross_mm: f64, detour_mm: f64| -> f64 {
+        0.2 * detour_mm * (1.0 + cross_mm / h_mm.max(0.1)).ln().max(0.5)
+    };
+
+    for tr in &board.traces {
+        if tr.net_idx >= circuit.nets.len() || circuit.nets[tr.net_idx].is_ground || !is_hs[tr.net_idx] {
+            continue;
+        }
+        let seg_len = tr.length();
+        if seg_len < 0.2 {
+            continue;
+        }
+        let net_name = &circuit.nets[tr.net_idx].name;
+        let layer_s = tr.layer.kicad_name();
+
+        // 1. Keepout & cutout plane voids
+        for (cause, rect) in bspec
+            .keepouts
+            .iter()
+            .map(|k| ("keepout_split", k.rect))
+            .chain(bspec.cutouts.iter().map(|c| ("cutout_split", c.rect)))
+        {
+            if let Some((t0, t1)) = clip_seg_rect(tr.x0, tr.y0, tr.x1, tr.y1, rect) {
+                let cross_mm = (t1 - t0) * seg_len;
+                if cross_mm < 0.25 {
+                    continue;
+                }
+                let mx = tr.x0 + 0.5 * (t0 + t1) * (tr.x1 - tr.x0);
+                let my = tr.y0 + 0.5 * (t0 + t1) * (tr.y1 - tr.y0);
+                let dx_abs = (tr.x1 - tr.x0).abs();
+                let dy_abs = (tr.y1 - tr.y0).abs();
+                // Return current detours around the closer perpendicular edge of the void
+                let d_edge = if dx_abs >= dy_abs {
+                    (my - rect.min_y).abs().min((rect.max_y - my).abs())
+                } else {
+                    (mx - rect.min_x).abs().min((rect.max_x - mx).abs())
+                };
+                let detour_mm = (2.0 * d_edge + cross_mm * 0.25).max(cross_mm);
+                let dl = slot_l_nh(cross_mm, detour_mm);
+                out.push(ReturnPathReport {
+                    net_name: net_name.clone(),
+                    layer: layer_s.to_string(),
+                    cause: cause.to_string(),
+                    cross_mm,
+                    detour_mm,
+                    delta_l_nh: dl,
+                    x_mm: mx,
+                    y_mm: my,
+                    exceeds_limit: cross_mm >= 0.5 || dl >= 0.8,
+                });
+            }
+        }
+
+        // 2. 2-layer opposite-layer perpendicular non-GND trace slicing the GND return pour
+        if bspec.layers == 2 && matches!(tr.layer, CopperLayer::FCu | CopperLayer::BCu) {
+            let opp_layer = if tr.layer == CopperLayer::FCu { CopperLayer::BCu } else { CopperLayer::FCu };
+            let ux = (tr.x1 - tr.x0) / seg_len;
+            let uy = (tr.y1 - tr.y0) / seg_len;
+            for opp in &board.traces {
+                if opp.layer != opp_layer || opp.net_idx == tr.net_idx || opp.net_idx >= circuit.nets.len() {
+                    continue;
+                }
+                if circuit.nets[opp.net_idx].is_ground {
+                    continue;
+                }
+                let olen = opp.length();
+                if olen < 6.0 {
+                    continue;
+                }
+                let cos_a = (ux * ((opp.x1 - opp.x0) / olen) + uy * ((opp.y1 - opp.y0) / olen)).abs();
+                if cos_a > 0.5 {
+                    continue;
+                }
+                // Exact 2D segment intersection
+                let (ax, ay, bx, by) = (tr.x1 - tr.x0, tr.y1 - tr.y0, opp.x1 - opp.x0, opp.y1 - opp.y0);
+                let denom = ax * by - ay * bx;
+                if denom.abs() < 1e-9 {
+                    continue;
+                }
+                let (cx, cy) = (opp.x0 - tr.x0, opp.y0 - tr.y0);
+                let s = (cx * by - cy * bx) / denom;
+                let u = (cx * ay - cy * ax) / denom;
+                if s > 0.02 && s < 0.98 && u > 0.10 && u < 0.90 {
+                    let ix = tr.x0 + s * ax;
+                    let iy = tr.y0 + s * ay;
+                    let d_end = (u * olen).min((1.0 - u) * olen);
+                    let detour_mm = 2.0 * d_end;
+                    if detour_mm < 5.0 {
+                        continue;
+                    }
+                    let cross_mm = opp.width + 2.0 * bspec.rules.clearance_mm;
+                    let dl = slot_l_nh(cross_mm, detour_mm);
+                    out.push(ReturnPathReport {
+                        net_name: net_name.clone(),
+                        layer: layer_s.to_string(),
+                        cause: "ref_trace_slot".to_string(),
+                        cross_mm,
+                        detour_mm,
+                        delta_l_nh: dl,
+                        x_mm: ix,
+                        y_mm: iy,
+                        exceeds_limit: detour_mm >= 6.0 && dl >= 1.5,
+                    });
+                }
+            }
+        }
+    }
+
+    crate::math::compact_sort_by(&mut out, |a, b| {
+        b.exceeds_limit
+            .cmp(&a.exceeds_limit)
+            .then_with(|| b.delta_l_nh.partial_cmp(&a.delta_l_nh).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    out.truncate(12);
+    out
 }
 
 /// Detect dangling trace stubs, high-speed T-branch stubs, and multilayer via barrel stubs,
@@ -666,24 +861,7 @@ fn analyze_stubs(
     er: f64,
 ) -> Vec<StubAuditReport> {
     let bspec = &circuit.board;
-    let mut is_hs = vec![false; circuit.nets.len()];
-    for (ni, net) in circuit.nets.iter().enumerate() {
-        if matches!(net.class, NetClass::DiffPair { .. }) || net.target_impedance_ohm.is_some() {
-            is_hs[ni] = true;
-        }
-    }
-    for grp in &bspec.length_match_groups {
-        for name in &grp.nets {
-            if let Some((ni, _)) = circuit.find_net(name) {
-                is_hs[ni] = true;
-            }
-        }
-    }
-    for tl in &circuit.sim.tline_nets {
-        if let Some((ni, _)) = circuit.find_net(&tl.net_name) {
-            is_hs[ni] = true;
-        }
-    }
+    let is_hs = high_speed_net_mask(circuit);
 
     let layer_id = |l: CopperLayer| -> u8 {
         match l {

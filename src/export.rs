@@ -1611,6 +1611,9 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
             AnalysisSpec::Efficiency { input_source, load_part, min_eff_pct, .. } => {
                 let _ = writeln!(s, "* efficiency input={input_source} load={load_part} min_eff={min_eff_pct:.1}%");
             }
+            AnalysisSpec::Eye { input_source, output_net, bitrate_bps, bits, .. } => {
+                let _ = writeln!(s, "* eye input={input_source} output={output_net} bitrate={bitrate_bps:.0} bits={bits}");
+            }
         }
     }
 

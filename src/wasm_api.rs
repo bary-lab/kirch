@@ -247,6 +247,7 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
                 AnalysisSpec::Sensitivity { .. } => "sensitivity",
                 AnalysisSpec::TransferFunction { .. } => "tf",
                 AnalysisSpec::Efficiency { .. } => "efficiency",
+                AnalysisSpec::Eye { .. } => "eye",
             };
             Json::str_val(tag)
         })

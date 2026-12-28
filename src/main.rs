@@ -252,6 +252,18 @@ fn print_sim_summary(rep: &kirch::spice::SimReport) {
             e.input_source, e.load_part, e.efficiency_pct, e.min_eff_pct, e.p_in_w, e.p_out_w, e.output_ripple_pct
         );
     }
+    for e in &rep.eye {
+        let st = if e.meets_spec { "PASS" } else { "FAIL" };
+        println!(
+            "SPICE Eye ({} @ {}bps): H={:.1}% ({:.3}V) W={:.2}UI Jpp={:.0}ps [{st}]",
+            e.output_net,
+            format_eng(e.bitrate_bps, ""),
+            e.eye_height_pct,
+            e.eye_height_v,
+            e.eye_width_ui,
+            e.jitter_pp_ps
+        );
+    }
     for a in &rep.assertions {
         println!(
             "Assert [{}]: {} (actual={:.4})",
@@ -405,7 +417,7 @@ fn run() -> Result<(), String> {
         }
         "parts" => {
             println!("{:<18} {:<36} {:<6} {:<10}", "TYPE", "FOOTPRINT", "PINS", "RthetaJA");
-            for &ty in all_canonical_types() {
+            for ty in all_canonical_types() {
                 if let Some(s) = lookup_component(ty) {
                     println!(
                         "{:<18} {:<36} {:<6} {:.0} C/W",
@@ -891,6 +903,9 @@ fn run() -> Result<(), String> {
                         | kirch::circuit::AnalysisSpec::Pdn { .. }
                         | kirch::circuit::AnalysisSpec::Psrr { .. }
                         | kirch::circuit::AnalysisSpec::MonteCarlo { .. }
+                        | kirch::circuit::AnalysisSpec::SParam { .. }
+                        | kirch::circuit::AnalysisSpec::Efficiency { .. }
+                        | kirch::circuit::AnalysisSpec::Eye { .. }
                 )
             }) && let Ok(sim_r) = run_all_simulations(&circuit)
             {

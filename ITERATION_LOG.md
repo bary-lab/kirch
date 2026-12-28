@@ -517,3 +517,14 @@
   - `run_efficiency_analysis` 补齐 Shichman-Hodges MOSFET ($V_{DS}I_D$)、Ebers-Moll BJT ($V_{CE}I_C+V_{BE}I_B$) 与含静态电流 $I_q$ 的 LDO ($(V_{\text{in}}-V_{\text{out}})I_{\text{out}} + V_{\text{in}}I_q$) 瞬时功率梯形积分；LDO、MOSFET 与 BJT 电路均验证全器件能量守恒 $P_{\text{out}} + \sum P_{\text{loss},i} \approx P_{\text{in}}$（误差 `< 1%`）。
   - `board_viewer.html` 侧边栏同步展示紧凑 `Eff` / `Loss` 效率与损耗瀑布徽章及 `SI-STUB` 提示。
 - **验证状态**：**116/116** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,328 B (962.2 KB, 仅增 +32 B)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.26` — 参考平面跨分割返回路径 EMC 审计 (`SI-RET`) + 高速数字信道 PRBS 眼图仿真与 `eye_diagram.png` (`eye` / `SI-EYE`)
+- **参考平面跨分割返回路径不连续审计 (`src/si.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - `analyze_return_path` 结合 Liang-Barsky 线段矩形裁剪与 2D 跨层正交走线求交，检测高速网络跨越 `keepout`/`cutout` 无铜空洞（`keepout_split`/`cutout_split`）及 2 层板正下方反面长异网走线割裂 GND 返回铺铜（`ref_trace_slot`），计算跨分割长度、绕行距离与附加环路电感 $\Delta L_{\text{ret}}$（nH），输出 `signal_integrity.return_path` JSON，超标触发 **`SI-RET`**（全 5 套内置示例板 0 误报，人为跨槽与跨底层长走线均精准拦截）。
+- **高速数字信道 PRBS-7 眼图裕度仿真与荧光眼图渲染 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/plot.rs`, `src/check.rs`, `src/pipeline.rs`, `src/main.rs`, `src/wasm_api.rs`, `src/export.rs`)**：
+  - 新增 `eye input(V_IN) output(VOUT) bitrate=100M [bits=24] [rise=0.5ns] [min_eye=50]`，生成 8-bit 校准前导 + PRBS-7 分段线性激励驱动瞬态 MNA 引擎，经互相关 CDR 延迟锁定与 1.5-UI 折叠提取眼高（V & %）、眼宽（UI）与峰峰值抖动（ps），输出 `simulation.eye` JSON，并渲染带红框眼模板的 **`eye_diagram.png`**，超标触发 **`SI-EYE`**。
+  - **解析验证**：宽带宽 RC 信道（$f_c=3.18\,\text{GHz}\gg 100\,\text{Mbps}$）眼高 `> 90%`、眼宽 `> 0.85 UI`、0 告警；严重带宽受限 RC 信道（$f_c=19.9\,\text{MHz}\approx 0.20\cdot\text{bitrate}$）精准闭合 `< 55%` 并触发 `SI-EYE`、直出合法 `eye_diagram.png`（$f_c=25\,\text{MHz}$ 实测 `57.7%` 吻合闭式解 $1-2e^{-\text{UI}/\tau}=58.4\%$）。
+- **无损 `__DATA_CONST` 瘦身 (`src/library.rs`, `src/dsl.rs`)**：将 44 项 `all_canonical_types()` 静态切片压缩为单管道字符串并抽取 `err_at` 辅助函数，将 `__DATA_CONST` 压回 `32,768 B`（净省 `-16.5 KB`）。
+- **验证状态**：**118/118** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,001,904 B (978.4 KB <= 985 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
