@@ -10,7 +10,8 @@ use std::process::Command;
 use kirch::check::{Severity, autofix_high_current_net_widths, evaluate_hardware, run_erc};
 use kirch::diff::{diff_circuits, format_diff_text};
 use kirch::dsl::parse_kirch;
-use kirch::export::generate_spice_netlist;
+use kirch::export::{generate_spice_netlist, generate_touchstone_s2p, validate_excellon_syntax, validate_gerber_syntax};
+use kirch::export_3d::validate_glb_syntax;
 use kirch::json::Json;
 use kirch::kicad_sch::{import_kicad_sch_to_dsl, parse_kicad_sch};
 use kirch::pcb::auto_place_pcb;
@@ -21,7 +22,7 @@ use kirch::si::{ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c};
 use kirch::spice::run_all_simulations;
 use kirch::wasm_api::{
     compile_and_render_svg, compile_and_simulate_json, diff_dsl_json, evaluate_dsl_json,
-    export_spice_cir, import_kicad_sch_dsl,
+    export_spice_cir, export_touchstone_s2p, import_kicad_sch_dsl,
 };
 
 #[test]
@@ -782,5 +783,137 @@ fn test_v253_semantic_hardware_diff_cli_and_wasm() {
     assert!(cli_out.status.success(), "kirch diff failed: {}", String::from_utf8_lossy(&cli_out.stderr));
     let cli_j = Json::parse(&String::from_utf8_lossy(&cli_out.stdout)).expect("valid CLI diff JSON");
     assert_eq!(cli_j.get("has_changes").and_then(Json::as_bool), Some(true));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v254_sparam_matched_thru_and_butterworth_lc_passivity_and_s2p() {
+    // 1. Matched 50 Ohm through-line: |S11| < 1e-6, |S21| = 1.0000
+    let thru_dsl = r#"
+        board "50 Ohm Thru" { size: 30mm x 20mm }
+        parts {
+            R1: res_0603 = 1e-6
+        }
+        nets {
+            P1  { R1.1 }
+            P2  { R1.2 }
+            GND {}
+        }
+        sim {
+            sparam 1kHz..100MHz pts 40 z0=50ohm port1(P1) port2(P2)
+        }
+    "#;
+    let c_thru = parse_kirch(thru_dsl).expect("parse thru");
+    let sim_thru = run_all_simulations(&c_thru).expect("sim thru");
+    assert_eq!(sim_thru.sparams.len(), 1);
+    let sp_t = &sim_thru.sparams[0];
+    assert_eq!(sp_t.points.len(), 40);
+    for pt in &sp_t.points {
+        let m11 = pt.s11.0.hypot(pt.s11.1);
+        let m21 = pt.s21.0.hypot(pt.s21.1);
+        let m12 = pt.s12.0.hypot(pt.s12.1);
+        let m22 = pt.s22.0.hypot(pt.s22.1);
+        assert!(m11 < 1e-6, "thru |S11|={m11:e}");
+        assert!(m22 < 1e-6, "thru |S22|={m22:e}");
+        assert!((m21 - 1.0).abs() < 1e-6, "thru |S21|={m21}");
+        assert!((m12 - 1.0).abs() < 1e-6, "thru |S12|={m12}");
+        assert!((pt.vswr - 1.0).abs() < 1e-5);
+    }
+
+    // 2. Lossless 2nd-order 10 MHz Butterworth LC low-pass filter (Z0 = 50 Ohm):
+    // L = sqrt(2)*50 / (2*pi*10e6) = 1.125395395 uH, C = sqrt(2) / (2*pi*10e6*50) = 450.158158 pF
+    let lc_dsl = r#"
+        board "10MHz Butterworth LC LPF" { size: 40mm x 26mm }
+        parts {
+            L1: ind_0805 = 1.125395uH
+            C1: cap_0603 = 450.158pF
+        }
+        nets {
+            VIN  { L1.1 }
+            VOUT { L1.2, C1.1 }
+            GND  { C1.2 } @pour
+        }
+        sim {
+            sparam 100kHz..100MHz pts 120 z0=50ohm port1(VIN) port2(VOUT)
+        }
+    "#;
+    let c_lc = parse_kirch(lc_dsl).expect("parse LC");
+    let sim_lc = run_all_simulations(&c_lc).expect("sim LC");
+    let sp_lc = &sim_lc.sparams[0];
+    assert_eq!(sp_lc.points.len(), 120);
+
+    for pt in &sp_lc.points {
+        let p11 = pt.s11.0 * pt.s11.0 + pt.s11.1 * pt.s11.1;
+        let p21 = pt.s21.0 * pt.s21.0 + pt.s21.1 * pt.s21.1;
+        let p_sum = p11 + p21;
+        assert!(
+            (p_sum - 1.0).abs() < 1e-4,
+            "passivity violation at f={:.2e}Hz: |S11|^2+|S21|^2 = {p_sum:.8}",
+            pt.freq_hz
+        );
+        // Reciprocity: S21 == S12
+        let rec_err = (pt.s21.0 - pt.s12.0).hypot(pt.s21.1 - pt.s12.1);
+        assert!(rec_err < 1e-6, "reciprocity violation {rec_err:e}");
+    }
+
+    // Exact -3.01 dB cutoff at 10.0 MHz (< 0.5% error)
+    let fc = sp_lc.cutoff_3db_hz.expect("LC -3dB cutoff");
+    let fc_err_pct = ((fc - 10.0e6) / 10.0e6).abs() * 100.0;
+    assert!(fc_err_pct < 0.5, "Butterworth LC fc={fc:.1}Hz vs 10MHz (err={fc_err_pct:.3}%)");
+
+    // Touchstone 1.1 .s2p syntax & WASM export
+    let s2p = generate_touchstone_s2p(&c_lc.board.name, sp_lc);
+    assert!(s2p.contains("# HZ S RI R 50"), "missing Touchstone header:\n{s2p}");
+    let data_lines: Vec<&str> = s2p
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('!') && !l.starts_with('#'))
+        .collect();
+    assert_eq!(data_lines.len(), 120);
+    assert_eq!(data_lines[0].split_whitespace().count(), 9);
+    let wasm_s2p = export_touchstone_s2p(lc_dsl).expect("wasm export_touchstone_s2p");
+    assert_eq!(wasm_s2p, s2p);
+
+    // Build writes sparams.s2p to disk
+    let tmp = std::env::temp_dir().join("kirch_v254_s2p_build");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build(lc_dsl, &tmp, true).expect("build LC board");
+    assert_eq!(out.artifacts.s2p_files.len(), 1);
+    assert!(out.artifacts.s2p_files[0].exists());
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v254_drc_safe_gnd_via_stitching_and_manufacturing() {
+    let base_src = fs::read_to_string("examples/04_esp32_4layer_iot.kirch").expect("read esp32");
+    let c_base = parse_kirch(&base_src).expect("parse base");
+    let mut b_base = auto_place_pcb(&c_base, 0);
+    route_pcb(&c_base, &mut b_base, 8);
+    let base_vias = b_base.vias.len();
+
+    // Enable automatic GND via stitching at 5.0mm pitch on 4-layer ESP32 board (with RF_ANTENNA keepout)
+    let stitched_src = base_src.replacen("layers: 4", "layers: 4\n  stitch_gnd: 5.0mm", 1);
+    let tmp = std::env::temp_dir().join("kirch_v254_gnd_stitch");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build(&stitched_src, &tmp, true).expect("build stitched esp32");
+
+    assert!(
+        out.board.vias.len() >= base_vias + 20,
+        "expected >= 20 added GND stitching vias (base={base_vias}, stitched={})",
+        out.board.vias.len()
+    );
+    assert_eq!(out.eval.drc_errors(), 0, "stitched board DRC errors: {:?}", out.eval.drc);
+    assert_eq!(out.eval.erc_errors(), 0, "stitched board ERC errors: {:?}", out.eval.erc);
+    assert!((out.board.routing_completion_pct(&out.circuit) - 100.0).abs() < 1e-6);
+
+    // Validate Gerber, Excellon drill, and 3D GLB include stitched vias cleanly
+    for gf in &out.artifacts.export.gerber_files {
+        let txt = fs::read_to_string(gf).expect("read gerber");
+        validate_gerber_syntax(&txt).expect("valid gerber");
+    }
+    let drl = fs::read_to_string(&out.artifacts.export.drill_file).expect("read drl");
+    validate_excellon_syntax(&drl).expect("valid drl");
+    let glb = fs::read(&out.artifacts.export.model_3d_glb).expect("read glb");
+    validate_glb_syntax(&glb).expect("valid glb");
+
     let _ = fs::remove_dir_all(&tmp);
 }

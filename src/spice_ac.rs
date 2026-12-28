@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use crate::math::{Complex64, solve_linear_complex};
-use crate::spice::{AcResult, NoiseResult, SpiceElem, SpiceNetlist, diode_iv, ldo_reg_eval, vswitch_eval};
+use crate::spice::{
+    AcResult, NoiseResult, SParamPoint, SParamResult, SpiceElem, SpiceNetlist, diode_iv,
+    ldo_reg_eval, vswitch_eval,
+};
 
 const VT: f64 = 0.025_851_99;
 const GMIN: f64 = 1e-12;
@@ -511,6 +514,126 @@ pub(crate) fn run_noise_analysis(
         ref_signal_vrms: ref_v,
         peak_spot_nv_rt_hz,
         top_contributors,
+    })
+}
+
+/// Run 2-port small-signal S-parameter extraction (`S11, S21, S12, S22`) using Norton port terminations `G0 = 1/Z0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_sparam_analysis(
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    f_start: f64,
+    f_stop: f64,
+    points: usize,
+    z0_ohm: f64,
+    port1_net: &str,
+    port2_net: &str,
+) -> Result<SParamResult, String> {
+    let dim = netlist.dim();
+    let Some(p1) = netlist.node_id(port1_net) else {
+        return Err(format!("S-parameter port1 net '{port1_net}' not found"));
+    };
+    let Some(p2) = netlist.node_id(port2_net) else {
+        return Err(format!("S-parameter port2 net '{port2_net}' not found"));
+    };
+    if p1 == 0 || p2 == 0 {
+        return Err("S-parameter port nets cannot be GND".to_string());
+    }
+    if f_start <= 0.0 || f_stop <= f_start {
+        return Err(format!("invalid S-parameter frequency range {f_start}..{f_stop} Hz"));
+    }
+
+    let z0 = z0_ohm.max(1.0);
+    let g0 = Complex64::new(1.0 / z0, 0.0);
+    let two_g0 = Complex64::new(2.0 / z0, 0.0);
+    let pts = points.clamp(5, 2000);
+    let log_start = f_start.log10();
+    let log_stop = f_stop.log10();
+
+    let mut out_pts = Vec::with_capacity(pts);
+    let mut min_rl = f64::INFINITY;
+    let mut max_rl = f64::NEG_INFINITY;
+    let mut min_il = f64::INFINITY;
+    let mut max_vswr = 1.0_f64;
+
+    for k in 0..pts {
+        let frac = (k as f64) / ((pts - 1) as f64);
+        let freq = 10.0_f64.powf(log_start + frac * (log_stop - log_start));
+        let omega = 2.0 * PI * freq;
+
+        let (mut a, _, _) = assemble_ac_system(netlist, x_op, omega, None);
+        // Add reference port termination admittances G0 = 1/Z0 at Port 1 and Port 2 to GND
+        a[(p1 - 1) * dim + (p1 - 1)] += g0;
+        a[(p2 - 1) * dim + (p2 - 1)] += g0;
+
+        // Excitation 1: incident wave a1 = 1 (Norton I1 = 2/Z0 at port 1, a2 = 0)
+        let mut b1 = vec![Complex64::ZERO; dim];
+        b1[p1 - 1] = two_g0;
+        let x1 = solve_linear_complex(dim, &a, &b1)?;
+        let s11 = x1[p1 - 1] - Complex64::ONE;
+        let s21 = x1[p2 - 1];
+
+        // Excitation 2: incident wave a2 = 1 (Norton I2 = 2/Z0 at port 2, a1 = 0)
+        let mut b2 = vec![Complex64::ZERO; dim];
+        b2[p2 - 1] = two_g0;
+        let x2 = solve_linear_complex(dim, &a, &b2)?;
+        let s12 = x2[p1 - 1];
+        let s22 = x2[p2 - 1] - Complex64::ONE;
+
+        let m11 = s11.norm_sq().sqrt();
+        let m21 = s21.norm_sq().sqrt();
+        let rl_db = -20.0 * m11.max(1e-12).log10();
+        let il_db = -20.0 * m21.max(1e-12).log10();
+        let vswr = (1.0 + m11) / (1.0 - m11).max(1e-9);
+
+        min_rl = min_rl.min(rl_db);
+        max_rl = max_rl.max(rl_db);
+        min_il = min_il.min(il_db);
+        max_vswr = max_vswr.max(vswr);
+
+        out_pts.push(SParamPoint {
+            freq_hz: freq,
+            s11: (s11.re, s11.im),
+            s21: (s21.re, s21.im),
+            s12: (s12.re, s12.im),
+            s22: (s22.re, s22.im),
+            return_loss_db: rl_db,
+            insertion_loss_db: il_db,
+            vswr,
+        });
+    }
+
+    // Interpolate -3 dB insertion-loss cutoff relative to low-frequency S21
+    let mut cutoff_3db_hz = None;
+    if let Some(first) = out_pts.first() {
+        let target_il = first.insertion_loss_db + 3.0103;
+        for w in out_pts.windows(2) {
+            let il0 = w[0].insertion_loss_db;
+            let il1 = w[1].insertion_loss_db;
+            if (il0 <= target_il && il1 >= target_il) || (il0 >= target_il && il1 <= target_il) {
+                let d = (il1 - il0).abs();
+                let t = if d > 1e-12 {
+                    ((target_il - il0) / (il1 - il0)).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let lf = w[0].freq_hz.log10() + t * (w[1].freq_hz.log10() - w[0].freq_hz.log10());
+                cutoff_3db_hz = Some(10.0_f64.powf(lf));
+                break;
+            }
+        }
+    }
+
+    Ok(SParamResult {
+        port1_net: port1_net.to_string(),
+        port2_net: port2_net.to_string(),
+        z0_ohm: z0,
+        points: out_pts,
+        cutoff_3db_hz,
+        min_return_loss_db: min_rl,
+        max_return_loss_db: max_rl,
+        min_insertion_loss_db: min_il,
+        max_vswr,
     })
 }
 

@@ -553,6 +553,14 @@ impl Parser {
                     }
                     board.prepreg_mm = Some(v);
                 }
+                "stitch_gnd" | "gnd_stitch" => {
+                    self.expect_tok(&TokKind::Colon)?;
+                    let v = self.expect_eng()?;
+                    if !(1.0..=50.0).contains(&v) {
+                        return Err(format!("line {line}:{col}: stitch_gnd {v}mm out of range (1.0..50.0mm)"));
+                    }
+                    board.stitch_gnd_mm = Some(v);
+                }
                 "keepout" => {
                     // Optional colon or label, then `rect(x0, y0, x1, y1)`
                     if matches!(self.peek().kind, TokKind::Colon) {
@@ -1387,6 +1395,69 @@ impl Parser {
                         points: points.clamp(2, 100),
                         log_scale,
                         probes,
+                    });
+                }
+                "sparam" | "sp" => {
+                    // sparam 1kHz..100MHz pts 100 z0=50ohm port1(VIN) port2(VOUT)
+                    let f_start = self.expect_eng()?;
+                    self.expect_tok(&TokKind::DotDot)?;
+                    let f_stop = self.expect_eng()?;
+                    let mut points = 100usize;
+                    let mut z0_ohm = 50.0_f64;
+                    let mut port1_net = String::new();
+                    let mut port2_net = String::new();
+                    loop {
+                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
+                            && let TokKind::Ident(k) = self.peek().kind.clone()
+                        {
+                            self.bump();
+                            self.expect_tok(&TokKind::Eq)?;
+                            let v = self.expect_eng()?;
+                            if matches!(k.to_ascii_lowercase().as_str(), "z0" | "r0" | "zref") {
+                                z0_ohm = v.max(1.0);
+                            }
+                            continue;
+                        }
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
+                            match next_kw.to_ascii_lowercase().as_str() {
+                                "pts" | "points" => {
+                                    self.bump();
+                                    points = self.expect_eng()?.round() as usize;
+                                    continue;
+                                }
+                                "port1" | "p1" | "in" | "input" => {
+                                    self.bump();
+                                    let list = self.parse_name_list_parens()?;
+                                    if let Some(s) = list.first() {
+                                        port1_net = s.clone();
+                                    }
+                                    continue;
+                                }
+                                "port2" | "p2" | "out" | "output" => {
+                                    self.bump();
+                                    let list = self.parse_name_list_parens()?;
+                                    if let Some(s) = list.first() {
+                                        port2_net = s.clone();
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    if port1_net.is_empty() || port2_net.is_empty() {
+                        return Err(format!(
+                            "line {line}:{col}: sparam analysis requires port1(NET1) and port2(NET2)"
+                        ));
+                    }
+                    sim.analyses.push(AnalysisSpec::SParam {
+                        f_start,
+                        f_stop,
+                        points: points.clamp(5, 2000),
+                        z0_ohm,
+                        port1_net,
+                        port2_net,
                     });
                 }
                 "assert" => {

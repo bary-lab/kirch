@@ -4,7 +4,7 @@
 use crate::check::{autofix_high_current_net_widths, evaluate_hardware};
 use crate::diff::{diff_circuits, diff_to_json};
 use crate::dsl::parse_kirch;
-use crate::export::generate_spice_netlist;
+use crate::export::{generate_spice_netlist, generate_touchstone_s2p};
 use crate::json::Json;
 use crate::kicad_sch::import_kicad_sch_to_dsl;
 use crate::pcb::auto_place_pcb;
@@ -100,6 +100,17 @@ pub fn import_kicad_sch_dsl(kicad_sch_src: &str) -> Result<String, String> {
 pub fn export_spice_cir(dsl: &str) -> Result<String, String> {
     let circuit = parse_kirch(dsl)?;
     Ok(generate_spice_netlist(&circuit))
+}
+
+/// Export a `.kirch` DSL circuit's first 2-port `sparam` analysis to Touchstone 1.1 `.s2p` (WASM-safe).
+pub fn export_touchstone_s2p(dsl: &str) -> Result<String, String> {
+    let circuit = parse_kirch(dsl)?;
+    let sim = run_all_simulations(&circuit)?;
+    let sp = sim
+        .sparams
+        .first()
+        .ok_or_else(|| "circuit defines no 'sparam' analysis".to_string())?;
+    Ok(generate_touchstone_s2p(&circuit.board.name, sp))
 }
 
 /// Compute a semantic hardware revision diff between two `.kirch` DSL strings as JSON (WASM-safe).

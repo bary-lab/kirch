@@ -271,3 +271,14 @@
 - **语义硬件版本对比 (`src/diff.rs`, `src/main.rs`, `src/wasm_api.rs`)**：
   - 新增 `kirch diff <old.kirch> <new.kirch> [--json]` 与 `wasm_api::diff_dsl_json`，自动对比两版电路的板材叠层/设计规则、BOM 增删改、网表拓扑引脚增删与网络类别变更，并自动运行 SPICE 对比 DC OP 节点电压漂移、总功耗变化与 AC `-3 dB` 截止频率偏移。
 - **验证状态**：**69/69** 全部测试 + `clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **902,784 B (881.6 KB <= 950 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.4` — 二端口 S 参数提取 (Touchstone `.s2p`) 与 DRC 安全 GND 自动缝合过孔 (`stitch_gnd`)
+- **二端口 S 参数 ($S_{11}, S_{21}, S_{12}, S_{22}$) 与 Touchstone 1.1 `.s2p` 导出 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/export.rs`, `src/pipeline.rs`, `src/wasm_api.rs`)**：
+  - 在 `sim { ... }` 新增 `sparam <f_start>..<f_stop> pts <N> z0=<Z0> port1(<P1>) port2(<P2>)`，基于复数 AC MNA + 诺顿端口终端 $G_0 = 1/Z_0$ 精确求解四项 S 参数、回波损耗、插入损耗、VSWR 与 `-3 dB` 截止频率。
+  - 新增标准 Touchstone 1.1 导出器 `generate_touchstone_s2p`（`# HZ S RI R 50`）与 `wasm_api::export_touchstone_s2p`，自动随 `build` / `sim` 落盘 `sparams.s2p` 并输出至 JSON/MCP。
+  - 理论验证：50 Ω 匹配直通线 $|S_{11}| < 10^{-6}, |S_{21}| = 1.0000$；10 MHz 无损二阶 LC 巴特沃斯低通滤波器全 120 频点满足精确幺正无源性 $|S_{11}|^2 + |S_{21}|^2 = 1.0000$（误差 `< 1e-4`）、互易性 $|S_{21}-S_{12}| < 10^{-6}$ 及 `-3.01 dB` 截止点误差 `< 0.5%`。
+- **DRC 安全 GND 自动缝合过孔 (`src/router.rs`, `src/circuit.rs`, `src/dsl.rs`, `src/main.rs`)**：
+  - 支持 `board { stitch_gnd: 4.0mm }` 及 CLI `--stitch-gnd 4.0mm`（覆盖 `build`/`route`/`eval`/`export`），在自动布线后、铺铜与丝印前自动生成板边屏蔽环与内部均匀网格 GND 缝合过孔，严格校验板边安全距、禁布区、全部焊盘、异网走线及已有过孔间距；4 层 ESP32 含 `RF_ANTENNA` 禁布区实测新增 20+ 缝合过孔且维持 **0 DRC**，同步完整导出至 Gerber/Excellon/KiCad/3D `.glb`。
+- **验证状态**：**71/71** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **919,344 B (897.8 KB <= 980 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

@@ -31,7 +31,9 @@ impl Timer {
 use crate::check::{Diagnostic, EvalReport, autofix_high_current_net_widths, evaluate_hardware};
 use crate::circuit::Circuit;
 use crate::dsl::parse_kirch_with_base_dir;
-use crate::export::{ExportManifest, export_all_manufacturing, export_fab_gerber_zip};
+use crate::export::{
+    ExportManifest, export_all_manufacturing, export_fab_gerber_zip, generate_touchstone_s2p,
+};
 use crate::html_viewer::export_html_viewer;
 use crate::json::Json;
 use crate::pcb::{PcbBoard, auto_place_pcb};
@@ -65,6 +67,7 @@ pub struct BuildArtifacts {
     pub pcb_bottom_png: PathBuf,
     pub html_viewer: Option<PathBuf>,
     pub fab_gerber_zip: Option<PathBuf>,
+    pub s2p_files: Vec<PathBuf>,
     pub export: ExportManifest,
 }
 
@@ -225,6 +228,18 @@ pub fn run_full_build_opts(
     } else {
         None
     };
+    let mut s2p_files = Vec::new();
+    for (i, sp) in sim.sparams.iter().enumerate() {
+        let name = if i == 0 {
+            "sparams.s2p".to_string()
+        } else {
+            format!("sparams_{}.s2p", i + 1)
+        };
+        let p = out_dir.join(name);
+        std::fs::write(&p, generate_touchstone_s2p(&circuit.board.name, sp))
+            .map_err(|e| format!("write {}: {e}", p.display()))?;
+        s2p_files.push(p);
+    }
     let export_ms = t4.elapsed_ms();
 
     let total_ms = t_total.elapsed_ms();
@@ -247,6 +262,7 @@ pub fn run_full_build_opts(
             pcb_bottom_png,
             html_viewer,
             fab_gerber_zip,
+            s2p_files,
             export,
         },
         timings: PipelineTimings {
@@ -600,6 +616,31 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let sparams_json: Vec<Json> = sim
+        .sparams
+        .iter()
+        .map(|sp| {
+            let r2 = |v: f64| (v * 100.0).round() / 100.0;
+            let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+            Json::obj(vec![
+                ("port1", Json::str_val(&sp.port1_net)),
+                ("port2", Json::str_val(&sp.port2_net)),
+                ("z0_ohm", Json::Number(r2(sp.z0_ohm))),
+                ("points", Json::Number(sp.points.len() as f64)),
+                (
+                    "cutoff_3db_hz",
+                    sp.cutoff_3db_hz
+                        .map(|f| Json::Number(r2(f)))
+                        .unwrap_or(Json::Null),
+                ),
+                ("min_return_loss_db", Json::Number(r2(sp.min_return_loss_db))),
+                ("max_return_loss_db", Json::Number(r2(sp.max_return_loss_db))),
+                ("min_insertion_loss_db", Json::Number(r3(sp.min_insertion_loss_db))),
+                ("max_vswr", Json::Number(r3(sp.max_vswr))),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -609,6 +650,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("noise", Json::Array(noise_json)),
         ("fft", Json::Array(fft_json)),
         ("param_sweeps", Json::Array(param_sweeps)),
+        ("sparams", Json::Array(sparams_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }

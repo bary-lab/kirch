@@ -369,6 +369,119 @@ pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usiz
 
     // Generate DRC-safe teardrop transitions at trace-to-pad and trace-to-via junctions
     generate_teardrops(circuit, board);
+
+    // Optional automatic DRC-safe GND via stitching (perimeter shielding ring + interior grid)
+    let _ = stitch_gnd_vias(circuit, board);
+}
+
+/// Place DRC-safe GND stitching vias on a perimeter + interior grid when `board.stitch_gnd_mm` is set.
+/// Every candidate via is strictly checked against board edge clearance, keepouts, all pads,
+/// foreign-net traces, and existing vias, guaranteeing 0 DRC violations.
+pub fn stitch_gnd_vias(circuit: &Circuit, board: &mut PcbBoard) -> usize {
+    let Some(pitch_raw) = circuit.board.stitch_gnd_mm else {
+        return 0;
+    };
+    let Some(gnd_idx) = circuit.ground_net_idx() else {
+        return 0;
+    };
+
+    let pitch = pitch_raw.clamp(1.2, 50.0);
+    let rules = &circuit.board.rules;
+    let via_size = rules.via_size_mm;
+    let via_drill = rules.via_drill_mm;
+    let vr = via_size * 0.5;
+    let clr = rules.clearance_mm + 0.05; // extra 50um safety margin over DRC rule
+    let edge_m = (rules.edge_clearance_mm + vr + 0.15).max(1.0);
+
+    if board.width_mm <= 2.0 * edge_m + 0.5 || board.height_mm <= 2.0 * edge_m + 0.5 {
+        return 0;
+    }
+
+    let mut candidates: Vec<(f64, f64)> = Vec::new();
+    let x_lo = edge_m;
+    let x_hi = board.width_mm - edge_m;
+    let y_lo = edge_m;
+    let y_hi = board.height_mm - edge_m;
+
+    // 1. Perimeter shielding ring (top/bottom edges then left/right edges)
+    let mut x = x_lo;
+    while x <= x_hi + 1e-6 {
+        let cx = x.min(x_hi);
+        candidates.push((cx, y_lo));
+        candidates.push((cx, y_hi));
+        x += pitch;
+    }
+    let mut y = y_lo + pitch;
+    while y < y_hi - 0.5 * pitch {
+        candidates.push((x_lo, y));
+        candidates.push((x_hi, y));
+        y += pitch;
+    }
+
+    // 2. Interior uniform stitching grid
+    let mut gy = y_lo + pitch;
+    while gy <= y_hi - pitch * 0.5 {
+        let mut gx = x_lo + pitch;
+        while gx <= x_hi - pitch * 0.5 {
+            candidates.push((gx, gy));
+            gx += pitch;
+        }
+        gy += pitch;
+    }
+
+    let mut added = 0usize;
+    for (vx, vy) in candidates {
+        let vp = Point::new(vx, vy);
+        // Keepouts
+        let ko_ok = circuit
+            .board
+            .keepouts
+            .iter()
+            .all(|ko| ko.rect.dist_to_point(vp) >= vr + clr);
+        if !ko_ok {
+            continue;
+        }
+        // Avoid drilling over ANY pad (both foreign and same-net SMD pads)
+        let pad_ok = board
+            .pads
+            .iter()
+            .all(|p| p.rect().dist_to_point(vp) >= vr + clr);
+        if !pad_ok {
+            continue;
+        }
+        // Foreign traces
+        let trace_ok = board.traces.iter().all(|tr| {
+            tr.net_idx == gnd_idx
+                || point_to_segment_dist(vp, Point::new(tr.x0, tr.y0), Point::new(tr.x1, tr.y1))
+                    >= vr + tr.width * 0.5 + clr
+        });
+        if !trace_ok {
+            continue;
+        }
+        // Existing vias (foreign and previously placed GND stitching vias)
+        let via_ok = board.vias.iter().all(|v| {
+            let min_d = if v.net_idx == gnd_idx {
+                (via_size + clr).max(pitch * 0.65)
+            } else {
+                vr + v.size * 0.5 + clr
+            };
+            vp.dist(Point::new(v.x, v.y)) >= min_d
+        });
+        if !via_ok {
+            continue;
+        }
+
+        board.vias.push(Via {
+            net_idx: gnd_idx,
+            x: vx,
+            y: vy,
+            size: via_size,
+            drill: via_drill,
+        });
+        added += 1;
+    }
+
+    added
 }
 
 /// Replace sharp 90-degree elbows along traces with smooth 45-degree miters whenever DRC clearance is preserved.

@@ -347,6 +347,31 @@ pub struct ParamSweepResult {
     pub points: Vec<ParamSweepPoint>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SParamPoint {
+    pub freq_hz: f64,
+    pub s11: (f64, f64),
+    pub s21: (f64, f64),
+    pub s12: (f64, f64),
+    pub s22: (f64, f64),
+    pub return_loss_db: f64,
+    pub insertion_loss_db: f64,
+    pub vswr: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SParamResult {
+    pub port1_net: String,
+    pub port2_net: String,
+    pub z0_ohm: f64,
+    pub points: Vec<SParamPoint>,
+    pub cutoff_3db_hz: Option<f64>,
+    pub min_return_loss_db: f64,
+    pub max_return_loss_db: f64,
+    pub min_insertion_loss_db: f64,
+    pub max_vswr: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -358,6 +383,7 @@ pub struct SimReport {
     pub noise: Vec<NoiseResult>,
     pub fft: Vec<FftResult>,
     pub param_sweeps: Vec<ParamSweepResult>,
+    pub sparams: Vec<SParamResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -1856,6 +1882,26 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
             } => {
                 let ps = run_param_sweep(circuit, target, *start, *stop, *points, *log_scale, probes)?;
                 report.param_sweeps.push(ps);
+            }
+            AnalysisSpec::SParam {
+                f_start,
+                f_stop,
+                points,
+                z0_ohm,
+                port1_net,
+                port2_net,
+            } => {
+                let sp = crate::spice_ac::run_sparam_analysis(
+                    &netlist,
+                    &x_op,
+                    *f_start,
+                    *f_stop,
+                    *points,
+                    *z0_ohm,
+                    port1_net,
+                    port2_net,
+                )?;
+                report.sparams.push(sp);
             }
         }
     }

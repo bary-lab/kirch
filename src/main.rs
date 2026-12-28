@@ -10,8 +10,8 @@ use kirch::check::{autofix_high_current_net_widths, evaluate_hardware};
 use kirch::diff::{diff_circuits, diff_to_json, format_diff_text};
 use kirch::dsl::parse_kirch_with_base_dir;
 use kirch::export::{
-    export_all_manufacturing, export_fab_gerber_zip, validate_excellon_syntax, validate_gerber_syntax,
-    validate_sexpr_balanced,
+    export_all_manufacturing, export_fab_gerber_zip, generate_touchstone_s2p,
+    validate_excellon_syntax, validate_gerber_syntax, validate_sexpr_balanced,
 };
 use kirch::export_3d::validate_glb_syntax;
 use kirch::json::Json;
@@ -58,6 +58,7 @@ struct CliOpts {
     html: bool,
     fab_zip: bool,
     json: bool,
+    stitch_gnd_mm: Option<f64>,
 }
 
 fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String> {
@@ -67,6 +68,7 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
     let mut html = false;
     let mut fab_zip = false;
     let mut json = false;
+    let mut stitch_gnd_mm = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -77,6 +79,15 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
                     return Err("missing value after -o".to_string());
                 }
                 out_dir = Some(PathBuf::from(&args[i]));
+            }
+            "--stitch-gnd" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| "missing pitch after --stitch-gnd".to_string())?;
+                let v = parse_eng_value(s)?;
+                if !(1.0..=50.0).contains(&v) {
+                    return Err(format!("--stitch-gnd {v}mm out of range (1.0..50.0mm)"));
+                }
+                stitch_gnd_mm = Some(v);
             }
             "--autofix" => autofix = true,
             "--no-autofix" => autofix = false,
@@ -106,6 +117,7 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
         html,
         fab_zip,
         json,
+        stitch_gnd_mm,
     })
 }
 
@@ -463,8 +475,14 @@ fn run() -> Result<(), String> {
         }
         "build" => {
             let opts = parse_opts(&args[2..], true)?;
-            let src = fs::read_to_string(&opts.file)
+            let mut src = fs::read_to_string(&opts.file)
                 .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
+            if let Some(pitch) = opts.stitch_gnd_mm
+                && let Some(b_pos) = src.find("board")
+                && let Some(rel) = src[b_pos..].find('{')
+            {
+                src.insert_str(b_pos + rel + 1, &format!("\n  stitch_gnd: {pitch:.2}mm\n"));
+            }
             let out = run_full_build_opts(
                 &src,
                 opts.file.parent(),
@@ -671,6 +689,15 @@ fn run() -> Result<(), String> {
                 });
                 render_fft_png(&circuit.board.name, ff, &p)?;
             }
+            for (i, sp) in rep.sparams.iter().enumerate() {
+                let p = opts.out_dir.join(if i == 0 {
+                    "sparams.s2p".to_string()
+                } else {
+                    format!("sparams_{}.s2p", i + 1)
+                });
+                fs::write(&p, generate_touchstone_s2p(&circuit.board.name, sp))
+                    .map_err(|e| format!("write {}: {e}", p.display()))?;
+            }
             if opts.json {
                 println!("{}", sim_to_json(&rep).to_pretty_string());
             } else {
@@ -692,7 +719,10 @@ fn run() -> Result<(), String> {
             let opts = parse_opts(&args[2..], false)?;
             let src = fs::read_to_string(&opts.file)
                 .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
+            let mut circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
+            if let Some(pitch) = opts.stitch_gnd_mm {
+                circuit.board.stitch_gnd_mm = Some(pitch);
+            }
             fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir: {e}"))?;
             let mut board = auto_place_pcb(&circuit, 0);
             route_pcb(&circuit, &mut board, 8);
@@ -715,6 +745,9 @@ fn run() -> Result<(), String> {
             let src = fs::read_to_string(&opts.file)
                 .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
             let mut circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
+            if let Some(pitch) = opts.stitch_gnd_mm {
+                circuit.board.stitch_gnd_mm = Some(pitch);
+            }
             let ampacity_notes = if opts.autofix {
                 autofix_high_current_net_widths(&mut circuit)
             } else {
@@ -770,7 +803,10 @@ fn run() -> Result<(), String> {
             let opts = parse_opts(&args[2..], true)?;
             let src = fs::read_to_string(&opts.file)
                 .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
+            let mut circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
+            if let Some(pitch) = opts.stitch_gnd_mm {
+                circuit.board.stitch_gnd_mm = Some(pitch);
+            }
             let sch = layout_schematic(&circuit);
             let mut board = auto_place_pcb(&circuit, 0);
             route_pcb(&circuit, &mut board, 8);

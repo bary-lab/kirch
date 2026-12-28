@@ -75,6 +75,8 @@ pub struct BoardSpec {
     pub copper_oz: f64,
     /// Outer-to-inner prepreg height in mm for 4-layer stackups (default 0.20 mm).
     pub prepreg_mm: Option<f64>,
+    /// Optional automatic GND stitching via grid pitch in mm (e.g. `stitch_gnd: 4.0mm`).
+    pub stitch_gnd_mm: Option<f64>,
     pub keepouts: Vec<KeepoutZone>,
     pub rules: DesignRules,
 }
@@ -113,6 +115,7 @@ impl Default for BoardSpec {
             substrate_er: 4.4,
             copper_oz: 1.0,
             prepreg_mm: None,
+            stitch_gnd_mm: None,
             keepouts: Vec::new(),
             rules: DesignRules::default(),
         }
@@ -429,6 +432,14 @@ pub enum AnalysisSpec {
         points: usize,
         log_scale: bool,
         probes: Vec<String>,
+    },
+    SParam {
+        f_start: f64,
+        f_stop: f64,
+        points: usize,
+        z0_ohm: f64,
+        port1_net: String,
+        port2_net: String,
     },
 }
 
