@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process;
 
 use kirch::check::{autofix_high_current_net_widths, evaluate_hardware};
+use kirch::diff::{diff_circuits, diff_to_json, format_diff_text};
 use kirch::dsl::parse_kirch_with_base_dir;
 use kirch::export::{
     export_all_manufacturing, export_fab_gerber_zip, validate_excellon_syntax, validate_gerber_syntax,
@@ -39,6 +40,7 @@ USAGE:
   kirch eval   <file.kirch> [-o <dir>] [--autofix] [--json]                       ERC + DRC + Thermal + SI audit
   kirch export <file.kirch> [-o <dir>] [--autofix] [--fab-zip]                    Export Gerber/Excellon/BOM/CPL/KiCad/GLB (+ZIP)
   kirch panel  <file.kirch> [--cols 2] [--rows 2] [--rail 5mm] [--vscore] [-o <dir>] [--fab-zip] [--json]  Multi-board PCB panelizer
+  kirch diff   <old.kirch> <new.kirch> [--json]                                   Semantic hardware & SPICE revision diff
   kirch import-footprint <file.kicad_mod> [--json]                                Parse native KiCad v6-v9 .kicad_mod footprint
   kirch import-kicad-sch <file.kicad_sch> [-o <out.kirch>] [--json]               Import native KiCad v7-v9 .kicad_sch to .kirch DSL
   kirch mcp                                                                       Start Slim 5-tool MCP JSON-RPC 2.0 server
@@ -306,6 +308,33 @@ fn run() -> Result<(), String> {
                     g.vscore_lines.len(),
                     out_dir.display()
                 );
+            }
+            Ok(())
+        }
+        "diff" => {
+            let mut files: Vec<PathBuf> = Vec::new();
+            let mut json = false;
+            for arg in args.iter().skip(2) {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    other if !other.starts_with('-') => files.push(PathBuf::from(other)),
+                    other => return Err(format!("unknown diff flag '{other}'")),
+                }
+            }
+            if files.len() != 2 {
+                return Err("usage: kirch diff <old.kirch> <new.kirch> [--json]".to_string());
+            }
+            let old_src = fs::read_to_string(&files[0])
+                .map_err(|e| format!("failed to read {}: {e}", files[0].display()))?;
+            let new_src = fs::read_to_string(&files[1])
+                .map_err(|e| format!("failed to read {}: {e}", files[1].display()))?;
+            let old_c = parse_kirch_with_base_dir(&old_src, files[0].parent())?;
+            let new_c = parse_kirch_with_base_dir(&new_src, files[1].parent())?;
+            let d = diff_circuits(&old_c, &new_c);
+            if json {
+                println!("{}", diff_to_json(&d).to_pretty_string());
+            } else {
+                print!("{}", format_diff_text(&d));
             }
             Ok(())
         }

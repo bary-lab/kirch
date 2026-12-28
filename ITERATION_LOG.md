@@ -261,3 +261,13 @@
 - **SPICE 器件参数扫描 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/pipeline.rs`, `src/main.rs`, `src/mcp.rs`)**：
   - 支持在 `sim { ... }` 中声明 `sweep <TARGET> <START>..<STOP> pts <N> [log|lin] [probe(...)]`（支持电阻/电容/电感器件值、`PART.param` 与电源扫描），在每个扫描点求解 DC OP、AC `-3 dB` 截止频率与瞬态统计，并输出至 CLI、JSON、`wasm_api` 与 MCP `kirch_simulate`（RC 滤波器扫 `R1` `1k..10k` 5 点单调满足 $f_c = 1/(2\pi R_1 C_1)$，全点误差 `< 1%`）。
 - **验证状态**：**67/67** 全部测试 + `clippy --all-targets -- -D warnings` + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **869,440 B (849.1 KB <= 935 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.3` — 标准 SPICE3/ngspice `.cir` 网表导出器与语义硬件版本对比 (`kirch diff`)
+- **标准 SPICE3 / ngspice / LTspice `.cir` 导出器 (`src/export.rs`, `src/wasm_api.rs`)**：
+  - 新增 `generate_spice_netlist` 与 `wasm_api::export_spice_cir`，并在 `export_all_manufacturing` 同步输出 `{slug}.cir`（纳入 `ExportManifest.spice_cir`）。
+  - 完整映射 `GND`→`0` 及 `R`/`C`（含串联 ESR）/`L`/`K` 互感/`D`（普通/肖特基/齐纳/LED）/`Q`（NPN/PNP）/`M`（NMOS/PMOS）/`S` 压控开关、OpAmp/LDO 宏模型、`V`/`I` 全部激励（DC/AC/SIN/TwoTone/PULSE/Step/PWL）、去重 `.model` 卡、`.op`/`.dc`/`.ac dec`/`.tran`/`.noise`/`.dc temp` 控制卡及 `.end`，支持一键导入 ngspice/LTspice 独立交叉验证。
+- **语义硬件版本对比 (`src/diff.rs`, `src/main.rs`, `src/wasm_api.rs`)**：
+  - 新增 `kirch diff <old.kirch> <new.kirch> [--json]` 与 `wasm_api::diff_dsl_json`，自动对比两版电路的板材叠层/设计规则、BOM 增删改、网表拓扑引脚增删与网络类别变更，并自动运行 SPICE 对比 DC OP 节点电压漂移、总功耗变化与 AC `-3 dB` 截止频率偏移。
+- **验证状态**：**69/69** 全部测试 + `clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **902,784 B (881.6 KB <= 950 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

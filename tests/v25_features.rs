@@ -8,7 +8,9 @@ use std::fs;
 use std::process::Command;
 
 use kirch::check::{Severity, autofix_high_current_net_widths, evaluate_hardware, run_erc};
+use kirch::diff::{diff_circuits, format_diff_text};
 use kirch::dsl::parse_kirch;
+use kirch::export::generate_spice_netlist;
 use kirch::json::Json;
 use kirch::kicad_sch::{import_kicad_sch_to_dsl, parse_kicad_sch};
 use kirch::pcb::auto_place_pcb;
@@ -18,7 +20,8 @@ use kirch::router::route_pcb;
 use kirch::si::{ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c};
 use kirch::spice::run_all_simulations;
 use kirch::wasm_api::{
-    compile_and_render_svg, compile_and_simulate_json, evaluate_dsl_json, import_kicad_sch_dsl,
+    compile_and_render_svg, compile_and_simulate_json, diff_dsl_json, evaluate_dsl_json,
+    export_spice_cir, import_kicad_sch_dsl,
 };
 
 #[test]
@@ -612,4 +615,172 @@ fn test_v252_spice_param_sweep_rc_filter_cutoff_and_json() {
         other => panic!("expected wasm param_sweeps array, got {other:?}"),
     };
     assert_eq!(wasm_ps_len, 1);
+}
+
+#[test]
+fn test_v253_spice3_cir_netlist_export_across_topologies() {
+    // 1. Buck DC-DC converter -> verify S switch, SW .model, Schottky D .model, L, ESR+C, PULSE, .op, .tran, .end
+    let buck_src = fs::read_to_string("examples/05_buck_dcdc_converter.kirch").expect("read buck");
+    let buck_cir = export_spice_cir(&buck_src).expect("export buck .cir");
+    assert!(buck_cir.starts_with("* 12V-to-5V Buck DC-DC"));
+    assert!(buck_cir.contains("S1 VIN SW PWM 0 SWMOD_S1"), "missing switch card:\n{buck_cir}");
+    assert!(buck_cir.contains(".model SWMOD_S1 SW(RON=0.08"), "missing SW .model:\n{buck_cir}");
+    assert!(buck_cir.contains("D1 0 SW DSCH_D1"), "missing Schottky diode card:\n{buck_cir}");
+    assert!(buck_cir.contains(".model DSCH_D1 D("), "missing Schottky .model:\n{buck_cir}");
+    assert!(buck_cir.contains("L1 SW VOUT 2.200000e-4"), "missing L1 card:\n{buck_cir}");
+    assert!(buck_cir.contains("RC2_ESR VOUT __esr_C2 0.05"), "missing ESR card:\n{buck_cir}");
+    assert!(buck_cir.contains("PULSE("), "missing PULSE card:\n{buck_cir}");
+    assert!(buck_cir.contains(".op\n") && buck_cir.contains(".tran ") && buck_cir.trim_end().ends_with(".end"));
+
+    // 2. Coupled-inductor transformer + BJT + MOSFET + Zener + PWL + AC + Noise + Temp
+    let mixed = r#"
+        board "SPICE3 Full Coverage" { size: 50mm x 35mm }
+        parts {
+            L1: ind_0805 = 1mH
+            L2: ind_0805 = 4mH
+            R1: res_0603 = 1k
+            D1: zener_sod123 = 5.1V (vz=5.1)
+            Q1: npn_sot23 = 2N3904 (beta=120)
+            M1: nmos_sot23 = 2N7002 (vth=1.8, kp=0.1)
+        }
+        nets {
+            VIN  { L1.1 }
+            SEC  { L2.1, R1.1, D1.K, Q1.C, M1.D }
+            CTRL { Q1.B, M1.G }
+            GND  { L1.2, L2.2, R1.2, D1.A, Q1.E, M1.S } @pour
+        }
+        sim {
+            couple K1 L1 L2 k=0.98
+            vsource V1(VIN, GND) = pwl((0s, 0V), (1ms, 5V))
+            vsource V2(CTRL, GND) = ac(mag=1, dc=2V)
+            ac 10Hz..100kHz pts 80 input(V2) output(SEC)
+            noise 10Hz..10kHz pts 60 output(SEC)
+            temp -40C..85C step 25C probe(SEC)
+        }
+    "#;
+    let c_mix = parse_kirch(mixed).expect("parse mixed");
+    let cir = generate_spice_netlist(&c_mix);
+    assert!(cir.contains("K1 L1 L2 0.98"), "missing K coupling:\n{cir}");
+    assert!(cir.contains(".model DZNR_D1 D(") && cir.contains("BV=5.1"), "missing Zener model:\n{cir}");
+    assert!(cir.contains(".model QMOD_Q1 NPN(") && cir.contains("BF=120"), "missing NPN model:\n{cir}");
+    assert!(cir.contains(".model MMOD_M1 NMOS(") && cir.contains("VTO=1.8"), "missing NMOS model:\n{cir}");
+    assert!(cir.contains("PWL(0 0 0.001 5)"), "missing PWL card:\n{cir}");
+    assert!(cir.contains(".ac dec ") && cir.contains(".noise V(SEC) ") && cir.contains(".dc temp -40 85 25"));
+    assert!(cir.trim_end().ends_with(".end"));
+
+    // 3. Full manufacturing export writes `{slug}.cir` on disk
+    let ldo_src = fs::read_to_string("examples/01_usbc_ldo.kirch").expect("read ldo");
+    let tmp = std::env::temp_dir().join("kirch_v253_cir_export");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build(&ldo_src, &tmp, true).expect("build ldo");
+    assert!(out.artifacts.export.spice_cir.exists(), ".cir file must be written");
+    let disk_cir = fs::read_to_string(&out.artifacts.export.spice_cir).expect("read .cir");
+    assert!(disk_cir.contains("D1 VBUS_F VIN DSCH_D1") && disk_cir.trim_end().ends_with(".end"));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v253_semantic_hardware_diff_cli_and_wasm() {
+    let rev1 = r#"
+        board "Filter Rev1" {
+            size: 40mm x 26mm
+            layers: 2
+            mask: green
+        }
+        parts {
+            R1: res_0603 = 1k
+            C1: cap_0603 = 100nF
+            R_OLD: res_0603 = 10k
+        }
+        nets {
+            VIN     { R1.1 }
+            VOUT    { R1.2, C1.1 }
+            OLD_NET { R_OLD.1 }
+            GND     { C1.2, R_OLD.2 } @pour
+        }
+        sim {
+            supply VIN = ac(mag=1, dc=5V)
+            op
+            ac 10Hz..1MHz pts 160 input(V_VIN) output(VOUT)
+        }
+    "#;
+
+    let rev2 = r#"
+        board "Filter Rev2" {
+            size: 40mm x 26mm
+            layers: 4
+            mask: black
+        }
+        parts {
+            R1: res_0603 = 2k
+            C1: cap_0603 = 100nF
+            R2: res_0603 = 6k
+        }
+        nets {
+            VIN     { R1.1 }
+            VOUT    { R1.2, C1.1, R2.1 }
+            GND     { C1.2, R2.2 } @pour
+        }
+        sim {
+            supply VIN = ac(mag=1, dc=5V)
+            op
+            ac 10Hz..1MHz pts 160 input(V_VIN) output(VOUT)
+        }
+    "#;
+
+    let c1 = parse_kirch(rev1).expect("parse rev1");
+    let c2 = parse_kirch(rev2).expect("parse rev2");
+
+    // Identical revision has no changes
+    let same = diff_circuits(&c1, &c1);
+    assert!(!same.has_changes(), "identical circuits must report no changes");
+
+    // Semantic diff across board, parts, nets, and SPICE electrical behavior
+    let d = diff_circuits(&c1, &c2);
+    assert!(d.has_changes());
+    assert!(d.board_changes.iter().any(|b| b.field == "layers" && b.old_val == "2L" && b.new_val == "4L"));
+    assert!(d.board_changes.iter().any(|b| b.field == "mask" && b.old_val == "green" && b.new_val == "black"));
+    assert!(d.parts_added.iter().any(|s| s.starts_with("R2 ")));
+    assert!(d.parts_removed.iter().any(|s| s.starts_with("R_OLD ")));
+    assert!(d.parts_changed.iter().any(|p| p.designator == "R1" && p.old_value == "1k" && p.new_value == "2k"));
+    assert!(d.nets_removed.iter().any(|n| n == "OLD_NET"));
+    assert!(d.nets_changed.iter().any(|n| n.name == "VOUT" && n.pins_added.iter().any(|p| p == "R2.1")));
+
+    let sd = d.sim_delta.as_ref().expect("sim_delta present");
+    // VOUT shifts from 5.0V (unloaded) to 3.75V (2k/6k divider) => delta ≈ -1.25V
+    let (_, vo, vn, dv) = sd.node_deltas_v.iter().find(|x| x.0 == "VOUT").expect("VOUT delta");
+    assert!((*vo - 5.0).abs() < 0.01 && (*vn - 3.75).abs() < 0.01 && (*dv + 1.25).abs() < 0.01);
+    assert!(sd.power_delta_mw > 2.0, "expected higher DC power with 6k load, got {}", sd.power_delta_mw);
+    // AC -3dB cutoff shifts from 1/(2pi*1k*100n)=1591.5Hz -> 1/(2pi*(2k||6k)*100n)=1061.0Hz (delta ≈ -530.5Hz)
+    let (_, fo, fn_, df) = sd
+        .ac_cutoff_deltas_hz
+        .iter()
+        .find(|x| x.0 == "VOUT")
+        .expect("VOUT AC cutoff delta");
+    assert!((*fo - 1591.5).abs() < 20.0 && (*fn_ - 1061.0).abs() < 20.0 && *df < -450.0);
+    let txt = format_diff_text(&d);
+    assert!(txt.contains("Filter Rev1") && txt.contains("R1: 1k") && txt.contains("VOUT"));
+
+    let wasm_diff = diff_dsl_json(rev1, rev2).expect("wasm diff_dsl_json");
+    let wj = Json::parse(&wasm_diff).expect("valid wasm diff JSON");
+    assert_eq!(wj.get("has_changes").and_then(Json::as_bool), Some(true));
+
+    // CLI `kirch diff <old> <new> --json`
+    let tmp = std::env::temp_dir().join("kirch_v253_diff_cli");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir");
+    let p1 = tmp.join("rev1.kirch");
+    let p2 = tmp.join("rev2.kirch");
+    fs::write(&p1, rev1).expect("write rev1");
+    fs::write(&p2, rev2).expect("write rev2");
+
+    let exe = env!("CARGO_BIN_EXE_kirch");
+    let cli_out = Command::new(exe)
+        .args(["diff", p1.to_str().expect("p1"), p2.to_str().expect("p2"), "--json"])
+        .output()
+        .expect("run kirch diff");
+    assert!(cli_out.status.success(), "kirch diff failed: {}", String::from_utf8_lossy(&cli_out.stderr));
+    let cli_j = Json::parse(&String::from_utf8_lossy(&cli_out.stdout)).expect("valid CLI diff JSON");
+    assert_eq!(cli_j.get("has_changes").and_then(Json::as_bool), Some(true));
+    let _ = fs::remove_dir_all(&tmp);
 }

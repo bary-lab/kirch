@@ -2,7 +2,9 @@
 //! Compiles cleanly on both native targets and `wasm32-unknown-unknown`.
 
 use crate::check::{autofix_high_current_net_widths, evaluate_hardware};
+use crate::diff::{diff_circuits, diff_to_json};
 use crate::dsl::parse_kirch;
+use crate::export::generate_spice_netlist;
 use crate::json::Json;
 use crate::kicad_sch::import_kicad_sch_to_dsl;
 use crate::pcb::auto_place_pcb;
@@ -92,4 +94,18 @@ pub fn evaluate_dsl_json(dsl: &str, autofix: bool) -> Result<String, String> {
 pub fn import_kicad_sch_dsl(kicad_sch_src: &str) -> Result<String, String> {
     let (_, dsl) = import_kicad_sch_to_dsl(kicad_sch_src)?;
     Ok(dsl)
+}
+
+/// Export a `.kirch` DSL circuit directly to a standard SPICE3 / ngspice `.cir` netlist (WASM-safe).
+pub fn export_spice_cir(dsl: &str) -> Result<String, String> {
+    let circuit = parse_kirch(dsl)?;
+    Ok(generate_spice_netlist(&circuit))
+}
+
+/// Compute a semantic hardware revision diff between two `.kirch` DSL strings as JSON (WASM-safe).
+pub fn diff_dsl_json(old_dsl: &str, new_dsl: &str) -> Result<String, String> {
+    let old_c = parse_kirch(old_dsl)?;
+    let new_c = parse_kirch(new_dsl)?;
+    let d = diff_circuits(&old_c, &new_c);
+    Ok(diff_to_json(&d).to_pretty_string())
 }
