@@ -293,7 +293,7 @@ pub(crate) fn run_transient_with_states(
         .map(|p| (p.clone(), Vec::with_capacity(512)))
         .collect();
 
-    let mut branch_lookup: BTreeMap<String, usize> = BTreeMap::new();
+    let mut branch_lookup = crate::math::StrIdxMap::new();
     for elem in &netlist.elements {
         match elem {
             SpiceElem::Inductor { name, branch, .. } | SpiceElem::VSource { name, branch, .. } => {
@@ -967,7 +967,7 @@ pub(crate) fn simulate_tline_step_overshoot(
     if td_s < 1e-13 || z0_ohm < 1.0 {
         return 0.0;
     }
-    let mut net_to_node = BTreeMap::new();
+    let mut net_to_node = crate::math::StrIdxMap::new();
     net_to_node.insert("GND".to_string(), 0);
     net_to_node.insert("VS".to_string(), 1);
     net_to_node.insert("TX".to_string(), 2);

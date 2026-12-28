@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
-//! `kirch` CLI entrypoint: build, sim, route, eval (--autofix), export (--fab-zip), import-footprint, parts, and mcp.
+//! `kirch` CLI entrypoint: build, sim, route, eval (--autofix), export (--fab-zip), panel, diff, inspect, bom, import-*, parts, and mcp.
 
 use std::env;
+use std::fmt::Write;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use kirch::check::{
@@ -38,19 +39,6 @@ use kirch::si::compute_stackup_summary;
 use kirch::spice::run_all_simulations;
 use kirch::wasm_api::inspect_circuit_to_json;
 
-fn print_usage() {
-    eprintln!(
-        "kirch v{} — Pure-Rust AI-Native Closed-Loop EDA Engine
-USAGE: kirch <cmd> <file.kirch> [options]
-  build|sim|route|eval|export  [-o <dir>] [--autofix] [--html] [--fab-zip] [--stitch-gnd <mm>] [--json]
-  panel <file> [--cols 2] [--rows 2] [--rail 5mm] [--vscore] [-o <dir>] [--fab-zip] [--json]
-  diff <old> <new> [--json]  |  inspect <file> [--json]  |  bom <file> [--qty 10] [--json]
-  import-footprint <file.kicad_mod> [--json]  |  import-kicad-sch <file.kicad_sch> [-o <out>] [--json]
-  mcp  |  bench [files...]  |  parts (44 built-in IPC-7351 footprints)  |  --version",
-        env!("CARGO_PKG_VERSION")
-    );
-}
-
 struct CliOpts {
     file: PathBuf,
     out_dir: PathBuf,
@@ -62,8 +50,18 @@ struct CliOpts {
 }
 
 #[inline(never)]
-fn load_circuit(path: &std::path::Path, stitch: Option<f64>) -> Result<kirch::circuit::Circuit, String> {
-    let src = fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+fn read_text(p: &Path) -> Result<String, String> {
+    fs::read_to_string(p).map_err(|e| format!("failed to read {}: {e}", p.display()))
+}
+
+#[inline(never)]
+fn print_json(j: &Json) {
+    println!("{}", j.to_pretty_string());
+}
+
+#[inline(never)]
+fn load_circuit(path: &Path, stitch: Option<f64>) -> Result<kirch::circuit::Circuit, String> {
+    let src = read_text(path)?;
     let mut c = parse_kirch_with_base_dir(&src, path.parent())?;
     if let Some(p) = stitch {
         c.board.stitch_gnd_mm = Some(p);
@@ -81,205 +79,97 @@ fn build_routed_board(circuit: &kirch::circuit::Circuit) -> kirch::pcb::PcbBoard
 }
 
 #[inline(never)]
-fn indexed_path(dir: &std::path::Path, stem: &str, ext: &str, i: usize) -> PathBuf {
-    dir.join(if i == 0 {
-        format!("{stem}.{ext}")
-    } else {
-        format!("{stem}_{}.{ext}", i + 1)
-    })
-}
-
-#[inline(never)]
-fn print_diags<'a>(it: impl Iterator<Item = &'a kirch::check::Diagnostic>) {
+fn append_diags<'a>(buf: &mut String, it: impl Iterator<Item = &'a kirch::check::Diagnostic>) {
     for d in it {
-        println!(
-            "  [{} {}] {}",
-            d.severity.as_str().to_ascii_uppercase(),
-            d.code,
-            d.message
-        );
+        let _ = writeln!(buf, "  [{} {}] {}", d.severity.as_str().to_ascii_uppercase(), d.code, d.message);
     }
 }
 
 #[inline(never)]
-fn print_sim_summary(rep: &kirch::spice::SimReport) {
+fn append_sim_summary(s: &mut String, rep: &kirch::spice::SimReport) {
     if let Some(op) = &rep.op {
-        println!(
-            "SPICE DC OP ({} iters, total power {:.2} mW):",
-            op.iterations,
-            op.total_power_w * 1000.0
-        );
+        let _ = writeln!(s, "SPICE DC OP ({} iters, {:.2} mW):", op.iterations, op.total_power_w * 1e3);
         for (k, v) in &op.node_voltages {
             if k != "GND" {
-                println!("  V({k:<10}) = {v:+.4} V");
+                let _ = writeln!(s, "  V({k:<10}) = {v:+.4} V");
             }
         }
     }
     for ac in &rep.ac {
-        println!(
-            "SPICE AC ({}): passband {:+.2} dB | fc(-3dB) = {} | phase = {}",
-            ac.output_net,
-            ac.passband_db,
-            ac.cutoff_3db_hz
-                .map(|f| format_eng(f, "Hz"))
-                .unwrap_or_else(|| "N/A".to_string()),
-            ac.phase_at_cutoff_deg
-                .map(|p| format!("{p:.1}°"))
-                .unwrap_or_else(|| "N/A".to_string()),
-        );
-        let st = &ac.stability;
-        if let Some(pm) = st.phase_margin_deg {
-            let ugf = st.unity_gain_hz.map(|f| format_eng(f, "Hz")).unwrap_or_default();
-            let gm = st.gain_margin_db.map(|g| format!("{g:.1}dB")).unwrap_or_else(|| "inf".to_string());
-            println!(
-                "SPICE Stability ({}): UGF={ugf} | PM={pm:.1}° | GM={gm} | Peak=+{:.2}dB",
-                ac.output_net, st.resonant_peaking_db
-            );
+        let fc = ac.cutoff_3db_hz.map(|f| format_eng(f, "Hz")).unwrap_or_else(|| "N/A".to_string());
+        let ph = ac.phase_at_cutoff_deg.map(|p| format!("{p:.1}°")).unwrap_or_else(|| "N/A".to_string());
+        let _ = writeln!(s, "SPICE AC ({}): {:+.2} dB | fc={fc} | phase={ph}", ac.output_net, ac.passband_db);
+        if let Some(pm) = ac.stability.phase_margin_deg {
+            let ugf = ac.stability.unity_gain_hz.map(|f| format_eng(f, "Hz")).unwrap_or_default();
+            let gm = ac.stability.gain_margin_db.map(|g| format!("{g:.1}dB")).unwrap_or_else(|| "inf".to_string());
+            let _ = writeln!(s, "SPICE Stability ({}): UGF={ugf} PM={pm:.1}° GM={gm} Peak=+{:.2}dB", ac.output_net, ac.stability.resonant_peaking_db);
         }
     }
     for tr in &rep.transients {
-        println!("SPICE Transient ({} samples):", tr.time_s.len());
+        let _ = writeln!(s, "SPICE Transient ({} samples):", tr.time_s.len());
         for (ch, st) in &tr.stats {
-            let unit = if ch.starts_with("I(") || ch.starts_with("i(") { "A" } else { "V" };
-            println!(
-                "  {ch:<10}: min={:+.3}{unit}  max={:+.3}{unit}  avg={:+.3}{unit}  vpp={:.3}{unit}  ripple={:.3}{unit}",
-                st.min, st.max, st.avg, st.vpp, st.ripple_vpp
-            );
+            let u = if ch.starts_with("I(") || ch.starts_with("i(") { "A" } else { "V" };
+            let _ = writeln!(s, "  {ch:<10}: min={:+.3}{u} max={:+.3}{u} avg={:+.3}{u} vpp={:.3}{u} rip={:.3}{u}", st.min, st.max, st.avg, st.vpp, st.ripple_vpp);
         }
     }
     for ns in &rep.noise {
-        println!(
-            "SPICE Noise ({}): total = {:.3} uVrms | SNR = {:.1} dB | peak = {:.2} nV/rtHz",
-            ns.output_net, ns.total_rms_uv, ns.snr_db, ns.peak_spot_nv_rt_hz
-        );
+        let _ = writeln!(s, "SPICE Noise ({}): {:.3} uVrms | SNR={:.1}dB | peak={:.2} nV/rtHz", ns.output_net, ns.total_rms_uv, ns.snr_db, ns.peak_spot_nv_rt_hz);
     }
     for ff in &rep.fft {
-        println!(
-            "SPICE FFT ({}): f0={} | THD={:.3}% ({:.1}dB) | SFDR={:.1}dB | ENOB={:.1}bit",
-            ff.net_name,
-            format_eng(ff.fundamental_hz, "Hz"),
-            ff.thd_pct,
-            ff.thd_db,
-            ff.sfdr_db,
-            ff.enob_bits
-        );
+        let _ = writeln!(s, "SPICE FFT ({}): f0={} THD={:.3}% ({:.1}dB) SFDR={:.1}dB ENOB={:.1}bit", ff.net_name, format_eng(ff.fundamental_hz, "Hz"), ff.thd_pct, ff.thd_db, ff.sfdr_db, ff.enob_bits);
     }
     for ps in &rep.param_sweeps {
-        println!(
-            "SPICE ParamSweep ({}, {} pts, {}):",
-            ps.target,
-            ps.points.len(),
-            if ps.log_scale { "log" } else { "lin" }
-        );
+        let _ = writeln!(s, "SPICE ParamSweep ({}, {} pts):", ps.target, ps.points.len());
         for pt in &ps.points {
-            let fc_s = pt
-                .ac_cutoff_hz
-                .map(|f| format!(" fc={}", format_eng(f, "Hz")))
-                .unwrap_or_default();
-            let ops: Vec<String> = pt
-                .op_voltages
-                .iter()
-                .take(3)
-                .map(|(k, v)| format!("{k}={v:+.3}V"))
-                .collect();
-            println!("  {}={:<10} | {}{}", ps.target, format_eng(pt.param_value, ""), ops.join(" "), fc_s);
+            let _ = write!(s, "  {}={:<10}", ps.target, format_eng(pt.param_value, ""));
+            for (k, v) in pt.op_voltages.iter().take(3) {
+                let _ = write!(s, " {k}={v:+.3}V");
+            }
+            if let Some(f) = pt.ac_cutoff_hz {
+                let _ = write!(s, " fc={}", format_eng(f, "Hz"));
+            }
+            s.push('\n');
         }
     }
     for wc in &rep.worst_case_corners {
-        println!(
-            "SPICE Worst-Case Corner ({:.0}..{:.0}°C, ±{:.1}%, {} params, {} solves):",
-            wc.t_min_c, wc.t_max_c, wc.tol_pct, wc.param_count, wc.solves_count
-        );
+        let _ = writeln!(s, "SPICE WC ({:.0}..{:.0}°C ±{:.1}% {}p):", wc.t_min_c, wc.t_max_c, wc.tol_pct, wc.param_count);
         for (ch, st) in &wc.channels {
-            println!(
-                "  {ch}: nom={:.4}V | WC=[{:.4}V .. {:.4}V] | RSS=±{:.4}V",
-                st.nominal, st.wc_min, st.wc_max, st.rss_delta
-            );
+            let _ = writeln!(s, "  {ch}: nom={:.4}V WC=[{:.4}..{:.4}V] RSS=±{:.4}V", st.nominal, st.wc_min, st.wc_max, st.rss_delta);
         }
         if let Some(fc) = &wc.ac_cutoff_hz {
-            println!(
-                "  AC -3dB fc: nom={} | WC=[{} .. {}]",
-                format_eng(fc.nominal, "Hz"),
-                format_eng(fc.wc_min, "Hz"),
-                format_eng(fc.wc_max, "Hz")
-            );
+            let _ = writeln!(s, "  AC fc: nom={} WC=[{}..{}]", format_eng(fc.nominal, "Hz"), format_eng(fc.wc_min, "Hz"), format_eng(fc.wc_max, "Hz"));
         }
     }
     for pdn in &rep.pdn {
-        println!(
-            "SPICE PDN ({}): Zmin={:.4}Ω @ {} | Zmax={:.4}Ω @ {} | target={:.3}Ω [{}]",
-            pdn.rail_net,
-            pdn.z_min_ohm,
-            format_eng(pdn.f_min_hz, "Hz"),
-            pdn.z_max_ohm,
-            format_eng(pdn.f_max_hz, "Hz"),
-            pdn.z_target_ohm,
-            if pdn.exceeds_target { "OVER" } else { "PASS" }
-        );
+        let _ = writeln!(s, "SPICE PDN ({}): Zmin={:.4}Ω Zmax={:.4}Ω target={:.3}Ω [{}]", pdn.rail_net, pdn.z_min_ohm, pdn.z_max_ohm, pdn.z_target_ohm, if pdn.exceeds_target { "OVER" } else { "PASS" });
     }
-    for s in &rep.sensitivity {
-        println!(
-            "SPICE DC Sensitivity ({}, V={:+.4}V, {} params):",
-            s.output_net,
-            s.output_voltage_v,
-            s.entries.len()
-        );
-        for e in s.entries.iter().take(6) {
-            println!(
-                "  {}.{:<4} ({:<8}) | dV/dp={:+.4e} | rel={:+.4} %/%",
-                e.element,
-                e.param,
-                format_eng(e.value, ""),
-                e.abs_sens,
-                e.rel_sens
-            );
+    for sn in &rep.sensitivity {
+        let _ = writeln!(s, "SPICE Sens ({}, V={:+.4}V):", sn.output_net, sn.output_voltage_v);
+        for e in sn.entries.iter().take(6) {
+            let _ = writeln!(s, "  {}.{:<4} dV/dp={:+.4e} rel={:+.4}", e.element, e.param, e.abs_sens, e.rel_sens);
         }
     }
     for t in &rep.transfer_functions {
-        println!(
-            "SPICE TF ({} / {}): Av={:+.4} | Rin={} | Rout={}",
-            t.output_net,
-            t.input_source,
-            t.gain,
-            format_eng(t.r_in_ohm, "Ω"),
-            format_eng(t.r_out_ohm, "Ω")
-        );
+        let _ = writeln!(s, "SPICE TF ({}/{}): Av={:+.4} Rin={} Rout={}", t.output_net, t.input_source, t.gain, format_eng(t.r_in_ohm, "Ω"), format_eng(t.r_out_ohm, "Ω"));
     }
     for e in &rep.efficiency {
-        let st = if e.meets_spec { "PASS" } else { "LOW" };
-        println!(
-            "SPICE Eff ({}->{}): {:.2}% (>={:.1}%) Pin={:.3}W Pout={:.3}W Rip={:.2}% [{st}]",
-            e.input_source, e.load_part, e.efficiency_pct, e.min_eff_pct, e.p_in_w, e.p_out_w, e.output_ripple_pct
-        );
+        let _ = writeln!(s, "SPICE Eff ({}->{}): {:.2}% Pin={:.3}W Pout={:.3}W Rip={:.2}% [{}]", e.input_source, e.load_part, e.efficiency_pct, e.p_in_w, e.p_out_w, e.output_ripple_pct, if e.meets_spec { "PASS" } else { "LOW" });
     }
     for e in &rep.eye {
-        let st = if e.meets_spec { "PASS" } else { "FAIL" };
-        println!(
-            "SPICE Eye ({} @ {}bps): H={:.1}% ({:.3}V) W={:.2}UI Jpp={:.0}ps [{st}]",
-            e.output_net,
-            format_eng(e.bitrate_bps, ""),
-            e.eye_height_pct,
-            e.eye_height_v,
-            e.eye_width_ui,
-            e.jitter_pp_ps
-        );
+        let _ = writeln!(s, "SPICE Eye ({} @ {}bps): H={:.1}% W={:.2}UI Jpp={:.0}ps [{}]", e.output_net, format_eng(e.bitrate_bps, ""), e.eye_height_pct, e.eye_width_ui, e.jitter_pp_ps, if e.meets_spec { "PASS" } else { "FAIL" });
+    }
+    for r in &rep.inrush {
+        let _ = writeln!(s, "SPICE Inrush ({}): Ipk={:.3}A Iss={:.3}A I2t={:.5}A2s Q={:.3}mC [{}]", r.source_name, r.i_peak_a, r.i_steady_a, r.i2t_a2s, r.charge_c * 1e3, if r.meets_spec { "PASS" } else { "OVER" });
     }
     for a in &rep.assertions {
-        println!(
-            "Assert [{}]: {} (actual={:.4})",
-            if a.passed { "PASS" } else { "FAIL" },
-            a.description,
-            a.actual
-        );
+        let _ = writeln!(s, "Assert [{}]: {} (actual={:.4})", if a.passed { "PASS" } else { "FAIL" }, a.description, a.actual);
     }
 }
 
 #[inline(never)]
 fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
     *i += 1;
-    args.get(*i)
-        .map(String::as_str)
-        .ok_or_else(|| format!("missing value after {flag}"))
+    args.get(*i).map(String::as_str).ok_or_else(|| format!("missing value after {flag}"))
 }
 
 #[inline(never)]
@@ -287,11 +177,8 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
     let mut file: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut autofix = default_autofix;
-    let mut html = false;
-    let mut fab_zip = false;
-    let mut json = false;
+    let (mut html, mut fab_zip, mut json) = (false, false, false);
     let mut stitch_gnd_mm = None;
-
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -313,658 +200,383 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
         }
         i += 1;
     }
-
     let file = file.ok_or_else(|| "missing input file".to_string())?;
     let out_dir = out_dir.unwrap_or_else(|| {
-        let stem = file
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("board");
-        PathBuf::from("out").join(stem)
+        PathBuf::from("out").join(file.file_stem().and_then(|s| s.to_str()).unwrap_or("board"))
     });
-    Ok(CliOpts {
-        file,
-        out_dir,
-        autofix,
-        html,
-        fab_zip,
-        json,
-        stitch_gnd_mm,
-    })
+    Ok(CliOpts { file, out_dir, autofix, html, fab_zip, json, stitch_gnd_mm })
+}
+
+#[inline(never)]
+fn cmd_bench(rest: &[String]) -> Result<(), String> {
+    let defaults = [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ];
+    let files: Vec<&str> = if rest.is_empty() {
+        defaults.to_vec()
+    } else {
+        rest.iter().map(String::as_str).collect()
+    };
+    let sz = env::current_exe().ok().and_then(|p| fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+    let mut buf = format!("kirch v{} benchmark | binary = {sz} bytes ({:.1} KB)\n", env!("CARGO_PKG_VERSION"), sz as f64 / 1024.0);
+    for f in files {
+        let src = read_text(Path::new(f))?;
+        let stem = Path::new(f).file_stem().and_then(|s| s.to_str()).unwrap_or("bench");
+        let out_dir = env::temp_dir().join(format!("kirch_bench_{stem}"));
+        let out = run_full_build(&src, &out_dir, true)?;
+        for gf in &out.artifacts.export.gerber_files {
+            validate_gerber_syntax(&read_text(gf)?)?;
+        }
+        validate_excellon_syntax(&read_text(&out.artifacts.export.drill_file)?)?;
+        validate_sexpr_balanced(&read_text(&out.artifacts.export.kicad_pcb)?)?;
+        validate_sexpr_balanced(&read_text(&out.artifacts.export.kicad_sch)?)?;
+        validate_glb_syntax(&fs::read(&out.artifacts.export.model_3d_glb).map_err(|e| e.to_string())?)?;
+        let _ = validate_ipc_d356_syntax(&read_text(&out.artifacts.export.ipc_d356)?)?;
+        let _ = writeln!(
+            buf,
+            "{:<28} {}L {:>3}p sim={:.1}ms route={:.1}ms tot={:.1}ms {:.1}% {}v drc={} gerb={} OK",
+            out.circuit.board.name, out.board.layers, out.circuit.parts.len(),
+            out.timings.sim_ms, out.timings.layout_route_ms, out.timings.total_ms,
+            out.board.routing_completion_pct(&out.circuit), out.board.vias.len(),
+            out.eval.drc_errors(), out.artifacts.export.gerber_files.len(),
+        );
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+    print!("{buf}");
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_panel(args: &[String]) -> Result<(), String> {
+    let (mut file, mut out_dir) = (None, None);
+    let mut cfg = PanelConfig::default();
+    let (mut fab_zip, mut json, mut autofix) = (false, false, true);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" | "--out-dir" => out_dir = Some(PathBuf::from(next_arg(args, &mut i, "-o")?)),
+            "--cols" => { let s = next_arg(args, &mut i, "--cols")?; cfg.cols = s.parse().map_err(|_| format!("invalid --cols '{s}'"))?; }
+            "--rows" => { let s = next_arg(args, &mut i, "--rows")?; cfg.rows = s.parse().map_err(|_| format!("invalid --rows '{s}'"))?; }
+            "--rail" => cfg.rail_mm = parse_eng_value(next_arg(args, &mut i, "--rail")?)?,
+            "--gap" => cfg.gap_mm = parse_eng_value(next_arg(args, &mut i, "--gap")?)?,
+            "--vscore" => cfg.vscore = true,
+            "--no-vscore" => cfg.vscore = false,
+            "--fab-zip" => fab_zip = true,
+            "--no-autofix" => autofix = false,
+            "--json" => json = true,
+            other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
+            other => return Err(format!("unknown panel flag '{other}'")),
+        }
+        i += 1;
+    }
+    let file = file.ok_or_else(|| "missing input .kirch file for panel".to_string())?;
+    let out_dir = out_dir.unwrap_or_else(|| {
+        PathBuf::from("out").join(format!("{}_panel", file.file_stem().and_then(|s| s.to_str()).unwrap_or("panel")))
+    });
+    let circuit = load_circuit(&file, None)?;
+    let mut board = build_routed_board(&circuit);
+    let _ = evaluate_hardware(&circuit, &mut board, autofix);
+    let m = export_panel_manufacturing(&circuit, &board, &cfg, &out_dir, fab_zip)?;
+    let g = &m.geometry;
+    if json {
+        print_json(&Json::obj(vec![
+            ("cols", Json::Number(g.cols as f64)),
+            ("rows", Json::Number(g.rows as f64)),
+            ("panel_w_mm", Json::Number(g.panel_w_mm)),
+            ("panel_h_mm", Json::Number(g.panel_h_mm)),
+            ("rail_mm", Json::Number(g.rail_mm)),
+            ("tooling_holes", Json::Number(g.tooling_holes.len() as f64)),
+            ("fiducials", Json::Number(g.fiducials.len() as f64)),
+            ("vscore_lines", Json::Number(g.vscore_lines.len() as f64)),
+            ("gerbers", Json::Number(m.gerber_files.len() as f64)),
+            ("bom_csv", Json::str_val(m.bom_file.display().to_string())),
+            ("cpl_csv", Json::str_val(m.cpl_file.display().to_string())),
+            ("preview_png", Json::str_val(m.preview_png.display().to_string())),
+            ("fab_zip", m.fab_zip.as_ref().map(|p| Json::str_val(p.display().to_string())).unwrap_or(Json::Null)),
+        ]));
+    } else {
+        println!(
+            "Panelized {}x{} ({:.1}x{:.1}mm, rail {:.1}mm, {} tooling, {} fiducials, {} V-score) -> {}",
+            g.cols, g.rows, g.panel_w_mm, g.panel_h_mm, g.rail_mm, g.tooling_holes.len(), g.fiducials.len(), g.vscore_lines.len(), out_dir.display()
+        );
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    let opts = parse_opts(args, false)?;
+    let src = read_text(&opts.file)?;
+    let circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
+    if opts.json {
+        print_json(&inspect_circuit_to_json(&circuit, &src));
+        return Ok(());
+    }
+    let erc = run_erc(&circuit);
+    let errs = erc.iter().filter(|d| d.severity == kirch::check::Severity::Error).count();
+    let st = compute_stackup_summary(&circuit.board);
+    let dfm = analyze_dfm(&circuit, None, 10);
+    let mut buf = String::new();
+    let _ = writeln!(buf, "=== kirch inspect: {} ===", circuit.board.name);
+    let _ = writeln!(buf, "Board: {:.1}x{:.1}mm | {}L {} | Z0={:.1}Ω Zdiff={:.1}Ω w50={:.3}mm", circuit.board.width_mm, circuit.board.height_mm, circuit.board.layers, circuit.board.mask.as_str(), st.default_microstrip_z0_ohm, st.default_diff_z_ohm, st.recommended_50ohm_width_mm);
+    let uncov = if dfm.ict.uncovered_nets.is_empty() {
+        "none".to_string()
+    } else {
+        dfm.ict.uncovered_nets.join(", ")
+    };
+    let _ = writeln!(buf, "Design: {} parts | {} nets | {}", circuit.parts.len(), circuit.nets.len(), dfm.process_tier);
+    let _ = writeln!(buf, "Physical: mass={:.2}g CoG=({:.2},{:.2})mm", dfm.physical.total_mass_g, dfm.physical.cog_x_mm, dfm.physical.cog_y_mm);
+    let _ = writeln!(buf, "ICT Testability: {}/{} nets ({:.1}%) | TPs={} | Uncovered: {uncov} | Static ERC: {} errors, {} warnings", dfm.ict.covered_nets, dfm.ict.total_nets, dfm.ict.test_coverage_pct, dfm.ict.testpoint_count, errs, erc.len().saturating_sub(errs));
+    append_diags(&mut buf, erc.iter());
+    print!("{buf}");
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_import_sch(args: &[String]) -> Result<(), String> {
+    let (mut file, mut out_file, mut json) = (None, None, false);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" => out_file = Some(PathBuf::from(next_arg(args, &mut i, "-o")?)),
+            "--json" => json = true,
+            other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    let file = file.ok_or_else(|| "missing input .kicad_sch file".to_string())?;
+    let (sch, dsl) = load_kicad_sch_file(&file)?;
+    if let Some(ref out_p) = out_file {
+        if let Some(p) = out_p.parent() && !p.as_os_str().is_empty() {
+            fs::create_dir_all(p).map_err(|e| format!("mkdir: {e}"))?;
+        }
+        fs::write(out_p, &dsl).map_err(|e| format!("write {}: {e}", out_p.display()))?;
+    }
+    if json {
+        let parts_j = sch.parts.iter().map(|p| Json::obj(vec![
+            ("designator", Json::str_val(&p.designator)), ("type", Json::str_val(&p.kirch_type)),
+            ("value", Json::str_val(&p.value)), ("lib_id", Json::str_val(&p.lib_id)), ("footprint", Json::str_val(&p.footprint)),
+        ])).collect();
+        let nets_j = sch.nets.iter().map(|n| Json::obj(vec![
+            ("name", Json::str_val(&n.name)),
+            ("pins", Json::Array(n.connections.iter().map(|(d, p)| Json::str_val(format!("{d}.{p}"))).collect())),
+        ])).collect();
+        print_json(&Json::obj(vec![
+            ("title", Json::str_val(&sch.title)), ("part_count", Json::Number(sch.parts.len() as f64)),
+            ("net_count", Json::Number(sch.nets.len() as f64)), ("parts", Json::Array(parts_j)),
+            ("nets", Json::Array(nets_j)), ("dsl", Json::str_val(&dsl)),
+        ]));
+    } else if let Some(out_p) = out_file {
+        println!("Imported '{}' ({} parts, {} nets) -> {}", sch.title, sch.parts.len(), sch.nets.len(), out_p.display());
+    } else {
+        print!("{dsl}");
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_build(args: &[String]) -> Result<(), String> {
+    let opts = parse_opts(args, true)?;
+    let mut src = read_text(&opts.file)?;
+    if let Some(pitch) = opts.stitch_gnd_mm
+        && let Some(b_pos) = src.find("board")
+        && let Some(rel) = src[b_pos..].find('{')
+    {
+        src.insert_str(b_pos + rel + 1, &format!("\n  stitch_gnd: {pitch:.2}mm\n"));
+    }
+    let out = run_full_build_opts(&src, opts.file.parent(), &opts.out_dir, opts.autofix, opts.html, opts.fab_zip)?;
+    if opts.json {
+        print_json(&outcome_to_json(&out));
+    } else {
+        let st = &out.eval.si.stackup;
+        let mut buf = String::new();
+        let _ = writeln!(buf, "=== kirch build: {} ===\nBoard: {:.1}x{:.1}mm | {}L | {} parts | {} nets", out.circuit.board.name, out.board.width_mm, out.board.height_mm, out.board.layers, out.circuit.parts.len(), out.circuit.nets.len());
+        append_sim_summary(&mut buf, &out.sim);
+        let _ = writeln!(buf, "Route: {:.1}% | {:.1}mm | {} vias | Z0={:.1}Ω Zdiff={:.1}Ω | ERC={} DRC={} | {:.1}ms -> {}", out.board.routing_completion_pct(&out.circuit), out.board.total_trace_length_mm(), out.board.vias.len(), st.default_microstrip_z0_ohm, st.default_diff_z_ohm, out.eval.erc_errors(), out.eval.drc_errors(), out.timings.total_ms, opts.out_dir.display());
+        append_diags(&mut buf, out.eval.erc.iter().chain(out.eval.drc.iter()).chain(out.eval.thermal.iter()).chain(out.eval.si_diags.iter()));
+        print!("{buf}");
+    }
+    if out.eval.drc_errors() > 0 || out.sim.assertions.iter().any(|a| !a.passed) {
+        return Err("build completed with DRC or assertion failures".to_string());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_eval(args: &[String]) -> Result<(), String> {
+    let opts = parse_opts(args, false)?;
+    let mut circuit = load_circuit(&opts.file, opts.stitch_gnd_mm)?;
+    let notes = if opts.autofix { autofix_high_current_net_widths(&mut circuit) } else { Vec::new() };
+    let mut board = build_routed_board(&circuit);
+    let mut ev = evaluate_hardware(&circuit, &mut board, opts.autofix);
+    if circuit.sim.analyses.iter().any(|a| {
+        matches!(
+            a,
+            kirch::circuit::AnalysisSpec::Ac { .. }
+                | kirch::circuit::AnalysisSpec::Pdn { .. }
+                | kirch::circuit::AnalysisSpec::Psrr { .. }
+                | kirch::circuit::AnalysisSpec::MonteCarlo { .. }
+                | kirch::circuit::AnalysisSpec::SParam { .. }
+                | kirch::circuit::AnalysisSpec::Efficiency { .. }
+                | kirch::circuit::AnalysisSpec::Eye { .. }
+                | kirch::circuit::AnalysisSpec::Inrush { .. }
+        )
+    }) && let Ok(sim_r) = run_all_simulations(&circuit)
+    {
+        ev.si_diags.extend(audit_ac_stability(&circuit, &sim_r));
+        ev.si_diags.extend(audit_pdn_impedance(&sim_r));
+    }
+    ev.autofix_attempts += notes.len();
+    ev.autofix_applied.extend(notes);
+    if opts.json {
+        print_json(&eval_summary_json(&circuit, &board, &ev));
+    } else {
+        let mut buf = format!(
+            "Eval ({}): ERC={} DRC={} Power={:.2}mW Z0={:.1}Ω Autofix={}\n",
+            circuit.board.name, ev.erc_errors(), ev.drc_errors(), ev.total_power_w * 1e3, ev.si.stackup.default_microstrip_z0_ohm, ev.autofix_attempts
+        );
+        append_diags(&mut buf, ev.erc.iter().chain(ev.drc.iter()).chain(ev.thermal.iter()).chain(ev.si_diags.iter()));
+        print!("{buf}");
+    }
+    if ev.erc_errors() > 0 || ev.drc_errors() > 0 {
+        return Err("hardware evaluation found errors".to_string());
+    }
+    Ok(())
 }
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     if args.len() <= 1 || matches!(args[1].as_str(), "-h" | "--help") {
-        print_usage();
+        eprintln!(
+            "kirch v{} — Pure-Rust AI-Native Closed-Loop EDA Engine\nUSAGE: kirch <build|sim|route|eval|export|panel|diff|inspect|bom|import-footprint|import-kicad-sch|mcp|bench|parts> [options]",
+            env!("CARGO_PKG_VERSION")
+        );
         return Ok(());
     }
     if matches!(args[1].as_str(), "-V" | "--version") {
         println!("kirch {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-
+    let rest = &args[2..];
     match args[1].as_str() {
         "mcp" => run_mcp_stdio(),
-        "bench" => {
-            let files: Vec<String> = if args.len() > 2 {
-                args[2..].to_vec()
-            } else {
-                vec![
-                    "examples/01_usbc_ldo.kirch".to_string(),
-                    "examples/02_sallen_key_lpf.kirch".to_string(),
-                    "examples/03_rp2040_i2c_devboard.kirch".to_string(),
-                    "examples/04_esp32_4layer_iot.kirch".to_string(),
-                    "examples/05_buck_dcdc_converter.kirch".to_string(),
-                ]
-            };
-            let exe_size = env::current_exe()
-                .ok()
-                .and_then(|p| fs::metadata(p).ok())
-                .map(|m| m.len())
-                .unwrap_or(0);
-            println!(
-                "kirch v{} benchmark | binary = {} bytes ({:.1} KB)",
-                env!("CARGO_PKG_VERSION"),
-                exe_size,
-                exe_size as f64 / 1024.0
-            );
-            println!(
-                "{:<30} {:>4} {:>5} {:>7} {:>8} {:>8} {:>8} {:>6} {:>5} {:>4} {:>7}",
-                "PROJECT", "LYR", "PARTS", "SIM_MS", "ROUTE_MS", "REND_MS", "TOTAL_MS", "ROUTE%", "VIAS", "DRC", "GERBER"
-            );
-            let read_ok = |p: &std::path::Path| -> Result<String, String> {
-                fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))
-            };
-            for f in &files {
-                let src = read_ok(std::path::Path::new(f))?;
-                let stem = PathBuf::from(f)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("bench")
-                    .to_string();
-                let out_dir = env::temp_dir().join(format!("kirch_bench_{stem}"));
-                let out = run_full_build(&src, &out_dir, true)?;
-                let mut g_ok = 0usize;
-                for gf in &out.artifacts.export.gerber_files {
-                    validate_gerber_syntax(&read_ok(gf)?)?;
-                    g_ok += 1;
-                }
-                validate_excellon_syntax(&read_ok(&out.artifacts.export.drill_file)?)?;
-                validate_sexpr_balanced(&read_ok(&out.artifacts.export.kicad_pcb)?)?;
-                validate_sexpr_balanced(&read_ok(&out.artifacts.export.kicad_sch)?)?;
-                let glb = fs::read(&out.artifacts.export.model_3d_glb).map_err(|e| e.to_string())?;
-                validate_glb_syntax(&glb)?;
-                let _ = validate_ipc_d356_syntax(&read_ok(&out.artifacts.export.ipc_d356)?)?;
-                println!(
-                    "{:<30} {:>3}L {:>5} {:>7.2} {:>8.2} {:>8.2} {:>8.2} {:>5.1}% {:>5} {:>4} {:>2}/{} OK",
-                    out.circuit.board.name,
-                    out.board.layers,
-                    out.circuit.parts.len(),
-                    out.timings.sim_ms,
-                    out.timings.layout_route_ms,
-                    out.timings.render_ms,
-                    out.timings.total_ms,
-                    out.board.routing_completion_pct(&out.circuit),
-                    out.board.vias.len(),
-                    out.eval.drc_errors(),
-                    g_ok,
-                    out.artifacts.export.gerber_files.len(),
-                );
-                let _ = fs::remove_dir_all(&out_dir);
-            }
-            Ok(())
-        }
+        "bench" => cmd_bench(rest),
+        "panel" => cmd_panel(rest),
+        "inspect" => cmd_inspect(rest),
+        "import-kicad-sch" => cmd_import_sch(rest),
+        "build" => cmd_build(rest),
+        "eval" => cmd_eval(rest),
         "parts" => {
-            println!("{:<18} {:<36} {:<6} {:<10}", "TYPE", "FOOTPRINT", "PINS", "RthetaJA");
+            let mut buf = String::from("TYPE               FOOTPRINT                            PINS   RthetaJA\n");
             for ty in all_canonical_types() {
                 if let Some(s) = lookup_component(ty) {
-                    println!(
-                        "{:<18} {:<36} {:<6} {:.0} C/W",
-                        s.type_name,
-                        s.footprint_name,
-                        s.pins.len(),
-                        s.rtheta_ja
-                    );
+                    let _ = writeln!(buf, "{:<18} {:<36} {:<6} {:.0} C/W", s.type_name, s.footprint_name, s.pins.len(), s.rtheta_ja);
                 }
             }
-            Ok(())
-        }
-        "panel" => {
-            let mut file: Option<PathBuf> = None;
-            let mut out_dir: Option<PathBuf> = None;
-            let mut cfg = PanelConfig::default();
-            let mut fab_zip = false;
-            let mut json = false;
-            let mut autofix = true;
-
-            let mut i = 2usize;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "-o" | "--out" | "--out-dir" => out_dir = Some(PathBuf::from(next_arg(&args, &mut i, "-o")?)),
-                    "--cols" => {
-                        let s = next_arg(&args, &mut i, "--cols")?;
-                        cfg.cols = s.parse().map_err(|_| format!("invalid --cols '{s}'"))?;
-                    }
-                    "--rows" => {
-                        let s = next_arg(&args, &mut i, "--rows")?;
-                        cfg.rows = s.parse().map_err(|_| format!("invalid --rows '{s}'"))?;
-                    }
-                    "--rail" => cfg.rail_mm = parse_eng_value(next_arg(&args, &mut i, "--rail")?)?,
-                    "--gap" => cfg.gap_mm = parse_eng_value(next_arg(&args, &mut i, "--gap")?)?,
-                    "--vscore" => cfg.vscore = true,
-                    "--no-vscore" => cfg.vscore = false,
-                    "--fab-zip" => fab_zip = true,
-                    "--no-autofix" => autofix = false,
-                    "--json" => json = true,
-                    other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
-                    other => return Err(format!("unknown panel flag '{other}'")),
-                }
-                i += 1;
-            }
-
-            let file = file.ok_or_else(|| "missing input .kirch file for panel".to_string())?;
-            let out_dir = out_dir.unwrap_or_else(|| {
-                let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("panel");
-                PathBuf::from("out").join(format!("{stem}_panel"))
-            });
-            let circuit = load_circuit(&file, None)?;
-            let mut board = build_routed_board(&circuit);
-            let _ = evaluate_hardware(&circuit, &mut board, autofix);
-
-            let manifest = export_panel_manufacturing(&circuit, &board, &cfg, &out_dir, fab_zip)?;
-            let g = &manifest.geometry;
-            if json {
-                let j = Json::obj(vec![
-                    ("cols", Json::Number(g.cols as f64)),
-                    ("rows", Json::Number(g.rows as f64)),
-                    ("panel_w_mm", Json::Number(g.panel_w_mm)),
-                    ("panel_h_mm", Json::Number(g.panel_h_mm)),
-                    ("rail_mm", Json::Number(g.rail_mm)),
-                    ("tooling_holes", Json::Number(g.tooling_holes.len() as f64)),
-                    ("fiducials", Json::Number(g.fiducials.len() as f64)),
-                    ("vscore_lines", Json::Number(g.vscore_lines.len() as f64)),
-                    ("gerbers", Json::Number(manifest.gerber_files.len() as f64)),
-                    ("bom_csv", Json::str_val(manifest.bom_file.display().to_string())),
-                    ("cpl_csv", Json::str_val(manifest.cpl_file.display().to_string())),
-                    ("preview_png", Json::str_val(manifest.preview_png.display().to_string())),
-                    (
-                        "fab_zip",
-                        manifest
-                            .fab_zip
-                            .as_ref()
-                            .map(|p| Json::str_val(p.display().to_string()))
-                            .unwrap_or(Json::Null),
-                    ),
-                ]);
-                println!("{}", j.to_pretty_string());
-            } else {
-                println!(
-                    "Panelized {}x{} ({:.1}x{:.1}mm, rail {:.1}mm, {} tooling holes, {} fiducials, {} V-score lines) -> {}",
-                    g.cols,
-                    g.rows,
-                    g.panel_w_mm,
-                    g.panel_h_mm,
-                    g.rail_mm,
-                    g.tooling_holes.len(),
-                    g.fiducials.len(),
-                    g.vscore_lines.len(),
-                    out_dir.display()
-                );
-            }
+            print!("{buf}");
             Ok(())
         }
         "bom" => {
-            let mut file: Option<PathBuf> = None;
-            let mut qty = 10usize;
-            let mut json = false;
-            let mut i = 2usize;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--qty" | "-q" => {
-                        let s = next_arg(&args, &mut i, "--qty")?;
-                        qty = s.parse::<usize>().map_err(|_| format!("invalid --qty '{s}'"))?.max(1);
-                    }
+            let (mut file, mut qty, mut json) = (None, 10usize, false);
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--qty" | "-q" => { let s = next_arg(rest, &mut i, "--qty")?; qty = s.parse::<usize>().map_err(|_| format!("invalid --qty '{s}'"))?.max(1); }
                     "--json" => json = true,
                     other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
                     other => return Err(format!("unknown bom flag '{other}'")),
                 }
                 i += 1;
             }
-            let file = file.ok_or_else(|| "missing input .kirch file for bom".to_string())?;
-            let circuit = load_circuit(&file, None)?;
-            let dfm = analyze_dfm(&circuit, None, qty);
-            if json {
-                println!("{}", dfm_to_json(&dfm).to_pretty_string());
-            } else {
-                print!("{}", format_bom_table(&circuit.board.name, &dfm));
-            }
-            Ok(())
-        }
-        "inspect" => {
-            let opts = parse_opts(&args[2..], false)?;
-            let src = fs::read_to_string(&opts.file)
-                .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
-            if opts.json {
-                println!("{}", inspect_circuit_to_json(&circuit, &src).to_pretty_string());
-            } else {
-                let erc = run_erc(&circuit);
-                let errs = erc
-                    .iter()
-                    .filter(|d| d.severity == kirch::check::Severity::Error)
-                    .count();
-                let warns = erc.len().saturating_sub(errs);
-                let st = compute_stackup_summary(&circuit.board);
-                let pwr_nets = circuit
-                    .nets
-                    .iter()
-                    .filter(|n| matches!(n.class, kirch::circuit::NetClass::Power { .. }))
-                    .count();
-                let diff_nets = circuit
-                    .nets
-                    .iter()
-                    .filter(|n| matches!(n.class, kirch::circuit::NetClass::DiffPair { .. }))
-                    .count();
-                let pour_nets = circuit.nets.iter().filter(|n| n.is_pour).count();
-                let dfm = analyze_dfm(&circuit, None, 10);
-                println!(
-                    "=== kirch inspect: {} ===\nBoard: {:.1}x{:.1}mm | {}L {} | {:.2}mm εr={:.1} {:.1}oz | keepouts={}\nStackup SI: Z0(ms)={:.1}Ω | Zdiff={:.1}Ω | w50={:.3}mm\nDesign: {} parts | {} nets (power={}, diff={}, pour={}) | sim: {} sources, {} analyses, {} asserts\nPhysical: mass={:.2}g (FR4={:.2}g, Cu={:.2}g, Parts={:.2}g) | CoG=({:.2}, {:.2})mm | {}\nICT Testability: {}/{} nets ({:.1}%) | TPs={} | Uncovered: {}\nSource: {} lines, {} bytes (~{} tokens) | Static ERC: {} errors, {} warnings",
-                    circuit.board.name,
-                    circuit.board.width_mm,
-                    circuit.board.height_mm,
-                    circuit.board.layers,
-                    circuit.board.mask.as_str(),
-                    circuit.board.thickness_mm,
-                    circuit.board.substrate_er,
-                    circuit.board.copper_oz,
-                    circuit.board.keepouts.len(),
-                    st.default_microstrip_z0_ohm,
-                    st.default_diff_z_ohm,
-                    st.recommended_50ohm_width_mm,
-                    circuit.parts.len(),
-                    circuit.nets.len(),
-                    pwr_nets,
-                    diff_nets,
-                    pour_nets,
-                    circuit.sim.sources.len(),
-                    circuit.sim.analyses.len(),
-                    circuit.sim.assertions.len(),
-                    dfm.physical.total_mass_g,
-                    dfm.physical.fr4_mass_g,
-                    dfm.physical.copper_mass_g,
-                    dfm.physical.components_mass_g,
-                    dfm.physical.cog_x_mm,
-                    dfm.physical.cog_y_mm,
-                    dfm.process_tier,
-                    dfm.ict.covered_nets,
-                    dfm.ict.total_nets,
-                    dfm.ict.test_coverage_pct,
-                    dfm.ict.testpoint_count,
-                    if dfm.ict.uncovered_nets.is_empty() {
-                        "none".to_string()
-                    } else {
-                        dfm.ict.uncovered_nets.join(", ")
-                    },
-                    src.lines().count(),
-                    src.len(),
-                    (src.len() / 4).max(1),
-                    errs,
-                    warns
-                );
-                print_diags(erc.iter());
-            }
+            let c = load_circuit(&file.ok_or_else(|| "missing input .kirch file for bom".to_string())?, None)?;
+            let dfm = analyze_dfm(&c, None, qty);
+            if json { print_json(&dfm_to_json(&dfm)); } else { print!("{}", format_bom_table(&c.board.name, &dfm)); }
             Ok(())
         }
         "diff" => {
-            let mut files: Vec<PathBuf> = Vec::new();
-            let mut json = false;
-            for arg in args.iter().skip(2) {
-                match arg.as_str() {
+            let (mut files, mut json) = (Vec::new(), false);
+            for a in rest {
+                match a.as_str() {
                     "--json" => json = true,
                     other if !other.starts_with('-') => files.push(PathBuf::from(other)),
                     other => return Err(format!("unknown diff flag '{other}'")),
                 }
             }
-            if files.len() != 2 {
-                return Err("usage: kirch diff <old.kirch> <new.kirch> [--json]".to_string());
-            }
-            let old_c = load_circuit(&files[0], None)?;
-            let new_c = load_circuit(&files[1], None)?;
-            let d = diff_circuits(&old_c, &new_c);
-            if json {
-                println!("{}", diff_to_json(&d).to_pretty_string());
-            } else {
-                print!("{}", format_diff_text(&d));
-            }
-            Ok(())
-        }
-        "import-kicad-sch" => {
-            let mut file: Option<PathBuf> = None;
-            let mut out_file: Option<PathBuf> = None;
-            let mut json = false;
-            let mut i = 2usize;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "-o" | "--out" => out_file = Some(PathBuf::from(next_arg(&args, &mut i, "-o")?)),
-                    "--json" => json = true,
-                    other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
-                    other => return Err(format!("unknown flag '{other}'")),
-                }
-                i += 1;
-            }
-            let file = file.ok_or_else(|| "missing input .kicad_sch file".to_string())?;
-            let (sch, dsl) = load_kicad_sch_file(&file)?;
-            if let Some(ref out_p) = out_file {
-                if let Some(parent) = out_p.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
-                }
-                fs::write(out_p, &dsl).map_err(|e| format!("write {}: {e}", out_p.display()))?;
-            }
-            if json {
-                let parts_j: Vec<Json> = sch
-                    .parts
-                    .iter()
-                    .map(|p| {
-                        Json::obj(vec![
-                            ("designator", Json::str_val(&p.designator)),
-                            ("type", Json::str_val(&p.kirch_type)),
-                            ("value", Json::str_val(&p.value)),
-                            ("lib_id", Json::str_val(&p.lib_id)),
-                            ("footprint", Json::str_val(&p.footprint)),
-                        ])
-                    })
-                    .collect();
-                let nets_j: Vec<Json> = sch
-                    .nets
-                    .iter()
-                    .map(|n| {
-                        let conns = n
-                            .connections
-                            .iter()
-                            .map(|(d, p)| Json::str_val(format!("{d}.{p}")))
-                            .collect();
-                        Json::obj(vec![
-                            ("name", Json::str_val(&n.name)),
-                            ("pins", Json::Array(conns)),
-                        ])
-                    })
-                    .collect();
-                let j = Json::obj(vec![
-                    ("title", Json::str_val(&sch.title)),
-                    ("part_count", Json::Number(sch.parts.len() as f64)),
-                    ("net_count", Json::Number(sch.nets.len() as f64)),
-                    ("parts", Json::Array(parts_j)),
-                    ("nets", Json::Array(nets_j)),
-                    ("dsl", Json::str_val(&dsl)),
-                ]);
-                println!("{}", j.to_pretty_string());
-            } else if let Some(out_p) = out_file {
-                println!(
-                    "Imported KiCad schematic '{}' ({} parts, {} nets) -> {}",
-                    sch.title,
-                    sch.parts.len(),
-                    sch.nets.len(),
-                    out_p.display()
-                );
-            } else {
-                print!("{dsl}");
-            }
+            if files.len() != 2 { return Err("usage: kirch diff <old.kirch> <new.kirch> [--json]".to_string()); }
+            let d = diff_circuits(&load_circuit(&files[0], None)?, &load_circuit(&files[1], None)?);
+            if json { print_json(&diff_to_json(&d)); } else { print!("{}", format_diff_text(&d)); }
             Ok(())
         }
         "import-footprint" => {
-            let opts = parse_opts(&args[2..], false)?;
-            let spec = load_kicad_mod(&opts.file)?;
+            let opts = parse_opts(rest, false)?;
+            let s = load_kicad_mod(&opts.file)?;
             if opts.json {
-                let pins: Vec<Json> = spec
-                    .pins
-                    .iter()
-                    .map(|p| {
-                        Json::obj(vec![
-                            ("number", Json::str_val(&p.number)),
-                            ("x_mm", Json::Number(p.pad_x)),
-                            ("y_mm", Json::Number(p.pad_y)),
-                            ("w_mm", Json::Number(p.pad_w)),
-                            ("h_mm", Json::Number(p.pad_h)),
-                            ("drill_mm", p.drill.map(Json::Number).unwrap_or(Json::Null)),
-                        ])
-                    })
-                    .collect();
-                let j = Json::obj(vec![
-                    ("footprint", Json::str_val(&spec.footprint_name)),
-                    ("body_mm", Json::Array(vec![Json::Number(spec.body_w), Json::Number(spec.body_h)])),
-                    (
-                        "courtyard_mm",
-                        Json::Array(vec![Json::Number(spec.courtyard_w), Json::Number(spec.courtyard_h)]),
-                    ),
-                    ("pin_count", Json::Number(spec.pins.len() as f64)),
-                    ("pins", Json::Array(pins)),
-                ]);
-                println!("{}", j.to_pretty_string());
+                let pins = s.pins.iter().map(|p| Json::obj(vec![
+                    ("number", Json::str_val(&p.number)), ("x_mm", Json::Number(p.pad_x)), ("y_mm", Json::Number(p.pad_y)),
+                    ("w_mm", Json::Number(p.pad_w)), ("h_mm", Json::Number(p.pad_h)), ("drill_mm", p.drill.map(Json::Number).unwrap_or(Json::Null)),
+                ])).collect();
+                print_json(&Json::obj(vec![
+                    ("footprint", Json::str_val(&s.footprint_name)),
+                    ("body_mm", Json::Array(vec![Json::Number(s.body_w), Json::Number(s.body_h)])),
+                    ("courtyard_mm", Json::Array(vec![Json::Number(s.courtyard_w), Json::Number(s.courtyard_h)])),
+                    ("pin_count", Json::Number(s.pins.len() as f64)), ("pins", Json::Array(pins)),
+                ]));
             } else {
-                println!(
-                    "Imported KiCad footprint '{}' | body {:.2}x{:.2}mm | courtyard {:.2}x{:.2}mm | {} pads",
-                    spec.footprint_name,
-                    spec.body_w,
-                    spec.body_h,
-                    spec.courtyard_w,
-                    spec.courtyard_h,
-                    spec.pins.len()
-                );
-            }
-            Ok(())
-        }
-        "build" => {
-            let opts = parse_opts(&args[2..], true)?;
-            let mut src = fs::read_to_string(&opts.file)
-                .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            if let Some(pitch) = opts.stitch_gnd_mm
-                && let Some(b_pos) = src.find("board")
-                && let Some(rel) = src[b_pos..].find('{')
-            {
-                src.insert_str(b_pos + rel + 1, &format!("\n  stitch_gnd: {pitch:.2}mm\n"));
-            }
-            let out = run_full_build_opts(
-                &src,
-                opts.file.parent(),
-                &opts.out_dir,
-                opts.autofix,
-                opts.html,
-                opts.fab_zip,
-            )?;
-            if opts.json {
-                println!("{}", outcome_to_json(&out).to_pretty_string());
-            } else {
-                println!(
-                    "=== kirch build: {} ===\nBoard: {:.1}x{:.1}mm | {}L | {} parts | {} nets",
-                    out.circuit.board.name,
-                    out.board.width_mm,
-                    out.board.height_mm,
-                    out.board.layers,
-                    out.circuit.parts.len(),
-                    out.circuit.nets.len()
-                );
-                print_sim_summary(&out.sim);
-                let st = &out.eval.si.stackup;
-                println!(
-                    "PCB Route: {:.1}% routed | {:.1}mm total trace | {} vias | {} teardrops | {} airwires\nStackup SI: {}L {:.1}mm εr={:.1} {:.1}oz | Z0(ms)={:.1}Ω | Zdiff={:.1}Ω | w50={:.3}mm",
-                    out.board.routing_completion_pct(&out.circuit),
-                    out.board.total_trace_length_mm(),
-                    out.board.vias.len(),
-                    out.board.teardrops.len(),
-                    out.board.airwires.len(),
-                    st.layers,
-                    st.thickness_mm,
-                    st.substrate_er,
-                    st.copper_oz,
-                    st.default_microstrip_z0_ohm,
-                    st.default_diff_z_ohm,
-                    st.recommended_50ohm_width_mm
-                );
-                for dp in &out.eval.si.diff_pairs {
-                    println!(
-                        "  DiffPair {}: {}/{} = {:.2}/{:.2}mm (skew {:.2}mm / {:.1}ps, Zdiff={:.1}Ω)",
-                        dp.pair_name, dp.net_p, dp.net_n, dp.length_p_mm, dp.length_n_mm, dp.skew_mm, dp.skew_ps, dp.z_diff_ohm
-                    );
-                }
-                println!(
-                    "Health: ERC errors={} | DRC errors={} | Thermal alerts={} | SI notices={}",
-                    out.eval.erc_errors(),
-                    out.eval.drc_errors(),
-                    out.eval.thermal.len(),
-                    out.eval.si_diags.len()
-                );
-                print_diags(
-                    out.eval
-                        .erc
-                        .iter()
-                        .chain(out.eval.drc.iter())
-                        .chain(out.eval.thermal.iter())
-                        .chain(out.eval.si_diags.iter()),
-                );
-                println!(
-                    "Timings: compile={:.1}ms  sim={:.1}ms  layout/route={:.1}ms  render={:.1}ms  export={:.1}ms  total={:.1}ms\nOutput directory: {}",
-                    out.timings.compile_ms,
-                    out.timings.sim_ms,
-                    out.timings.layout_route_ms,
-                    out.timings.render_ms,
-                    out.timings.export_ms,
-                    out.timings.total_ms,
-                    opts.out_dir.display()
-                );
-            }
-            if out.eval.drc_errors() > 0 || out.sim.assertions.iter().any(|a| !a.passed) {
-                return Err("build completed with DRC or assertion failures".to_string());
+                println!("Imported '{}' | body {:.2}x{:.2}mm | {} pads", s.footprint_name, s.body_w, s.body_h, s.pins.len());
             }
             Ok(())
         }
         "sim" => {
-            let opts = parse_opts(&args[2..], false)?;
-            let circuit = load_circuit(&opts.file, None)?;
-            let rep = run_all_simulations(&circuit)?;
+            let opts = parse_opts(rest, false)?;
+            let c = load_circuit(&opts.file, None)?;
+            let rep = run_all_simulations(&c)?;
             fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir: {e}"))?;
-            let _ = render_all_sim_plots(&circuit.board.name, &rep, &opts.out_dir)?;
+            let _ = render_all_sim_plots(&c.board.name, &rep, &opts.out_dir)?;
             for (i, sp) in rep.sparams.iter().enumerate() {
-                let p = indexed_path(&opts.out_dir, "sparams", "s2p", i);
-                fs::write(&p, generate_touchstone_s2p(&circuit.board.name, sp))
-                    .map_err(|e| format!("write {}: {e}", p.display()))?;
+                let name = if i == 0 { "sparams.s2p".to_string() } else { format!("sparams_{}.s2p", i + 1) };
+                let p = opts.out_dir.join(name);
+                fs::write(&p, generate_touchstone_s2p(&c.board.name, sp)).map_err(|e| format!("write {}: {e}", p.display()))?;
             }
-            let mut stab_diags = audit_ac_stability(&circuit, &rep);
-            stab_diags.extend(audit_pdn_impedance(&rep));
+            let mut diags = audit_ac_stability(&c, &rep);
+            diags.extend(audit_pdn_impedance(&rep));
             if opts.json {
-                let mut sim_j = sim_to_json(&rep);
-                if let Json::Object(ref mut kvs) = sim_j {
-                    kvs.push((
-                        "stability_diagnostics".to_string(),
-                        Json::Array(stab_diags.iter().map(diag_to_json).collect()),
-                    ));
+                let mut j = sim_to_json(&rep);
+                if let Json::Object(ref mut kvs) = j {
+                    kvs.push(("stability_diagnostics".to_string(), Json::Array(diags.iter().map(diag_to_json).collect())));
                 }
-                println!("{}", sim_j.to_pretty_string());
+                print_json(&j);
             } else {
-                println!("Simulated {} successfully -> {}", circuit.board.name, opts.out_dir.display());
-                print_diags(stab_diags.iter());
-                print_sim_summary(&rep);
+                let mut buf = format!("Simulated {} -> {}\n", c.board.name, opts.out_dir.display());
+                append_diags(&mut buf, diags.iter());
+                append_sim_summary(&mut buf, &rep);
+                print!("{buf}");
             }
             Ok(())
         }
         "route" => {
-            let opts = parse_opts(&args[2..], false)?;
-            let circuit = load_circuit(&opts.file, opts.stitch_gnd_mm)?;
+            let opts = parse_opts(rest, false)?;
+            let c = load_circuit(&opts.file, opts.stitch_gnd_mm)?;
             fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir: {e}"))?;
-            let board = build_routed_board(&circuit);
-            render_pcb_png(&circuit, &board, PcbViewSide::Top, &opts.out_dir.join("pcb_top.png"))?;
-            render_pcb_png(&circuit, &board, PcbViewSide::Bottom, &opts.out_dir.join("pcb_bottom.png"))?;
-            println!(
-                "Routed {:.1}% | {:.1}mm | {} vias | {} airwires -> {}",
-                board.routing_completion_pct(&circuit),
-                board.total_trace_length_mm(),
-                board.vias.len(),
-                board.airwires.len(),
-                opts.out_dir.display()
-            );
-            Ok(())
-        }
-        "eval" => {
-            let opts = parse_opts(&args[2..], false)?;
-            let mut circuit = load_circuit(&opts.file, opts.stitch_gnd_mm)?;
-            let ampacity_notes = if opts.autofix {
-                autofix_high_current_net_widths(&mut circuit)
-            } else {
-                Vec::new()
-            };
-            let mut board = build_routed_board(&circuit);
-            let mut ev = evaluate_hardware(&circuit, &mut board, opts.autofix);
-            if circuit.sim.analyses.iter().any(|a| {
-                matches!(
-                    a,
-                    kirch::circuit::AnalysisSpec::Ac { .. }
-                        | kirch::circuit::AnalysisSpec::Pdn { .. }
-                        | kirch::circuit::AnalysisSpec::Psrr { .. }
-                        | kirch::circuit::AnalysisSpec::MonteCarlo { .. }
-                        | kirch::circuit::AnalysisSpec::SParam { .. }
-                        | kirch::circuit::AnalysisSpec::Efficiency { .. }
-                        | kirch::circuit::AnalysisSpec::Eye { .. }
-                )
-            }) && let Ok(sim_r) = run_all_simulations(&circuit)
-            {
-                ev.si_diags.extend(audit_ac_stability(&circuit, &sim_r));
-                ev.si_diags.extend(audit_pdn_impedance(&sim_r));
-            }
-            if !ampacity_notes.is_empty() {
-                ev.autofix_attempts += ampacity_notes.len();
-                ev.autofix_applied.extend(ampacity_notes);
-            }
-            if opts.json {
-                println!("{}", eval_summary_json(&circuit, &board, &ev).to_pretty_string());
-            } else {
-                println!(
-                    "Eval ({}): ERC errors={} | DRC errors={} | Power={:.2}mW | Z0(ms)={:.1}Ω | Autofix passes={}",
-                    circuit.board.name,
-                    ev.erc_errors(),
-                    ev.drc_errors(),
-                    ev.total_power_w * 1000.0,
-                    ev.si.stackup.default_microstrip_z0_ohm,
-                    ev.autofix_attempts
-                );
-                print_diags(
-                    ev.erc
-                        .iter()
-                        .chain(ev.drc.iter())
-                        .chain(ev.thermal.iter())
-                        .chain(ev.si_diags.iter()),
-                );
-            }
-            if ev.erc_errors() > 0 || ev.drc_errors() > 0 {
-                return Err("hardware evaluation found errors".to_string());
-            }
+            let b = build_routed_board(&c);
+            render_pcb_png(&c, &b, PcbViewSide::Top, &opts.out_dir.join("pcb_top.png"))?;
+            render_pcb_png(&c, &b, PcbViewSide::Bottom, &opts.out_dir.join("pcb_bottom.png"))?;
+            println!("Routed {:.1}% | {:.1}mm | {} vias -> {}", b.routing_completion_pct(&c), b.total_trace_length_mm(), b.vias.len(), opts.out_dir.display());
             Ok(())
         }
         "export" => {
-            let opts = parse_opts(&args[2..], true)?;
-            let circuit = load_circuit(&opts.file, opts.stitch_gnd_mm)?;
-            let sch = layout_schematic(&circuit);
-            let mut board = build_routed_board(&circuit);
-            let ev = evaluate_hardware(&circuit, &mut board, opts.autofix);
-            let manifest = export_all_manufacturing(&circuit, &sch, &board, &opts.out_dir)?;
-            let zip_note = if opts.fab_zip {
-                let zp = export_fab_gerber_zip(&manifest)?;
-                format!(" + {}", zp.display())
-            } else {
-                String::new()
-            };
-            let bot_note = if manifest.assembly_bot_svg.is_some() {
-                " + assembly_top/bot.svg"
-            } else {
-                " + assembly_top.svg"
-            };
-            println!(
-                "Exported {} Gerbers + Excellon + BOM/CPL + KiCad + 3D GLB{bot_note}{zip_note} (DRC errors={}) -> {}",
-                manifest.gerber_files.len(),
-                ev.drc_errors(),
-                opts.out_dir.display()
-            );
+            let opts = parse_opts(rest, true)?;
+            let c = load_circuit(&opts.file, opts.stitch_gnd_mm)?;
+            let sch = layout_schematic(&c);
+            let mut b = build_routed_board(&c);
+            let ev = evaluate_hardware(&c, &mut b, opts.autofix);
+            let m = export_all_manufacturing(&c, &sch, &b, &opts.out_dir)?;
+            if opts.fab_zip { let _ = export_fab_gerber_zip(&m)?; }
+            println!("Exported {} Gerbers + Excellon + BOM/CPL + KiCad + 3D GLB (DRC={}) -> {}", m.gerber_files.len(), ev.drc_errors(), opts.out_dir.display());
             Ok(())
         }
         other => Err(format!("unknown subcommand '{other}' (run `kirch --help`)")),

@@ -554,6 +554,12 @@ pub enum AnalysisSpec {
         rise_s: f64,
         min_eye_pct: f64,
     },
+    /// Power-up inrush current & I²t melting-integral audit (`inrush source(V_IN) [max_i=2.0] [max_i2t=0.05]`).
+    Inrush {
+        source_name: String,
+        max_i_a: f64,
+        max_i2t: Option<f64>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -566,6 +572,7 @@ pub enum SimAssertion {
     TranOvershootMax { net: String, max_pct: f64 },
     TranRiseTimeMax { net: String, max_s: f64 },
     TranSettlingTimeMax { net: String, max_s: f64 },
+    InrushMax { source_name: String, max_i_a: f64 },
 }
 
 /// Mutual inductance coupling `M = k * sqrt(L1 * L2)` between two inductors (`|k| < 1`).

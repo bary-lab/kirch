@@ -11,7 +11,7 @@ use crate::circuit::{
 };
 use crate::kicad_mod::load_kicad_mod;
 use crate::library::lookup_component;
-use crate::math::{Rect, parse_eng_value};
+use crate::math::{Rect, StrIdxMap, StrMap, parse_eng_value};
 
 #[inline(never)]
 fn err_at(line: usize, col: usize, msg: &str) -> String {
@@ -348,7 +348,7 @@ impl Parser {
     fn parse_circuit(&mut self) -> Result<Circuit, String> {
         let mut board = BoardSpec::default();
         let mut parts: Vec<PartInstance> = Vec::new();
-        let mut part_index: BTreeMap<String, usize> = BTreeMap::new();
+        let mut part_index = StrIdxMap::new();
         let mut raw_nets: Vec<RawNet> = Vec::new();
         let mut subckts: Vec<(String, SubcktDef)> = Vec::new();
         let mut top_uses: Vec<SubcktUse> = Vec::new();
@@ -403,7 +403,7 @@ impl Parser {
 
         // Resolve strongly-typed nets and validate all part.pin references
         let mut nets: Vec<Net> = Vec::new();
-        let mut net_map: BTreeMap<String, usize> = BTreeMap::new();
+        let mut net_map = StrIdxMap::new();
         let mut pin_owner: Vec<(PinRef, String)> = Vec::new();
 
         for rn in raw_nets {
@@ -789,7 +789,7 @@ impl Parser {
     fn parse_subckt(&mut self, subckts: &mut Vec<(String, SubcktDef)>) -> Result<(), String> {
         let (name, line, col) = self.expect_atom()?;
         let mut ports = Vec::new();
-        let mut default_params = BTreeMap::new();
+        let mut default_params = StrMap::new();
         if matches!(self.peek().kind, TokKind::LParen) {
             self.bump();
             while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
@@ -815,7 +815,7 @@ impl Parser {
 
         let mut parts = Vec::new();
         let mut part_param_exprs = Vec::new();
-        let mut part_index = BTreeMap::new();
+        let mut part_index = StrIdxMap::new();
         let mut nets = Vec::new();
         let mut uses = Vec::new();
 
@@ -870,7 +870,7 @@ impl Parser {
         let port_map = if matches!(self.peek().kind, TokKind::LParen) {
             self.parse_kv_parens()?
         } else {
-            BTreeMap::new()
+            StrMap::new()
         };
         let mut offset = None;
         if matches!(self.peek().kind, TokKind::At) {
@@ -918,10 +918,10 @@ impl Parser {
     fn parse_parts(
         &mut self,
         parts: &mut Vec<PartInstance>,
-        part_index: &mut BTreeMap<String, usize>,
+        part_index: &mut StrIdxMap,
         uses: &mut Vec<SubcktUse>,
         couplings: &mut Vec<CouplingSpec>,
-        mut part_param_exprs: Option<&mut Vec<BTreeMap<String, String>>>,
+        mut part_param_exprs: Option<&mut Vec<StrMap>>,
     ) -> Result<(), String> {
         self.expect_tok(&TokKind::LBrace)?;
         self.skip_semis();
@@ -973,7 +973,7 @@ impl Parser {
             let mut value_str = spec.type_name.clone();
             let mut numeric_value: Option<f64> = None;
             let mut params = BTreeMap::new();
-            let mut p_exprs = BTreeMap::new();
+            let mut p_exprs = StrMap::new();
             let mut fixed_placement: Option<(f64, f64, f64)> = None;
             let mut on_bottom = false;
 
@@ -1267,8 +1267,8 @@ impl Parser {
     }
 
     #[inline(never)]
-    fn parse_kv_parens(&mut self) -> Result<BTreeMap<String, String>, String> {
-        let mut map = BTreeMap::new();
+    fn parse_kv_parens(&mut self) -> Result<StrMap, String> {
+        let mut map = StrMap::new();
         self.expect_tok(&TokKind::LParen)?;
         while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
             let (k, _, _) = self.expect_atom()?;
@@ -2050,6 +2050,40 @@ impl Parser {
                         min_eye_pct,
                     });
                 }
+                "inrush" => {
+                    // inrush [source(V_IN)] [max_i=2.0] [max_i2t=0.05]
+                    let mut source_name = String::new();
+                    let mut max_i_a = 2.0_f64;
+                    let mut max_i2t: Option<f64> = None;
+                    if matches!(self.peek().kind, TokKind::LParen)
+                        && let Some(s) = self.parse_first_name_parens()?
+                    {
+                        source_name = s;
+                    }
+                    loop {
+                        if let Some((k, v)) = self.try_kv_eng()? {
+                            match k.as_str() {
+                                "max_i" | "imax" | "limit" => max_i_a = v.max(1e-6),
+                                "max_i2t" | "i2t" => max_i2t = Some(v.max(1e-12)),
+                                _ => {}
+                            }
+                        } else if self.eat_kw("source|src|input|in|supply") {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                source_name = s;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if source_name.is_empty() {
+                        return Err(err_at(line, col, "inrush requires source(V_SRC)"));
+                    }
+                    sim.analyses.push(AnalysisSpec::Inrush {
+                        source_name,
+                        max_i_a,
+                        max_i2t,
+                    });
+                }
                 "assert" => {
                     let (mode, mline, mcol) = self.expect_atom()?;
                     match mode.to_ascii_lowercase().as_str() {
@@ -2181,6 +2215,17 @@ impl Parser {
                                     ));
                                 }
                             }
+                        }
+                        "inrush" => {
+                            let nets = self.parse_name_list_parens()?;
+                            let source_name = nets
+                                .first()
+                                .ok_or_else(|| err_at(mline, mcol, "missing source name in assert inrush"))?
+                                .clone();
+                            self.expect_tok(&TokKind::Lt)?;
+                            let max_i_a = self.expect_eng()?.max(1e-6);
+                            sim.assertions
+                                .push(SimAssertion::InrushMax { source_name, max_i_a });
                         }
                         other => {
                             return Err(format!("line {mline}:{mcol}: unknown assert mode '{other}'"));
@@ -2370,9 +2415,9 @@ struct RawNet {
 
 struct SubcktDef {
     ports: Vec<String>,
-    default_params: BTreeMap<String, String>,
+    default_params: StrMap,
     parts: Vec<PartInstance>,
-    part_param_exprs: Vec<BTreeMap<String, String>>,
+    part_param_exprs: Vec<StrMap>,
     nets: Vec<RawNet>,
     uses: Vec<SubcktUse>,
 }
@@ -2381,7 +2426,7 @@ struct SubcktDef {
 struct SubcktUse {
     inst_name: String,
     subckt_name: String,
-    port_map: BTreeMap<String, String>,
+    port_map: StrMap,
     offset: Option<(f64, f64)>,
     line: usize,
     col: usize,
@@ -2389,7 +2434,7 @@ struct SubcktUse {
 
 fn resolve_subckt_param_ref(
     raw: &str,
-    params: &BTreeMap<String, String>,
+    params: &StrMap,
     subckt_name: &str,
     line: usize,
     col: usize,
@@ -2416,10 +2461,10 @@ fn expand_subckt_use(
     subckts: &[(String, SubcktDef)],
     use_stmt: &SubcktUse,
     prefix: &str,
-    parent_port_map: Option<&BTreeMap<String, String>>,
-    parent_params: Option<&BTreeMap<String, String>>,
+    parent_port_map: Option<&StrMap>,
+    parent_params: Option<&StrMap>,
     out_parts: &mut Vec<PartInstance>,
-    part_index: &mut BTreeMap<String, usize>,
+    part_index: &mut StrIdxMap,
     out_nets: &mut Vec<RawNet>,
     depth: usize,
 ) -> Result<(), String> {
@@ -2444,9 +2489,9 @@ fn expand_subckt_use(
     };
 
     // Resolve port map & parameter overrides (validating unknown overrides)
-    let mut resolved_ports: BTreeMap<String, String> = BTreeMap::new();
-    let mut resolved_params: BTreeMap<String, String> = def.default_params.clone();
-    let empty_params = BTreeMap::new();
+    let mut resolved_ports = StrMap::new();
+    let mut resolved_params = def.default_params.clone();
+    let empty_params = StrMap::new();
     let p_params = parent_params.unwrap_or(&empty_params);
 
     for (pk, pv) in &use_stmt.port_map {

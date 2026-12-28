@@ -45,7 +45,7 @@ pub(crate) struct SpiceNetlist {
     /// Number of extra MNA branch-current unknowns (voltage sources + inductors).
     pub num_branches: usize,
     /// Map from canonical circuit net name (uppercase) -> MNA node id (`0` = GND).
-    pub net_to_node: BTreeMap<String, usize>,
+    pub net_to_node: crate::math::StrIdxMap,
     /// Original display name for each node `1..=num_nodes`.
     pub node_names: Vec<String>,
     /// Operating temperature in °C (default 26.85 °C = 300 K).
@@ -623,6 +623,20 @@ pub struct EyeDiagramResult {
     pub folded_flat: Vec<f64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct InrushResult {
+    pub source_name: String,
+    pub i_peak_a: f64,
+    pub t_peak_s: f64,
+    pub i_steady_a: f64,
+    pub surge_ratio: f64,
+    pub i2t_a2s: f64,
+    pub charge_c: f64,
+    pub max_i_a: f64,
+    pub max_i2t: Option<f64>,
+    pub meets_spec: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -643,13 +657,14 @@ pub struct SimReport {
     pub transfer_functions: Vec<TransferFunctionResult>,
     pub efficiency: Vec<EfficiencyResult>,
     pub eye: Vec<EyeDiagramResult>,
+    pub inrush: Vec<InrushResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
 /// Compile a `Circuit` IR into a physical `SpiceNetlist`.
 #[inline(never)]
 pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
-    let mut net_to_node = BTreeMap::new();
+    let mut net_to_node = crate::math::StrIdxMap::new();
     let mut node_names = vec!["GND".to_string()]; // index 0 = GND
     let mut next_node = 1usize;
 
@@ -667,7 +682,7 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
     let mut elements: Vec<SpiceElem> = Vec::new();
     let mut next_branch = 0usize;
 
-    let pin_node = |part_idx: usize, pin_name: &str, net_map: &BTreeMap<String, usize>| -> Option<usize> {
+    let pin_node = |part_idx: usize, pin_name: &str, net_map: &crate::math::StrIdxMap| -> Option<usize> {
         let part = &circuit.parts[part_idx];
         let (pin_idx, _) = part.spec.find_pin(pin_name)?;
         let net_idx = circuit.pin_net(part_idx, pin_idx)?;
@@ -1068,7 +1083,7 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
     }
 
     // Resolve lossless 2-port transmission lines (`tline T1 (IN, OUT) z0=50 td=2ns`)
-    net_to_node.entry("GND".to_string()).or_insert(0);
+    net_to_node.get_or_insert("GND".to_string(), 0);
     for tl in &circuit.sim.tlines {
         let lookup = |net: &str| -> Result<usize, String> {
             net_to_node
@@ -1127,7 +1142,7 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
 
     // Resolve current-controlled sources (`cccs` F / `ccvs` H referencing a VSource branch current)
     if !circuit.sim.current_controlled_sources.is_empty() {
-        let mut vsrc_branches: BTreeMap<String, usize> = BTreeMap::new();
+        let mut vsrc_branches = crate::math::StrIdxMap::new();
         for elem in &elements {
             if let SpiceElem::VSource { name, branch, .. } = elem {
                 vsrc_branches.insert(name.to_ascii_uppercase(), *branch);
@@ -2308,6 +2323,91 @@ fn run_eye_analysis(
     })
 }
 
+/// Power-up inrush current, charge (`Q = ∫I dt`), and fuse/SOA melting integral (`I²t = ∫I² dt`).
+#[inline(never)]
+fn run_inrush_analysis(
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    tran: Option<&TransientResult>,
+    source_name: &str,
+    max_i_a: f64,
+    max_i2t: Option<f64>,
+) -> Result<InrushResult, String> {
+    let alt_src = format!("V_{source_name}");
+    let (src_name, src_br) = netlist
+        .elements
+        .iter()
+        .find_map(|e| match e {
+            SpiceElem::VSource { name, branch, .. }
+                if name.eq_ignore_ascii_case(source_name) || name.eq_ignore_ascii_case(&alt_src) =>
+            {
+                Some((name.clone(), *branch))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| format!("inrush analysis references unknown VSource '{source_name}'"))?;
+
+    let col = netlist.num_nodes + src_br;
+    let mut i_peak = 0.0_f64;
+    let mut t_peak = 0.0_f64;
+    let i_steady;
+    let mut i2t = 0.0_f64;
+    let mut charge = 0.0_f64;
+
+    if let Some(tr) = tran
+        && tr.state_dim > col
+        && tr.time_s.len() >= 2
+        && tr.states_flat.len() == tr.time_s.len() * tr.state_dim
+    {
+        let d = tr.state_dim;
+        let i_at = |k: usize| -tr.states_flat[k * d + col];
+        let mut i_prev = i_at(0);
+        if i_prev.abs() > i_peak {
+            i_peak = i_prev.abs();
+            t_peak = tr.time_s[0];
+        }
+        let t_end = tr.time_s[tr.time_s.len() - 1];
+        let t_ss = tr.time_s[0] + 0.85 * (t_end - tr.time_s[0]);
+        let mut ss_int = 0.0_f64;
+        let mut ss_dt = 0.0_f64;
+        for k in 1..tr.time_s.len() {
+            let dt = (tr.time_s[k] - tr.time_s[k - 1]).max(0.0);
+            let i_cur = i_at(k);
+            if i_cur.abs() > i_peak {
+                i_peak = i_cur.abs();
+                t_peak = tr.time_s[k];
+            }
+            charge += 0.5 * (i_prev + i_cur) * dt;
+            // Exact integral of piecewise-linear I(t)^2 over [t_{k-1}, t_k]
+            i2t += (i_prev * i_prev + i_prev * i_cur + i_cur * i_cur) * (dt / 3.0);
+            if tr.time_s[k] >= t_ss {
+                ss_int += 0.5 * (i_prev.abs() + i_cur.abs()) * dt;
+                ss_dt += dt;
+            }
+            i_prev = i_cur;
+        }
+        i_steady = if ss_dt > 1e-18 { ss_int / ss_dt } else { i_prev.abs() };
+    } else {
+        i_peak = x_op.get(col).copied().unwrap_or(0.0).abs();
+        i_steady = i_peak;
+    }
+
+    let surge_ratio = if i_steady > 1e-6 { i_peak / i_steady } else { 0.0 };
+    let meets_spec = i_peak <= max_i_a && max_i2t.is_none_or(|m| i2t <= m);
+    Ok(InrushResult {
+        source_name: src_name,
+        i_peak_a: i_peak,
+        t_peak_s: t_peak,
+        i_steady_a: i_steady,
+        surge_ratio,
+        i2t_a2s: i2t,
+        charge_c: charge.abs(),
+        max_i_a,
+        max_i2t,
+        meets_spec,
+    })
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stamp_vcvs_mna(
@@ -2902,11 +3002,13 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 uic,
                 probes,
             } => {
-                let need_states = circuit
+                let need_states = circuit.sim.analyses.iter().any(|a| {
+                    matches!(a, AnalysisSpec::Efficiency { .. } | AnalysisSpec::Inrush { .. })
+                }) || circuit
                     .sim
-                    .analyses
+                    .assertions
                     .iter()
-                    .any(|a| matches!(a, AnalysisSpec::Efficiency { .. }));
+                    .any(|a| matches!(a, SimAssertion::InrushMax { .. }));
                 let res = crate::spice_tran::run_transient_with_states(
                     circuit,
                     &netlist,
@@ -3146,6 +3248,21 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 )?;
                 report.eye.push(eye);
             }
+            AnalysisSpec::Inrush {
+                source_name,
+                max_i_a,
+                max_i2t,
+            } => {
+                let inr = run_inrush_analysis(
+                    &netlist,
+                    &x_op,
+                    report.transients.first(),
+                    source_name,
+                    *max_i_a,
+                    *max_i2t,
+                )?;
+                report.inrush.push(inr);
+            }
         }
     }
 
@@ -3253,6 +3370,25 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 report.assertions.push(AssertionOutcome {
                     description: format!("tran settling_time({net}) < {}", crate::math::format_eng(*max_s, "s")),
                     passed: actual.is_finite() && actual <= *max_s,
+                    actual,
+                });
+            }
+            SimAssertion::InrushMax { source_name, max_i_a } => {
+                let alt = format!("V_{source_name}");
+                let actual = report
+                    .inrush
+                    .iter()
+                    .find(|r| r.source_name.eq_ignore_ascii_case(source_name) || r.source_name.eq_ignore_ascii_case(&alt))
+                    .map(|r| r.i_peak_a)
+                    .or_else(|| {
+                        run_inrush_analysis(&netlist, &x_op, report.transients.first(), source_name, *max_i_a, None)
+                            .ok()
+                            .map(|r| r.i_peak_a)
+                    })
+                    .unwrap_or(f64::NAN);
+                report.assertions.push(AssertionOutcome {
+                    description: format!("inrush({source_name}) < {}", crate::math::format_eng(*max_i_a, "A")),
+                    passed: actual.is_finite() && actual <= *max_i_a,
                     actual,
                 });
             }
@@ -3467,7 +3603,8 @@ fn run_monte_carlo(
                 | SimAssertion::FftThdRange { .. }
                 | SimAssertion::TranOvershootMax { .. }
                 | SimAssertion::TranRiseTimeMax { .. }
-                | SimAssertion::TranSettlingTimeMax { .. } => true,
+                | SimAssertion::TranSettlingTimeMax { .. }
+                | SimAssertion::InrushMax { .. } => true,
             };
             if ok {
                 assertions_passed += 1;

@@ -1,7 +1,6 @@
 //! Industrial manufacturing exporters: RS-274X Gerber, Excellon drill (.drl),
 //! JLCPCB-compatible BOM/CPL CSV, and native KiCad 7/8/9 (.kicad_sch, .kicad_pcb, .kicad_pro).
 
-use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -926,8 +925,8 @@ pub fn generate_kicad_sch(circuit: &Circuit, sch: &SchematicLayout) -> String {
     type LibPinEntry = (String, String, f64, f64);
     let mut lib_id_for_part: Vec<String> = Vec::with_capacity(sch.parts.len());
     let mut lib_defs: Vec<(String, Vec<LibPinEntry>)> = Vec::new();
-    let mut lib_sig_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut type_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lib_sig_map = crate::math::StrMap::new();
+    let mut type_counts = crate::math::StrIdxMap::new();
 
     for pl in &sch.parts {
         let part = &circuit.parts[pl.part_idx];
@@ -943,7 +942,7 @@ pub fn generate_kicad_sch(circuit: &Circuit, sch: &SchematicLayout) -> String {
         let lib_key = if let Some(existing) = lib_sig_map.get(&sig) {
             existing.clone()
         } else {
-            let cnt = type_counts.entry(part.spec.type_name.clone()).or_insert(0);
+            let cnt = type_counts.get_or_insert(part.spec.type_name.clone(), 0);
             *cnt += 1;
             let key = if *cnt == 1 {
                 part.spec.type_name.clone()
@@ -1103,8 +1102,8 @@ fn fmt_spice_num(v: f64) -> String {
 #[inline(never)]
 pub fn generate_spice_netlist(circuit: &Circuit) -> String {
     let mut s = String::with_capacity(4096);
-    let mut models: BTreeMap<String, String> = BTreeMap::new();
-    let mut ind_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut models = crate::math::StrMap::new();
+    let mut ind_names = crate::math::StrMap::new();
 
     let _ = writeln!(
         s,
@@ -1613,6 +1612,9 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
             }
             AnalysisSpec::Eye { input_source, output_net, bitrate_bps, bits, .. } => {
                 let _ = writeln!(s, "* eye input={input_source} output={output_net} bitrate={bitrate_bps:.0} bits={bits}");
+            }
+            AnalysisSpec::Inrush { source_name, max_i_a, .. } => {
+                let _ = writeln!(s, "* inrush source={source_name} max_i={max_i_a:.3}A");
             }
         }
     }

@@ -3,6 +3,102 @@
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
+/// Ultra-compact `Vec`-backed string map avoiding `BTreeMap<String, String>` monomorphization bloat.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StrMap(Vec<(String, String)>);
+
+impl StrMap {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    #[inline(never)]
+    pub fn insert(&mut self, k: String, v: String) {
+        if let Some((_, val)) = self.0.iter_mut().find(|(ek, _)| ek == &k) {
+            *val = v;
+        } else {
+            self.0.push((k, v));
+        }
+    }
+
+    #[inline(never)]
+    pub fn get(&self, k: &str) -> Option<&String> {
+        self.0.iter().find(|(ek, _)| ek == k).map(|(_, v)| v)
+    }
+
+    pub fn contains_key(&self, k: &str) -> bool {
+        self.get(k).is_some()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().map(|(_, v)| v)
+    }
+}
+
+impl<'a> IntoIterator for &'a StrMap {
+    type Item = &'a (String, String);
+    type IntoIter = std::slice::Iter<'a, (String, String)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// Ultra-compact `Vec`-backed `String -> usize` map avoiding `BTreeMap<String, usize>` monomorphization bloat.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StrIdxMap(Vec<(String, usize)>);
+
+impl StrIdxMap {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    #[inline(never)]
+    pub fn insert(&mut self, k: String, v: usize) {
+        if let Some((_, val)) = self.0.iter_mut().find(|(ek, _)| ek == &k) {
+            *val = v;
+        } else {
+            self.0.push((k, v));
+        }
+    }
+
+    #[inline(never)]
+    pub fn get(&self, k: &str) -> Option<&usize> {
+        self.0.iter().find(|(ek, _)| ek == k).map(|(_, v)| v)
+    }
+
+    pub fn contains_key(&self, k: &str) -> bool {
+        self.get(k).is_some()
+    }
+
+    #[inline(never)]
+    pub fn get_or_insert(&mut self, k: String, default: usize) -> &mut usize {
+        if let Some(pos) = self.0.iter().position(|(ek, _)| ek == &k) {
+            return &mut self.0[pos].1;
+        }
+        self.0.push((k, default));
+        let last = self.0.len() - 1;
+        &mut self.0[last].1
+    }
+}
+
+impl<'a> IntoIterator for &'a StrIdxMap {
+    type Item = &'a (String, usize);
+    type IntoIter = std::slice::Iter<'a, (String, usize)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl FromIterator<(String, usize)> for StrIdxMap {
+    fn from_iter<I: IntoIterator<Item = (String, usize)>>(iter: I) -> Self {
+        let mut m = Self::new();
+        for (k, v) in iter {
+            m.insert(k, v);
+        }
+        m
+    }
+}
+
 /// Double-precision complex number for AC frequency-domain circuit analysis.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Complex64 {

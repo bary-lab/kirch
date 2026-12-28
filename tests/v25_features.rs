@@ -5035,3 +5035,121 @@ fn test_v2526_prbs_eye_diagram_wideband_vs_isi_closed_si_eye_and_png() {
     ));
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v2527_inrush_rc_step_exact_ipeak_charge_i2t_and_soft_start_clears() {
+    // 1. Analytical RC capacitive step charging: V0=10V, R=2Ohm, C=100uF (tau=200us)
+    //    Exact closed-form: I_peak = V0/R = 5.00A, Q = C*V0 = 1.00mC, I²t = V0²*C/(2*R) = 0.0025 A²s
+    let hard_dsl = r#"
+        board "Hard Start Inrush" { size: 40mm x 26mm }
+        parts {
+            R1: res_1206 = 2
+            C1: cap_0805 = 100uF
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, C1.1 }
+            GND  { C1.2 } @pour
+        }
+        sim {
+            supply VIN = step(v1=0V, v2=10V, at=2us, rise=0.2us)
+            op
+            tran 0s..2.5ms step 2us uic probe(VOUT)
+            inrush source(V_VIN) max_i=2.0 max_i2t=0.0015
+            assert inrush(V_VIN) < 2A
+        }
+    "#;
+    let c_hard = parse_kirch(hard_dsl).expect("parse hard inrush");
+    let sim_hard = run_all_simulations(&c_hard).expect("sim hard inrush");
+    assert_eq!(sim_hard.inrush.len(), 1);
+    let r = &sim_hard.inrush[0];
+    assert!(
+        ((r.i_peak_a - 5.0) / 5.0).abs() < 0.015,
+        "I_peak={:.4}A vs exact 5.000A",
+        r.i_peak_a
+    );
+    assert!(
+        ((r.charge_c - 1.0e-3) / 1.0e-3).abs() < 0.015,
+        "Q={:.6}C vs exact 0.001000C",
+        r.charge_c
+    );
+    assert!(
+        ((r.i2t_a2s - 0.0025) / 0.0025).abs() < 0.02,
+        "I²t={:.6}A²s vs exact 0.002500A²s",
+        r.i2t_a2s
+    );
+    assert!(!r.meets_spec);
+    assert!(!sim_hard.assertions[0].passed);
+    assert!(
+        audit_pdn_impedance(&sim_hard).iter().any(|d| d.code == "SIM-INRUSH"),
+        "expected SIM-INRUSH warning"
+    );
+
+    // 2. Soft-start ramp (1.0ms rise -> I_peak ≈ C * dV/dt = 1.0A < 2.0A): clears SIM-INRUSH & passes assert!
+    let soft_dsl = r#"
+        board "Soft Start Inrush" { size: 40mm x 26mm }
+        parts {
+            R1: res_1206 = 2
+            C1: cap_0805 = 100uF
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, C1.1 }
+            GND  { C1.2 } @pour
+        }
+        sim {
+            supply VIN = step(v1=0V, v2=10V, at=2us, rise=1.0ms)
+            op
+            tran 0s..2.5ms step 5us uic probe(VOUT)
+            inrush source(V_VIN) max_i=2.0 max_i2t=0.0020
+            assert inrush(V_VIN) < 2A
+        }
+    "#;
+    let c_soft = parse_kirch(soft_dsl).expect("parse soft inrush");
+    let sim_soft = run_all_simulations(&c_soft).expect("sim soft inrush");
+    let rs = &sim_soft.inrush[0];
+    assert!(
+        rs.i_peak_a < 1.2 && rs.i_peak_a > 0.85 && rs.meets_spec,
+        "expected soft-start I_peak ~1.0A, got {:.3}A",
+        rs.i_peak_a
+    );
+    assert!(sim_soft.assertions[0].passed);
+    assert!(!audit_pdn_impedance(&sim_soft).iter().any(|d| d.code == "SIM-INRUSH"));
+}
+
+#[test]
+fn test_v2527_inrush_ntc_surge_ratio_json_and_wasm_api() {
+    let dsl = r#"
+        board "NTC Bulk Load" { size: 42mm x 28mm }
+        parts {
+            RNTC: res_1206 = 1
+            CBULK: cap_0805 = 100uF
+            RL: res_0805 = 20
+        }
+        nets {
+            VIN  { RNTC.1 }
+            VOUT { RNTC.2, CBULK.1, RL.1 }
+            GND  { CBULK.2, RL.2 } @pour
+        }
+        sim {
+            supply VIN = step(v1=0V, v2=10V, at=2us, rise=0.2us)
+            op
+            tran 0s..1.5ms step 3us uic probe(VOUT)
+            inrush source(V_VIN) max_i=3.0
+        }
+    "#;
+    let wasm_sim = compile_and_simulate_json(dsl).expect("wasm sim inrush");
+    let wj = Json::parse(&wasm_sim).expect("parse wasm sim");
+    let arr = match wj.get("simulation").and_then(|s| s.get("inrush")) {
+        Some(Json::Array(a)) => a,
+        other => panic!("expected simulation.inrush array, got {other:?}"),
+    };
+    assert_eq!(arr.len(), 1);
+    let ipk = arr[0].get("i_peak_a").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let iss = arr[0].get("i_steady_a").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let sr = arr[0].get("surge_ratio").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    assert!(ipk > 8.5 && iss > 0.40 && iss < 0.55 && sr > 15.0, "ipk={ipk}, iss={iss}, sr={sr}");
+
+    let insp = kirch::wasm_api::inspect_dsl_json(dsl).expect("wasm inspect");
+    assert!(insp.contains("\"inrush\""));
+}

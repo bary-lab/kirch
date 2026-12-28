@@ -528,3 +528,13 @@
   - **解析验证**：宽带宽 RC 信道（$f_c=3.18\,\text{GHz}\gg 100\,\text{Mbps}$）眼高 `> 90%`、眼宽 `> 0.85 UI`、0 告警；严重带宽受限 RC 信道（$f_c=19.9\,\text{MHz}\approx 0.20\cdot\text{bitrate}$）精准闭合 `< 55%` 并触发 `SI-EYE`、直出合法 `eye_diagram.png`（$f_c=25\,\text{MHz}$ 实测 `57.7%` 吻合闭式解 $1-2e^{-\text{UI}/\tau}=58.4\%$）。
 - **无损 `__DATA_CONST` 瘦身 (`src/library.rs`, `src/dsl.rs`)**：将 44 项 `all_canonical_types()` 静态切片压缩为单管道字符串并抽取 `err_at` 辅助函数，将 `__DATA_CONST` 压回 `32,768 B`（净省 `-16.5 KB`）。
 - **验证状态**：**118/118** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,001,904 B (978.4 KB <= 985 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.27` — 电源上电浪涌电流与 $I^2 t$ 熔断能量审计 (`inrush` / `SIM-INRUSH`) + `__TEXT` 跨页减重至 `962.1 KB` (突破 120 项测试里程碑)
+- **SPICE 上电浪涌电流与 $I^2 t$ 熔断积分审计 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/check.rs`, `src/pipeline.rs`, `src/export.rs`, `src/wasm_api.rs`, `src/main.rs`)**：
+  - `sim { ... }` 新增 `inrush source(V_IN) [max_i=2.0] [max_i2t=0.05]` 与 `assert inrush(V_IN) < 2A`，复用扁平瞬态状态捕获精确计算 $I_{\text{peak}}$、$t_{\text{peak}}$、末段稳态电流 $I_{\text{steady}}$、浪涌倍率、总充电电荷 $Q = \int I\,dt$ 及分段精确二次积分 $I^2 t = \int I^2\,dt$，输出至 `simulation.inrush` JSON 与 `wasm_api`，超限触发 **`SIM-INRUSH`** 建议添加软启动或 NTC 限流。
+  - **黄金解析验证**：RC 容性阶跃充电（$V_0=10\,\text{V}, R=2\,\Omega, C=100\,\mu\text{F}$）实测 $I_{\text{peak}}=5.00\,\text{A}$（误差 `< 1.5%`）、$Q=1.00\,\text{mC}$（误差 `< 1.5%`）、$I^2 t=0.0025\,\text{A}^2\text{s}$（误差 `< 2.0%`）；增大软启动斜坡至 `1.0 ms` 后浪涌回落至 `~1.0 A` 并清零 `SIM-INRUSH` 与断言。
+- **定向 `__TEXT` 跨页减重手术 (`src/main.rs`, `src/math.rs`, `src/check.rs`, `src/export.rs`, `src/dsl.rs`, `src/spice.rs`, `src/spice_tran.rs`, `src/kicad_sch.rs`, `src/diff.rs`)**：
+  - 拆解 `kirch::run`（`39.9 KB`）为独立 `#[inline(never)]` 子命令并合并单缓冲格式化输出，同时彻底移除 `BTreeMap<usize, f64>`、`BTreeMap<String, String>`（`StrMap`）与 `BTreeMap<String, usize>`（`StrIdxMap`）三组内部单态化，将 `__TEXT` 总段净减 **`-13.5 KB`** 压穿 `917.5 KB` 页界，`release-lite` 逆向回落 **`-16.3 KB` 至 `962.1 KB`**（低于 `v2.5.24`/`v2.5.25` 体积！）。
+- **验证状态**：**120/120** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,184 B (962.1 KB <= 963 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

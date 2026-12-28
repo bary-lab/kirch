@@ -774,8 +774,8 @@ fn separate_overlapping_courtyards(circuit: &Circuit, board: &mut PcbBoard) -> u
 }
 
 /// Estimate worst-case branch current (A) carried on each non-ground net from SPICE DC OP results.
-pub fn estimate_net_currents(circuit: &Circuit, op: &OpResult) -> BTreeMap<usize, f64> {
-    let mut net_curr: BTreeMap<usize, f64> = BTreeMap::new();
+pub fn estimate_net_currents(circuit: &Circuit, op: &OpResult) -> Vec<f64> {
+    let mut net_curr = vec![0.0_f64; circuit.nets.len()];
 
     for pp in &op.part_powers {
         if pp.current_a <= 1e-6 {
@@ -793,8 +793,7 @@ pub fn estimate_net_currents(circuit: &Circuit, op: &OpResult) -> BTreeMap<usize
             if let Some(net_idx) = circuit.pin_net(p_idx, pin_idx)
                 && !circuit.nets[net_idx].is_ground
             {
-                let entry = net_curr.entry(net_idx).or_insert(0.0);
-                *entry = entry.max(pp.current_a);
+                net_curr[net_idx] = net_curr[net_idx].max(pp.current_a);
             }
         }
     }
@@ -811,8 +810,7 @@ pub fn estimate_net_currents(circuit: &Circuit, op: &OpResult) -> BTreeMap<usize
             if let Some((net_idx, net)) = circuit.find_net(net_name)
                 && !net.is_ground
             {
-                let entry = net_curr.entry(net_idx).or_insert(0.0);
-                *entry = entry.max(i_abs);
+                net_curr[net_idx] = net_curr[net_idx].max(i_abs);
             }
         }
     }
@@ -833,7 +831,7 @@ pub fn autofix_high_current_net_widths(circuit: &mut Circuit) -> Vec<String> {
     let cu_oz = circuit.board.copper_oz;
     let rules = circuit.board.rules.clone();
 
-    for (net_idx, i_a) in net_currents {
+    for (net_idx, i_a) in net_currents.into_iter().enumerate() {
         if i_a < 0.05 {
             continue;
         }
@@ -918,7 +916,7 @@ pub fn evaluate_hardware(
     let mut thermal = Vec::new();
     let mut part_powers = Vec::new();
     let mut total_power_w = 0.0;
-    let mut net_currents: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut net_currents: Vec<f64> = Vec::new();
     let mut op_voltages: BTreeMap<String, f64> = BTreeMap::new();
     let mut derating = DeratingSummary {
         compliant: true,
@@ -958,7 +956,7 @@ pub fn evaluate_hardware(
     let mut si = analyze_signal_integrity(circuit, board);
     let mut si_diags = Vec::new();
 
-    for (net_idx, current_a) in net_currents {
+    for (net_idx, current_a) in net_currents.into_iter().enumerate() {
         if current_a < 0.01 {
             continue;
         }
@@ -1610,6 +1608,19 @@ pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
                 eye.min_eye_pct,
                 eye.eye_width_ui,
                 eye.jitter_pp_ps
+            ));
+        }
+    }
+    for inr in &sim.inrush {
+        if !inr.meets_spec {
+            push_diag(&mut diags, "SIM-INRUSH", Severity::Warning, format!(
+                "Power-up inrush on '{}' exceeded limit: I_peak={:.3}A (max {:.2}A) @ {}, I²t={:.5}A²s, Q={:.3}mC — add soft-start ramp or NTC limiter",
+                inr.source_name,
+                inr.i_peak_a,
+                inr.max_i_a,
+                crate::math::format_eng(inr.t_peak_s, "s"),
+                inr.i2t_a2s,
+                inr.charge_c * 1e3
             ));
         }
     }

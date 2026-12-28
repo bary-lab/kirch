@@ -1,7 +1,6 @@
 //! Semantic Hardware Revision Diff engine (`kirch diff <old.kirch> <new.kirch> [--json]`).
 //! Compares board stackup/rules, BOM parts, netlist pin topology, and SPICE DC OP / AC simulation deltas.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 
 use crate::circuit::{Circuit, NetClass};
@@ -156,13 +155,13 @@ pub fn diff_circuits(old: &Circuit, new: &Circuit) -> HardwareDiff {
     );
 
     // 2. Parts diff keyed by uppercase designator
-    let old_parts: BTreeMap<String, usize> = old
+    let old_parts: crate::math::StrIdxMap = old
         .parts
         .iter()
         .enumerate()
         .map(|(i, p)| (p.designator.to_ascii_uppercase(), i))
         .collect();
-    let new_parts: BTreeMap<String, usize> = new
+    let new_parts: crate::math::StrIdxMap = new
         .parts
         .iter()
         .enumerate()
@@ -173,8 +172,8 @@ pub fn diff_circuits(old: &Circuit, new: &Circuit) -> HardwareDiff {
     let mut parts_removed = Vec::new();
     let mut parts_changed = Vec::new();
 
-    for (k, &ni) in &new_parts {
-        let np = &new.parts[ni];
+    for (k, ni) in &new_parts {
+        let np = &new.parts[*ni];
         if let Some(&oi) = old_parts.get(k) {
             let op = &old.parts[oi];
             let changed = op.spec.type_name != np.spec.type_name
@@ -199,9 +198,9 @@ pub fn diff_circuits(old: &Circuit, new: &Circuit) -> HardwareDiff {
             parts_added.push(format!("{} ({} = {})", np.designator, np.spec.type_name, np.value_str));
         }
     }
-    for (k, &oi) in &old_parts {
+    for (k, oi) in &old_parts {
         if !new_parts.contains_key(k) {
-            let op = &old.parts[oi];
+            let op = &old.parts[*oi];
             parts_removed.push(format!("{} ({} = {})", op.designator, op.spec.type_name, op.value_str));
         }
     }

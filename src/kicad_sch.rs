@@ -3,7 +3,6 @@
 //! `wire` segments, `junction` points, and `label`/`global_label`/power-symbol net connectivity,
 //! emitting clean compilable `.kirch` DSL.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::Path;
@@ -639,7 +638,7 @@ pub fn parse_kicad_sch(src: &str) -> Result<ImportedSchematic, String> {
     }
 
     // 3f. Same-name labels connect across the sheet (KiCad global + local net naming semantics)
-    let mut name_first_label: BTreeMap<String, usize> = BTreeMap::new();
+    let mut name_first_label = crate::math::StrIdxMap::new();
     for (li, (lname, _, _, _)) in labels.iter().enumerate() {
         let key = sanitize_ident(lname, "NET").to_ascii_uppercase();
         let l_id = w_cnt + p_cnt + li;

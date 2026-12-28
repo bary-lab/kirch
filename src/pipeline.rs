@@ -1037,6 +1037,25 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let inrush_json: Vec<Json> = sim
+        .inrush
+        .iter()
+        .map(|r| {
+            Json::obj(vec![
+                ("source", Json::str_val(&r.source_name)),
+                ("i_peak_a", j_r4(r.i_peak_a)),
+                ("t_peak_s", Json::Number(r.t_peak_s)),
+                ("i_steady_a", j_r4(r.i_steady_a)),
+                ("surge_ratio", j_r2(r.surge_ratio)),
+                ("i2t_a2s", Json::Number((r.i2t_a2s * 1e6).round() / 1e6)),
+                ("charge_mc", j_r4(r.charge_c * 1e3)),
+                ("max_i_a", j_r3(r.max_i_a)),
+                ("max_i2t", r.max_i2t.map(Json::Number).unwrap_or(Json::Null)),
+                ("meets_spec", Json::Bool(r.meets_spec)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -1055,6 +1074,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("transfer_function", Json::Array(tf_json)),
         ("efficiency", Json::Array(eff_json)),
         ("eye", Json::Array(eye_json)),
+        ("inrush", Json::Array(inrush_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }
