@@ -149,82 +149,12 @@ pub fn handle_jsonrpc_message(raw: &str) -> Option<Json> {
 }
 
 fn slim_tool_defs() -> Json {
-    let common_props = |extra: Vec<(&str, Json)>| {
-        let mut props = vec![
-            (
-                "source",
-                Json::obj(vec![
-                    ("type", Json::str_val("string")),
-                    ("description", Json::str_val("Inline .kirch circuit DSL source code")),
-                ]),
-            ),
-            (
-                "file",
-                Json::obj(vec![
-                    ("type", Json::str_val("string")),
-                    ("description", Json::str_val("Path to a .kirch file (alternative to source)")),
-                ]),
-            ),
-            (
-                "out_dir",
-                Json::obj(vec![
-                    ("type", Json::str_val("string")),
-                    ("description", Json::str_val("Output directory for generated PNG/SVG/Gerber/KiCad files")),
-                ]),
-            ),
-        ];
-        props.extend(extra);
-        Json::obj(vec![
-            ("type", Json::str_val("object")),
-            ("properties", Json::obj(props)),
-        ])
-    };
-
-    Json::Array(vec![
-        Json::obj(vec![
-            ("name", Json::str_val("kirch_compile")),
-            ("description", Json::str_val("Compile .kirch DSL into strongly-typed netlist, BOM, ERC report, and schematic SVG/PNG.")),
-            ("inputSchema", common_props(vec![])),
-        ]),
-        Json::obj(vec![
-            ("name", Json::str_val("kirch_simulate")),
-            ("description", Json::str_val("Run pure-Rust MNA SPICE simulation (DC OP, DC Sweep, AC Bode, Transient, Temp, Monte Carlo, Noise, FFT, ParamSweep) and render oscilloscope/Bode PNG plots.")),
-            ("inputSchema", common_props(vec![])),
-        ]),
-        Json::obj(vec![
-            ("name", Json::str_val("kirch_layout_route")),
-            ("description", Json::str_val("Auto-place components, route 2L/4L 45-deg traces, pour GND copper with thermal reliefs, avoid silkscreen collisions, and render top/bottom ENIG PCB PNGs.")),
-            ("inputSchema", common_props(vec![])),
-        ]),
-        Json::obj(vec![
-            ("name", Json::str_val("kirch_eval")),
-            ("description", Json::str_val("Run full hardware health audit (ERC, exact Euclidean DRC, SPICE power & temperature rise) with optional autofix loop.")),
-            (
-                "inputSchema",
-                common_props(vec![(
-                    "autofix",
-                    Json::obj(vec![
-                        ("type", Json::str_val("boolean")),
-                        ("description", Json::str_val("Automatically re-layout/re-route/adjust silkscreen to achieve 0 DRC violations")),
-                    ]),
-                )]),
-            ),
-        ]),
-        Json::obj(vec![
-            ("name", Json::str_val("kirch_export")),
-            ("description", Json::str_val("Run complete closed-loop build and export fab-ready RS-274X Gerbers, Excellon drill (.drl), BOM/CPL CSV, and native KiCad (.kicad_sch/.kicad_pcb).")),
-            (
-                "inputSchema",
-                common_props(vec![(
-                    "autofix",
-                    Json::obj(vec![
-                        ("type", Json::str_val("boolean")),
-                        ("description", Json::str_val("Run DRC autofix before exporting manufacturing files (default true)")),
-                    ]),
-                )]),
-            ),
-        ]),
-    ])
+    const COMMON: &str = r#""source":{"type":"string","description":"Inline .kirch DSL"},"file":{"type":"string","description":"Path to .kirch file"},"out_dir":{"type":"string","description":"Output directory"}"#;
+    const AUTO: &str = r#","autofix":{"type":"boolean","description":"Run DRC autofix"}"#;
+    let raw = format!(
+        r#"[{{"name":"kirch_compile","description":"Compile .kirch DSL to netlist, BOM, ERC, and schematic SVG/PNG.","inputSchema":{{"type":"object","properties":{{{COMMON}}}}}}},{{"name":"kirch_simulate","description":"Run pure-Rust MNA SPICE (DC/AC/Stability/Tran/Temp/MC/Corner/Noise/FFT/Sweep/SParam).","inputSchema":{{"type":"object","properties":{{{COMMON}}}}}}},{{"name":"kirch_layout_route","description":"Auto-place, route 2L/4L 45-deg traces, pour GND, avoid silk collisions, render PCB PNGs.","inputSchema":{{"type":"object","properties":{{{COMMON}}}}}}},{{"name":"kirch_eval","description":"Run ERC, exact Euclidean DRC, thermal, SI & stencil audit with optional autofix.","inputSchema":{{"type":"object","properties":{{{COMMON}{AUTO}}}}}}},{{"name":"kirch_export","description":"Closed-loop build exporting Gerbers (incl. Paste), Excellon, IPC-D-356, BOM/CPL, Assembly SVG, KiCad & 3D GLB.","inputSchema":{{"type":"object","properties":{{{COMMON}{AUTO}}}}}}}]"#
+    );
+    Json::parse(&raw).unwrap_or(Json::Array(Vec::new()))
 }
 
 fn load_source_and_outdir(args: Option<&Json>) -> Result<(String, PathBuf), String> {

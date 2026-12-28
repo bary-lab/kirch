@@ -332,3 +332,15 @@
   - 支持在 `.kirch` DSL 中为器件标记 `@bottom` 或 `@ (x, y, rot, bottom)` 实现双面贴装（同步贯通 `PadWorld::on_layer`、`DRC-010` 同面校验与 CPL `top`/`bottom` 标注）。
   - 新增纯 Rust 矢量 `generate_assembly_svg`（随 `export_all_manufacturing` 自动输出 `assembly_top.svg`，若存在背面器件同步水平镜像输出 `assembly_bot.svg`，并提供 `wasm_api::export_assembly_svg`），完整绘制板框与尺寸标尺、安装/通孔十字、3 颗非对称光学 Fiducial 靶、器件外形+虚线 Courtyard、Pin-1 红点与 45° 倒角极性标记、自适应居中/旋转 RefDes 及装配信息标题栏。
 - **验证状态**：**81/81** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,696 B (962.6 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.10` — SMT 锡膏钢网 Gerber (`F/B.Paste`) + IPC-7525 面积比审计 (`DFM-PASTE`) + 双面 `@bottom` 3D GLB + 二进制瘦身
+- **SMT 锡膏钢网 Gerber 层与 IPC-7525 面积比 DFM 审计 (`src/export.rs`, `src/dfm.rs`, `src/check.rs`)**：
+  - 在制造导出流水线与 `fab_gerber.zip` 打包中新增 `F.Paste.gtp`（存在 `@bottom` 背面器件时同步输出 `B.Paste.gbp` 与 `B.SilkS.gbo`，同时 `generate_kicad_pcb` 也为背面器件准确设置 `B.Cu`/`B.Paste`/`B.Mask`），采用标准 5% 线性内缩且严格仅对 SMD 焊盘开窗（排除通孔焊盘与 `tp_1mm` 测试点）。
+  - 实现 `ipc7525_area_ratio` 与 `compute_stencil_audit`（默认 `0.12 mm` 钢网与 5% 内缩），按 $AR=\frac{LW}{2t(L+W)}$ / $AR=\frac{D}{4t}$ 检查所有 SMD 开窗；细间距封装 $AR < 0.66$ 触发 **`DFM-PASTE`** 告警并建议减薄钢网至 `0.10 mm`，标准 0402/0603/0805 零误报，同步序列化至 `dfm_summary.stencil` JSON。
+- **双面 `@bottom` 器件 3D GLB 全链路闭环 (`src/export_3d.rs`)**：
+  - 为 `@bottom` 焊盘与 3D 封装体沿板底面（$-Y$）精确生成 ENIG 底层焊盘与朝下 3D 器件几何，单测解析 `.glb` 二进制 Accessor 边界确认顶面（$y > +2.0\text{ mm}$）与底面（$y < -2.0\text{ mm}$）双面 3D 顶点同时存在。
+- **`release-lite` 无损二进制瘦身 (`src/library.rs`, `src/canvas.rs`, `src/panel.rs`, `src/html_viewer.rs`, `src/mcp.rs`, `src/export.rs`, `src/main.rs`)**：
+  - 将 `library.rs` 152 处 `&[&str]` 引脚别名切片改为紧凑 `&str`、将 `canvas.rs` 矢量笔画字体表从 `(f32,f32,f32,f32)`（16 B）量化压缩为 `[u8; 4]`（4 B）、复用 `export.rs` `ApertureTable` 消除 `panel.rs` 重复实现、精简 `html_viewer.rs`/`mcp.rs` 模板字符串与合并静态 `writeln!`——在新增两大特性的同时将 `release-lite` 体积反降 **16.5 KB** 至 **`969,168 B`（`946.5 KB <= 960 KB`）**！
+- **验证状态**：**83/83** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **969,168 B (946.5 KB <= 960 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

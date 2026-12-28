@@ -7,7 +7,7 @@ use std::fmt::Write as FmtWrite;
 
 use crate::circuit::Circuit;
 use crate::json::Json;
-use crate::library::PartKind;
+use crate::library::{PadShape, PartKind};
 use crate::pcb::PcbBoard;
 
 #[derive(Debug, Clone)]
@@ -56,6 +56,16 @@ pub struct IctCoverageReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct StencilAuditReport {
+    pub stencil_thickness_mm: f64,
+    pub paste_shrink_pct: f64,
+    pub smd_aperture_count: usize,
+    pub min_area_ratio: f64,
+    pub worst_pad_ref: String,
+    pub below_ipc7525_count: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct DfmSummary {
     pub board_area_cm2: f64,
     pub layers: u8,
@@ -73,6 +83,7 @@ pub struct DfmSummary {
     pub unique_drill_tools: usize,
     pub physical: PhysicalMassReport,
     pub ict: IctCoverageReport,
+    pub stencil: StencilAuditReport,
     pub bom: Vec<BomLineItem>,
     pub requested_quote: QtyQuote,
     pub price_breaks: Vec<QtyQuote>,
@@ -409,6 +420,7 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
 
     let physical = compute_physical_mass(circuit, board);
     let ict = compute_ict_coverage(circuit);
+    let stencil = compute_stencil_audit(circuit);
 
     DfmSummary {
         board_area_cm2: area_cm2,
@@ -427,9 +439,64 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
         unique_drill_tools: drill_tools_50um.len(),
         physical,
         ict,
+        stencil,
         bom,
         requested_quote,
         price_breaks,
+    }
+}
+
+/// IPC-7525 laser-cut stencil Area Ratio: `AR = (L*W) / (2*t*(L+W))` (or `D / (4*t)` for circular apertures)
+/// after applying `shrink_pct` linear aperture reduction (default 5%).
+pub fn ipc7525_area_ratio(w_mm: f64, h_mm: f64, is_circle: bool, stencil_t_mm: f64, shrink_pct: f64) -> f64 {
+    let t = stencil_t_mm.max(0.05);
+    let scale = (1.0 - shrink_pct * 0.01).clamp(0.5, 1.0);
+    let l = (w_mm * scale).max(0.01);
+    let w = (h_mm * scale).max(0.01);
+    if is_circle {
+        l.max(w) / (4.0 * t)
+    } else {
+        (l * w) / (2.0 * t * (l + w))
+    }
+}
+
+/// Audit all SMD solder-paste stencil apertures against IPC-7525 (`AR >= 0.66` at `0.12 mm` stencil & 5% shrink).
+pub fn compute_stencil_audit(circuit: &Circuit) -> StencilAuditReport {
+    const STENCIL_T_MM: f64 = 0.12;
+    const SHRINK_PCT: f64 = 5.0;
+    let mut count = 0usize;
+    let mut below = 0usize;
+    let mut min_ar = f64::INFINITY;
+    let mut worst_ref = String::new();
+
+    for part in &circuit.parts {
+        if part.spec.kind == PartKind::TestPoint {
+            continue;
+        }
+        for pin in &part.spec.pins {
+            if pin.drill.is_some() {
+                continue;
+            }
+            let is_circ = matches!(pin.pad_shape, PadShape::Circle);
+            let ar = ipc7525_area_ratio(pin.pad_w, pin.pad_h, is_circ, STENCIL_T_MM, SHRINK_PCT);
+            count += 1;
+            if ar < 0.66 {
+                below += 1;
+            }
+            if ar < min_ar {
+                min_ar = ar;
+                worst_ref = format!("{}.{}", part.designator, pin.name);
+            }
+        }
+    }
+
+    StencilAuditReport {
+        stencil_thickness_mm: STENCIL_T_MM,
+        paste_shrink_pct: SHRINK_PCT,
+        smd_aperture_count: count,
+        min_area_ratio: if min_ar.is_finite() { min_ar } else { 1.0 },
+        worst_pad_ref: worst_ref,
+        below_ipc7525_count: below,
     }
 }
 
@@ -573,6 +640,17 @@ pub fn dfm_to_json(dfm: &DfmSummary) -> Json {
                     "uncovered_nets",
                     Json::Array(dfm.ict.uncovered_nets.iter().map(Json::str_val).collect()),
                 ),
+            ]),
+        ),
+        (
+            "stencil",
+            Json::obj(vec![
+                ("thickness_mm", Json::Number(dfm.stencil.stencil_thickness_mm)),
+                ("shrink_pct", Json::Number(dfm.stencil.paste_shrink_pct)),
+                ("smd_apertures", Json::Number(dfm.stencil.smd_aperture_count as f64)),
+                ("min_area_ratio", Json::Number(r3(dfm.stencil.min_area_ratio))),
+                ("worst_pad", Json::str_val(&dfm.stencil.worst_pad_ref)),
+                ("below_ipc7525_count", Json::Number(dfm.stencil.below_ipc7525_count as f64)),
             ]),
         ),
         ("requested_quote", quote_to_json(&dfm.requested_quote)),

@@ -942,6 +942,22 @@ pub fn evaluate_hardware(
         }
     }
 
+    // IPC-7525 solder-paste stencil aperture Area Ratio DFM audit (0.12mm stencil, 5% shrink, AR >= 0.66)
+    let st_audit = crate::dfm::compute_stencil_audit(circuit);
+    if st_audit.below_ipc7525_count > 0 {
+        drc.push(Diagnostic {
+            code: "DFM-PASTE".to_string(),
+            severity: Severity::Warning,
+            message: format!(
+                "IPC-7525 stencil area ratio < 0.66 on {} SMD pad(s) (worst {}: AR={:.3} at {:.2}mm stencil) — consider 0.10mm laser stencil",
+                st_audit.below_ipc7525_count,
+                st_audit.worst_pad_ref,
+                st_audit.min_area_ratio,
+                st_audit.stencil_thickness_mm
+            ),
+        });
+    }
+
     EvalReport {
         erc,
         drc,

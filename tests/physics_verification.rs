@@ -119,7 +119,7 @@ fn test_physics_4layer_esp32_iot_full_gerber_and_zero_drc() {
     assert_eq!(out.eval.erc_errors(), 0, "ERC errors: {:?}", out.eval.erc);
     assert_eq!(out.eval.drc_errors(), 0, "DRC errors: {:?}", out.eval.drc);
     // 4-layer board must produce 8 Gerbers: F.Cu, In1.Cu, In2.Cu, B.Cu, F.Mask, B.Mask, F.SilkS, Edge.Cuts
-    assert_eq!(out.artifacts.export.gerber_files.len(), 8);
+    assert_eq!(out.artifacts.export.gerber_files.len(), 9);
     for gf in &out.artifacts.export.gerber_files {
         let txt = fs::read_to_string(gf).unwrap();
         validate_gerber_syntax(&txt).unwrap_or_else(|e| panic!("{}: {e}", gf.display()));

@@ -313,6 +313,12 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
             } else {
                 m_gold.push_box(px, 0.0, pz, pw, thick + 2.0 * pad_h, ph);
             }
+        } else if pad.on_bottom {
+            if is_circle {
+                m_gold.push_cylinder(px, y_bot - pad_h, y_bot, pz, pw.max(ph) * 0.5, 10);
+            } else {
+                m_gold.push_box(px, y_bot - pad_h * 0.5, pz, pw, pad_h, ph);
+            }
         } else if is_circle {
             m_gold.push_cylinder(px, y_top, y_top + pad_h, pz, pw.max(ph) * 0.5, 10);
         } else {
@@ -327,7 +333,7 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
         m_gold.push_cylinder(vx, y_bot - pad_h, y_top + pad_h, vz, r, 8);
     }
 
-    // 4. Extruded 3D Component Packages
+    // 4. Extruded 3D Component Packages (supports both top `+Y` and `@bottom` `-Y` SMT placement)
     for pl in &board.placements {
         let part = &circuit.parts[pl.part_idx];
         let br = pl.body_rect(circuit);
@@ -336,7 +342,9 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
         let sx = (br.width() as f32) * MM_TO_M;
         let sz = (br.height() as f32) * MM_TO_M;
         let h_m = (component_height_mm(part.spec.kind, &part.spec.footprint_name) as f32) * MM_TO_M;
-        let cy = y_top + pad_h + h_m * 0.5;
+        let dir: f32 = if pl.bottom { -1.0 } else { 1.0 };
+        let y_base: f32 = if pl.bottom { y_bot - pad_h } else { y_top + pad_h };
+        let cy = y_base + dir * h_m * 0.5;
 
         match part.spec.kind {
             PartKind::Resistor | PartKind::Capacitor | PartKind::Fuse | PartKind::Inductor => {
@@ -366,8 +374,8 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
                 }
             }
             PartKind::Led => {
-                m_passive.push_box(cx, y_top + pad_h + h_m * 0.22, cz, sx, h_m * 0.44, sz);
-                m_led.push_box(cx, y_top + pad_h + h_m * 0.72, cz, sx * 0.65, h_m * 0.56, sz * 0.75);
+                m_passive.push_box(cx, y_base + dir * h_m * 0.22, cz, sx, h_m * 0.44, sz);
+                m_led.push_box(cx, y_base + dir * h_m * 0.72, cz, sx * 0.65, h_m * 0.56, sz * 0.75);
             }
             PartKind::TestPoint => {
                 // Exposed ENIG pad already emitted in step 3; no 3D plastic housing
@@ -378,12 +386,12 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
                 } else if part.spec.footprint_name.contains("PinHeader") {
                     // Black plastic header base + gold pins
                     let base_h = 0.0025_f32;
-                    m_ic_black.push_box(cx, y_top + pad_h + base_h * 0.5, cz, sx, base_h, sz);
+                    m_ic_black.push_box(cx, y_base + dir * base_h * 0.5, cz, sx, base_h, sz);
                     for pin in &part.spec.pins {
                         let off = crate::math::Point::new(pin.pad_x, pin.pad_y).rotate_deg(pl.rot_deg);
                         let pin_x = to_x(pl.x + off.x);
                         let pin_z = to_z(pl.y + off.y);
-                        m_gold.push_box(pin_x, y_top + h_m * 0.5, pin_z, 0.00064, h_m, 0.00064);
+                        m_gold.push_box(pin_x, y_base + dir * h_m * 0.5, pin_z, 0.00064, h_m, 0.00064);
                     }
                 } else {
                     m_ic_black.push_box(cx, cy, cz, sx, h_m, sz);
@@ -393,16 +401,18 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
                 m_metal.push_box(cx, cy, cz, sx, h_m, sz);
             }
             PartKind::Switch => {
-                m_metal.push_box(cx, y_top + pad_h + h_m * 0.35, cz, sx, h_m * 0.7, sz);
-                m_ic_black.push_cylinder(cx, y_top + pad_h + h_m * 0.7, y_top + pad_h + h_m, cz, sx.min(sz) * 0.28, 10);
+                m_metal.push_box(cx, y_base + dir * h_m * 0.35, cz, sx, h_m * 0.7, sz);
+                let y1 = y_base + dir * h_m * 0.7;
+                let y2 = y_base + dir * h_m;
+                m_ic_black.push_cylinder(cx, y1.min(y2), y1.max(y2), cz, sx.min(sz) * 0.28, 10);
             }
             PartKind::Mcu => {
                 // PCB carrier + metallic RF shield / QFN die package
                 let carrier_h = h_m * 0.35;
-                m_ic_black.push_box(cx, y_top + pad_h + carrier_h * 0.5, cz, sx, carrier_h, sz);
+                m_ic_black.push_box(cx, y_base + dir * carrier_h * 0.5, cz, sx, carrier_h, sz);
                 m_metal.push_box(
                     cx,
-                    y_top + pad_h + carrier_h + (h_m - carrier_h) * 0.5,
+                    y_base + dir * (carrier_h + (h_m - carrier_h) * 0.5),
                     cz,
                     sx * 0.76,
                     h_m - carrier_h,

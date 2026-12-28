@@ -35,24 +35,13 @@ use kirch::wasm_api::inspect_circuit_to_json;
 
 fn print_usage() {
     eprintln!(
-        "kirch v{} — Pure-Rust AI-Native Closed-Loop Hardware EDA Engine
-
-USAGE:
-  kirch build  <file.kirch> [-o <dir>] [--autofix] [--html] [--fab-zip] [--json]  Full closed-loop build
-  kirch sim    <file.kirch> [-o <dir>] [--json]                                   MNA SPICE (DC/AC/Tran/Temp/MC/Noise/FFT)
-  kirch route  <file.kirch> [-o <dir>] [--json]                                   Auto-place, route, BGA fanout, pour & render PCB
-  kirch eval   <file.kirch> [-o <dir>] [--autofix] [--json]                       ERC + DRC + Thermal + SI audit
-  kirch export <file.kirch> [-o <dir>] [--autofix] [--fab-zip]                    Export Gerber/Excellon/BOM/CPL/KiCad/GLB (+ZIP)
-  kirch panel  <file.kirch> [--cols 2] [--rows 2] [--rail 5mm] [--vscore] [-o <dir>] [--fab-zip] [--json]  Multi-board PCB panelizer
-  kirch diff   <old.kirch> <new.kirch> [--json]                                   Semantic hardware & SPICE revision diff
-  kirch inspect <file.kirch> [--json]                                             Instant zero-sim BOM, netlist, stackup & ERC diagnostics
-  kirch bom    <file.kirch> [--qty 10] [--json]                                   Consolidated BOM & IPC/JLCPCB DFM cost estimator
-  kirch import-footprint <file.kicad_mod> [--json]                                Parse native KiCad v6-v9 .kicad_mod footprint
-  kirch import-kicad-sch <file.kicad_sch> [-o <out.kirch>] [--json]               Import native KiCad v7-v9 .kicad_sch to .kirch DSL
-  kirch mcp                                                                       Start Slim 5-tool MCP JSON-RPC 2.0 server
-  kirch bench  <file1.kirch> [file2.kirch ...]                                    Benchmark sim, routing, Gerber/GLB & binary size
-  kirch parts                                                                     List all 43 built-in IPC-7351 components
-  kirch --version                                                                 Print version",
+        "kirch v{} — Pure-Rust AI-Native Closed-Loop EDA Engine
+USAGE: kirch <cmd> <file.kirch> [options]
+  build|sim|route|eval|export  [-o <dir>] [--autofix] [--html] [--fab-zip] [--stitch-gnd <mm>] [--json]
+  panel <file> [--cols 2] [--rows 2] [--rail 5mm] [--vscore] [-o <dir>] [--fab-zip] [--json]
+  diff <old> <new> [--json]  |  inspect <file> [--json]  |  bom <file> [--qty 10] [--json]
+  import-footprint <file.kicad_mod> [--json]  |  import-kicad-sch <file.kicad_sch> [-o <out>] [--json]
+  mcp  |  bench [files...]  |  parts (44 built-in IPC-7351 footprints)  |  --version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -387,9 +376,10 @@ fn run() -> Result<(), String> {
                     .filter(|n| matches!(n.class, kirch::circuit::NetClass::DiffPair { .. }))
                     .count();
                 let pour_nets = circuit.nets.iter().filter(|n| n.is_pour).count();
-                println!("=== kirch inspect: {} ===", circuit.board.name);
+                let dfm = analyze_dfm(&circuit, None, 10);
                 println!(
-                    "Board: {:.1}x{:.1}mm | {}L {} | {:.2}mm εr={:.1} {:.1}oz | keepouts={}",
+                    "=== kirch inspect: {} ===\nBoard: {:.1}x{:.1}mm | {}L {} | {:.2}mm εr={:.1} {:.1}oz | keepouts={}\nStackup SI: Z0(ms)={:.1}Ω | Zdiff={:.1}Ω | w50={:.3}mm\nDesign: {} parts | {} nets (power={}, diff={}, pour={}) | sim: {} sources, {} analyses, {} asserts\nPhysical: mass={:.2}g (FR4={:.2}g, Cu={:.2}g, Parts={:.2}g) | CoG=({:.2}, {:.2})mm | {}\nICT Testability: {}/{} nets ({:.1}%) | TPs={} | Uncovered: {}\nSource: {} lines, {} bytes (~{} tokens) | Static ERC: {} errors, {} warnings",
+                    circuit.board.name,
                     circuit.board.width_mm,
                     circuit.board.height_mm,
                     circuit.board.layers,
@@ -397,14 +387,10 @@ fn run() -> Result<(), String> {
                     circuit.board.thickness_mm,
                     circuit.board.substrate_er,
                     circuit.board.copper_oz,
-                    circuit.board.keepouts.len()
-                );
-                println!(
-                    "Stackup SI: Z0(ms)={:.1}Ω | Zdiff={:.1}Ω | w50={:.3}mm",
-                    st.default_microstrip_z0_ohm, st.default_diff_z_ohm, st.recommended_50ohm_width_mm
-                );
-                println!(
-                    "Design: {} parts | {} nets (power={}, diff={}, pour={}) | sim: {} sources, {} analyses, {} asserts",
+                    circuit.board.keepouts.len(),
+                    st.default_microstrip_z0_ohm,
+                    st.default_diff_z_ohm,
+                    st.recommended_50ohm_width_mm,
                     circuit.parts.len(),
                     circuit.nets.len(),
                     pwr_nets,
@@ -412,21 +398,14 @@ fn run() -> Result<(), String> {
                     pour_nets,
                     circuit.sim.sources.len(),
                     circuit.sim.analyses.len(),
-                    circuit.sim.assertions.len()
-                );
-                let dfm = analyze_dfm(&circuit, None, 10);
-                println!(
-                    "Physical: mass={:.2}g (FR4={:.2}g, Cu={:.2}g, Parts={:.2}g) | CoG=({:.2}, {:.2})mm | {}",
+                    circuit.sim.assertions.len(),
                     dfm.physical.total_mass_g,
                     dfm.physical.fr4_mass_g,
                     dfm.physical.copper_mass_g,
                     dfm.physical.components_mass_g,
                     dfm.physical.cog_x_mm,
                     dfm.physical.cog_y_mm,
-                    dfm.process_tier
-                );
-                println!(
-                    "ICT Testability: {}/{} nets ({:.1}%) | TPs={} | Uncovered: {}",
+                    dfm.process_tier,
                     dfm.ict.covered_nets,
                     dfm.ict.total_nets,
                     dfm.ict.test_coverage_pct,
@@ -435,10 +414,7 @@ fn run() -> Result<(), String> {
                         "none".to_string()
                     } else {
                         dfm.ict.uncovered_nets.join(", ")
-                    }
-                );
-                println!(
-                    "Source: {} lines, {} bytes (~{} tokens) | Static ERC: {} errors, {} warnings",
+                    },
                     src.lines().count(),
                     src.len(),
                     (src.len() / 4).max(1),

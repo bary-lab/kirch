@@ -11,19 +11,19 @@ use kirch::check::{
     Severity, audit_ac_stability, autofix_high_current_net_widths, evaluate_hardware, run_drc,
     run_erc,
 };
-use kirch::dfm::analyze_dfm;
+use kirch::dfm::{analyze_dfm, compute_stencil_audit, ipc7525_area_ratio};
 use kirch::diff::{diff_circuits, format_diff_text};
 use kirch::dsl::parse_kirch;
 use kirch::export::{
     generate_spice_netlist, generate_touchstone_s2p, validate_excellon_syntax,
     validate_gerber_syntax, validate_ipc_d356_syntax,
 };
-use kirch::export_3d::validate_glb_syntax;
+use kirch::export_3d::{generate_pcb_glb_bytes, validate_glb_syntax};
 use kirch::json::Json;
 use kirch::kicad_sch::{import_kicad_sch_to_dsl, parse_kicad_sch};
 use kirch::pcb::{CopperLayer, TraceSegment, auto_place_pcb};
 use kirch::pcb_render::{generate_copper_pours, place_silkscreen_labels};
-use kirch::pipeline::{run_full_build, sim_to_json};
+use kirch::pipeline::{run_full_build, run_full_build_opts, sim_to_json};
 use kirch::router::route_pcb;
 use kirch::si::{ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c, microstrip_crosstalk_kb};
 use kirch::spice::run_all_simulations;
@@ -1786,4 +1786,205 @@ fn test_v259_smt_assembly_svg_pin1_refdes_and_double_sided_export() {
     assert!(wasm_bot.contains("BOTTOM SIDE (B.Fab, MIRRORED)") && wasm_bot.contains(">C1</text>"));
 
     let _ = fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn test_v2510_smt_paste_gerbers_fab_zip_and_ipc7525_dfm_paste_audit() {
+    // 1. Exact IPC-7525 stencil Area Ratio formula verification (0.12mm stencil, 5% linear shrink)
+    let ar_rect = ipc7525_area_ratio(0.25, 0.45, false, 0.12, 5.0);
+    let expected_rect = (0.2375 * 0.4275) / (2.0 * 0.12 * (0.2375 + 0.4275));
+    assert!((ar_rect - expected_rect).abs() < 1e-6 && ar_rect < 0.66);
+    let ar_circ = ipc7525_area_ratio(0.30, 0.30, true, 0.12, 5.0);
+    assert!((ar_circ - (0.285 / 0.48)).abs() < 1e-6 && ar_circ < 0.66);
+    assert!(ipc7525_area_ratio(0.80, 0.90, false, 0.12, 5.0) > 1.5); // Standard 0603 well above 0.66
+
+    // 2. Double-sided SMT + THT header + TestPoint board: F.Paste.gtp & B.Paste.gbp exclude THT & TP
+    let dsl = r#"
+        board "Double-Sided Paste Test" {
+            size: 48mm x 32mm
+            layers: 2
+        }
+        parts {
+            J1: header_1x2 @ (6mm, 16mm, 0deg)
+            U1: ldo_sot223 = AMS1117-3.3 @ (22mm, 15mm, 0deg)
+            R1: res_0805 = 1k @ (34mm, 12mm, 0deg)
+            TP1: tp_1mm @ (40mm, 12mm, 0deg)
+            C1: cap_0603 = 10uF @ (16mm, 22mm, 0deg, bottom)
+            R2: res_0603 = 10k @ (30mm, 22mm, 0deg) @bottom
+        }
+        nets {
+            VIN  { J1.1, U1.IN, C1.1 } @power(width=0.5mm)
+            V3V3 { U1.OUT, R1.1, R2.1, TP1.1 } @power(width=0.4mm)
+            GND  { J1.2, U1.GND, C1.2, R1.2, R2.2 } @pour
+        }
+        sim { supply VIN = dc(5V); op }
+    "#;
+    let tmp = std::env::temp_dir().join("kirch_v2510_paste_zip");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build_opts(dsl, None, &tmp, true, false, true).expect("build double-sided paste");
+    assert_eq!(out.eval.erc_errors(), 0, "ERC errors: {:?}", out.eval.erc);
+    assert_eq!(out.eval.drc_errors(), 0, "DRC errors: {:?}", out.eval.drc);
+    // Standard 0805/0603/SOT-223 board must have 0 DFM-PASTE warnings
+    assert!(
+        !out.eval.drc.iter().any(|d| d.code == "DFM-PASTE"),
+        "unexpected DFM-PASTE on standard parts: {:?}",
+        out.eval.drc
+    );
+
+    // Check F.Paste.gtp, B.Paste.gbp, B.SilkS.gbo exist and pass Gerber syntax check
+    let f_paste = out
+        .artifacts
+        .export
+        .gerber_files
+        .iter()
+        .find(|p| p.to_string_lossy().ends_with("F.Paste.gtp"))
+        .expect("F.Paste.gtp present");
+    let b_paste = out
+        .artifacts
+        .export
+        .gerber_files
+        .iter()
+        .find(|p| p.to_string_lossy().ends_with("B.Paste.gbp"))
+        .expect("B.Paste.gbp present");
+    let b_silk = out
+        .artifacts
+        .export
+        .gerber_files
+        .iter()
+        .find(|p| p.to_string_lossy().ends_with("B.SilkS.gbo"))
+        .expect("B.SilkS.gbo present");
+
+    let fp_txt = fs::read_to_string(f_paste).expect("read F.Paste.gtp");
+    let bp_txt = fs::read_to_string(b_paste).expect("read B.Paste.gbp");
+    let bs_txt = fs::read_to_string(b_silk).expect("read B.SilkS.gbo");
+    validate_gerber_syntax(&fp_txt).expect("valid F.Paste.gtp");
+    validate_gerber_syntax(&bp_txt).expect("valid B.Paste.gbp");
+    validate_gerber_syntax(&bs_txt).expect("valid B.SilkS.gbo");
+
+    // Top SMD non-TP pads: U1 (4 pads in SOT-223) + R1 (2 pads) = 6 flashes (strictly excluding J1 2 THT + TP1 1 pad)
+    let top_flashes = fp_txt.lines().filter(|l| l.ends_with("D03*")).count();
+    let bot_flashes = bp_txt.lines().filter(|l| l.ends_with("D03*")).count();
+    assert_eq!(top_flashes, 6, "F.Paste.gtp must exclude THT J1 and TestPoint TP1:\n{fp_txt}");
+    assert_eq!(bot_flashes, 4, "B.Paste.gbp must flash exactly C1(2)+R2(2)=4 bottom SMD pads:\n{bp_txt}");
+
+    // Verify fab_gerber.zip bundles both F.Paste.gtp and B.Paste.gbp
+    let zip_path = out.artifacts.fab_gerber_zip.as_ref().expect("fab_gerber.zip written");
+    let zip_bytes = fs::read(zip_path).expect("read zip");
+    let zip_entries = kirch::zip::validate_zip_archive(&zip_bytes).expect("valid zip");
+    assert!(zip_entries.iter().any(|(n, _)| n.ends_with("F.Paste.gtp")));
+    assert!(zip_entries.iter().any(|(n, _)| n.ends_with("B.Paste.gbp")));
+    assert!(zip_entries.iter().any(|(n, _)| n.ends_with("B.SilkS.gbo")));
+
+    // 3. Fine-pitch footprint (0.25 x 0.45 mm SMD pads -> AR = 0.636 < 0.66) triggers DFM-PASTE
+    let fp_mod = r#"(footprint "FinePitch_04mm" (version 20240108)
+      (pad "1" smd roundrect (at -0.6 0) (size 0.25 0.45) (layers "F.Cu" "F.Paste" "F.Mask"))
+      (pad "2" smd roundrect (at 0.6 0) (size 0.25 0.45) (layers "F.Cu" "F.Paste" "F.Mask"))
+    )"#;
+    let mod_file = tmp.join("fine_pitch.kicad_mod");
+    fs::write(&mod_file, fp_mod).expect("write fine_pitch.kicad_mod");
+    let fp_dsl = format!(
+        r#"
+        board "Fine Pitch Stencil Audit" {{ size: 35mm x 25mm }}
+        parts {{
+            U1: footprint("{}")
+            R1: res_0603 = 1k
+        }}
+        nets {{
+            VIN {{ U1.1, R1.1 }}
+            GND {{ U1.2, R1.2 }} @pour
+        }}
+        sim {{ supply VIN = dc(3.3V); op }}
+    "#,
+        mod_file.to_string_lossy().replace('\\', "/")
+    );
+    let c_fp = parse_kirch(&fp_dsl).expect("parse fine pitch");
+    let st_fp = compute_stencil_audit(&c_fp);
+    assert_eq!(st_fp.below_ipc7525_count, 2);
+    assert!(st_fp.min_area_ratio < 0.66);
+    let mut b_fp = auto_place_pcb(&c_fp, 0);
+    let ev_fp = evaluate_hardware(&c_fp, &mut b_fp, false);
+    assert!(
+        ev_fp.drc.iter().any(|d| d.code == "DFM-PASTE" && d.message.contains("0.10mm")),
+        "expected DFM-PASTE warning recommending 0.10mm stencil, got: {:?}",
+        ev_fp.drc
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v2510_double_sided_3d_glb_top_and_bottom_vertices() {
+    let parse_glb_y_extents = |glb: &[u8]| -> (f64, f64) {
+        validate_glb_syntax(glb).expect("valid glb");
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        let json_str = std::str::from_utf8(&glb[20..20 + json_len]).expect("utf8 glb json");
+        let j = Json::parse(json_str).expect("parse glb json");
+        let accessors = match j.get("accessors") {
+            Some(Json::Array(a)) => a,
+            other => panic!("expected accessors array, got {other:?}"),
+        };
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for acc in accessors {
+            if acc.get("type").and_then(Json::as_str) != Some("VEC3") {
+                continue;
+            }
+            if let Some(Json::Array(mn)) = acc.get("min")
+                && let Some(y) = mn.get(1).and_then(Json::as_f64)
+            {
+                min_y = min_y.min(y);
+            }
+            if let Some(Json::Array(mx)) = acc.get("max")
+                && let Some(y) = mx.get(1).and_then(Json::as_f64)
+            {
+                max_y = max_y.max(y);
+            }
+        }
+        (min_y, max_y)
+    };
+
+    // 1. Top-only board (1.6mm thick -> substrate spans [-0.0008m, +0.0008m])
+    let top_only_dsl = r#"
+        board "Top Only 3D" { size: 40mm x 26mm; thickness: 1.6mm }
+        parts {
+            U1: ldo_sot223 = AMS1117-3.3 @ (20mm, 13mm, 0deg)
+            R1: res_0805 = 1k @ (30mm, 13mm, 0deg)
+        }
+        nets {
+            VIN { U1.IN }
+            VOUT { U1.OUT, R1.1 }
+            GND { U1.GND, R1.2 } @pour
+        }
+        sim { supply VIN = dc(5V); op }
+    "#;
+    let c_top = parse_kirch(top_only_dsl).expect("parse top only");
+    let b_top = auto_place_pcb(&c_top, 0);
+    let glb_top = generate_pcb_glb_bytes(&c_top, &b_top);
+    let (top_min_y, top_max_y) = parse_glb_y_extents(&glb_top);
+    // Top LDO extrudes +1.7mm above +0.8mm => max_y > +0.0020m, no bottom components => min_y >= -0.00095m
+    assert!(top_max_y > 0.0020, "expected top 3D package max_y > 2.0mm, got {top_max_y}");
+    assert!(top_min_y > -0.0010, "top-only board should not extrude below -1.0mm, got {top_min_y}");
+
+    // 2. Double-sided board with `@bottom` LDO + resistor extrudes cleanly into BOTH +Y and -Y!
+    let ds_dsl = r#"
+        board "Double Sided 3D" { size: 40mm x 26mm; thickness: 1.6mm }
+        parts {
+            U1: ldo_sot223 = AMS1117-3.3 @ (15mm, 13mm, 0deg)
+            U2: ldo_sot223 = AMS1117-3.3 @ (25mm, 13mm, 0deg, bottom)
+            R1: res_0805 = 1k @ (33mm, 13mm, 0deg) @bottom
+        }
+        nets {
+            VIN { U1.IN, U2.IN }
+            VOUT { U1.OUT, U2.OUT, R1.1 }
+            GND { U1.GND, U2.GND, R1.2 } @pour
+        }
+        sim { supply VIN = dc(5V); op }
+    "#;
+    let c_ds = parse_kirch(ds_dsl).expect("parse double sided");
+    let b_ds = auto_place_pcb(&c_ds, 0);
+    let glb_ds = generate_pcb_glb_bytes(&c_ds, &b_ds);
+    let (ds_min_y, ds_max_y) = parse_glb_y_extents(&glb_ds);
+    // Both top (+Y > +2.0mm) AND bottom (-Y < -2.0mm) 3D component vertices present!
+    assert!(ds_max_y > 0.0020, "expected top component vertices y > +2.0mm, got {ds_max_y}");
+    assert!(ds_min_y < -0.0020, "expected @bottom component vertices y < -2.0mm, got {ds_min_y}");
 }
