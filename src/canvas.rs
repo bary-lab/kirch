@@ -53,7 +53,7 @@ impl Canvas {
         Self { width, height, data }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn blend_pixel(&mut self, x: i32, y: i32, color: Color, coverage: f32) {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
@@ -67,17 +67,20 @@ impl Canvas {
             return;
         }
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let Some(px) = self.data.get_mut(idx..idx + 4) else {
+            return;
+        };
         if sa >= 0.999 {
-            self.data[idx] = color.r;
-            self.data[idx + 1] = color.g;
-            self.data[idx + 2] = color.b;
-            self.data[idx + 3] = 255;
+            px[0] = color.r;
+            px[1] = color.g;
+            px[2] = color.b;
+            px[3] = 255;
         } else {
             let inv = 1.0 - sa;
-            self.data[idx] = (color.r as f32 * sa + self.data[idx] as f32 * inv + 0.5) as u8;
-            self.data[idx + 1] = (color.g as f32 * sa + self.data[idx + 1] as f32 * inv + 0.5) as u8;
-            self.data[idx + 2] = (color.b as f32 * sa + self.data[idx + 2] as f32 * inv + 0.5) as u8;
-            self.data[idx + 3] = 255;
+            px[0] = (color.r as f32 * sa + px[0] as f32 * inv + 0.5) as u8;
+            px[1] = (color.g as f32 * sa + px[1] as f32 * inv + 0.5) as u8;
+            px[2] = (color.b as f32 * sa + px[2] as f32 * inv + 0.5) as u8;
+            px[3] = 255;
         }
     }
 

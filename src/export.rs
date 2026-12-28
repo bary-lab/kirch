@@ -93,7 +93,7 @@ impl ApertureTable {
     }
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) fn mm_to_gerber_coord(v_mm: f64) -> i64 {
     (v_mm * 1_000_000.0).round() as i64
 }
@@ -1047,11 +1047,18 @@ pub fn generate_kicad_sch(circuit: &Circuit, sch: &SchematicLayout) -> String {
     s
 }
 
+#[inline(never)]
+fn sanitize_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        out.push(if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' });
+    }
+    out
+}
+
+#[inline(never)]
 fn spice_card_name(prefix: char, raw: &str) -> String {
-    let clean: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-        .collect();
+    let clean = sanitize_ident(raw);
     if clean.starts_with(|c: char| c.eq_ignore_ascii_case(&prefix)) {
         clean
     } else {
@@ -1059,30 +1066,28 @@ fn spice_card_name(prefix: char, raw: &str) -> String {
     }
 }
 
+#[inline(never)]
 fn spice_node_name(circuit: &Circuit, net_idx: usize) -> String {
     let net = &circuit.nets[net_idx];
     if net.is_ground {
         "0".to_string()
     } else {
-        net.name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-            .collect()
+        sanitize_ident(&net.name)
     }
 }
 
+#[inline(never)]
 fn spice_net_lookup(circuit: &Circuit, name: &str) -> String {
     if let Some((idx, _)) = circuit.find_net(name) {
         spice_node_name(circuit, idx)
     } else if matches!(name.to_ascii_uppercase().as_str(), "GND" | "VSS" | "AGND" | "DGND" | "0") {
         "0".to_string()
     } else {
-        name.chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-            .collect()
+        sanitize_ident(name)
     }
 }
 
+#[inline(never)]
 fn fmt_spice_num(v: f64) -> String {
     if v == 0.0 {
         return "0".to_string();
@@ -1553,51 +1558,6 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
                     fmt_spice_num(*step_c)
                 );
             }
-            AnalysisSpec::ParamSweep { target, start, stop, points, .. } => {
-                let _ = writeln!(
-                    s,
-                    "* param_sweep {target} {}..{} ({points} pts)",
-                    fmt_spice_num(*start),
-                    fmt_spice_num(*stop)
-                );
-            }
-            AnalysisSpec::MonteCarlo { runs, .. } => {
-                let _ = writeln!(s, "* monte_carlo runs={runs}");
-            }
-            AnalysisSpec::Fft { probes, points } => {
-                let _ = writeln!(s, "* fft pts={points} probes={}", probes.join(","));
-            }
-            AnalysisSpec::SParam { f_start, f_stop, points, z0_ohm, port1_net, port2_net } => {
-                let _ = writeln!(
-                    s,
-                    "* sparam {}..{} pts={points} z0={} port1={port1_net} port2={port2_net}",
-                    fmt_spice_num(*f_start),
-                    fmt_spice_num(*f_stop),
-                    fmt_spice_num(*z0_ohm)
-                );
-            }
-            AnalysisSpec::WorstCaseCorner { t_min_c, t_max_c, tol_override, .. } => {
-                let tol = tol_override.unwrap_or(0.05) * 100.0;
-                let _ = writeln!(s, "* worst-case corner temp={t_min_c:.1}C..{t_max_c:.1}C tol={tol:.2}%");
-            }
-            AnalysisSpec::Stability { min_pm_deg, min_gm_db, .. } => {
-                let _ = writeln!(s, "* stability audit min_pm={min_pm_deg:.1}deg min_gm={min_gm_db:.1}dB");
-            }
-            AnalysisSpec::Pdn { rail_net, z_target_ohm, f_start, f_stop, points } => {
-                let _ = writeln!(
-                    s,
-                    "* pdn rail={rail_net} z_target={z_target_ohm:.4}ohm {}..{} pts={points}",
-                    fmt_spice_num(*f_start),
-                    fmt_spice_num(*f_stop)
-                );
-            }
-            AnalysisSpec::Impedance { is_input, node_net, f_start, f_stop, .. } => {
-                let kind = if *is_input { "zin" } else { "zout" };
-                let _ = writeln!(s, "* {kind} node={node_net} {}..{}", fmt_spice_num(*f_start), fmt_spice_num(*f_stop));
-            }
-            AnalysisSpec::Psrr { supply_net, output_net, min_db, .. } => {
-                let _ = writeln!(s, "* psrr {supply_net}->{output_net} min_db={min_db:.1}");
-            }
             AnalysisSpec::Sensitivity { output_net } => {
                 let out_n = spice_net_lookup(circuit, output_net);
                 let _ = writeln!(s, ".SENS V({out_n})");
@@ -1607,20 +1567,27 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
                 let src_n = spice_card_name('V', input_source);
                 let _ = writeln!(s, ".TF V({out_n}) {src_n}");
             }
-            AnalysisSpec::Efficiency { input_source, load_part, min_eff_pct, .. } => {
-                let _ = writeln!(s, "* efficiency input={input_source} load={load_part} min_eff={min_eff_pct:.1}%");
-            }
-            AnalysisSpec::Eye { input_source, output_net, bitrate_bps, bits, .. } => {
-                let _ = writeln!(s, "* eye input={input_source} output={output_net} bitrate={bitrate_bps:.0} bits={bits}");
-            }
-            AnalysisSpec::Inrush { source_name, max_i_a, .. } => {
-                let _ = writeln!(s, "* inrush source={source_name} max_i={max_i_a:.3}A");
-            }
-            AnalysisSpec::PowerQuality { source_name, freq_hz, min_pf, max_thd_pct } => {
-                let _ = writeln!(s, "* power_quality source={source_name} freq={freq_hz:.1}Hz min_pf={min_pf:.2} max_thd={max_thd_pct:.1}%");
-            }
-            AnalysisSpec::ElectroThermal { max_iter, tol_c, runaway_c } => {
-                let _ = writeln!(s, "* electro_thermal max_iter={max_iter} tol={tol_c:.2}C runaway={runaway_c:.1}C");
+            other => {
+                let tag = match other {
+                    AnalysisSpec::ParamSweep { .. } => "param_sweep",
+                    AnalysisSpec::MonteCarlo { .. } => "monte_carlo",
+                    AnalysisSpec::Fft { .. } => "fft",
+                    AnalysisSpec::SParam { .. } => "sparam",
+                    AnalysisSpec::WorstCaseCorner { .. } => "corner",
+                    AnalysisSpec::Stability { .. } => "stability",
+                    AnalysisSpec::Pdn { .. } => "pdn",
+                    AnalysisSpec::Impedance { .. } => "impedance",
+                    AnalysisSpec::Psrr { .. } => "psrr",
+                    AnalysisSpec::Efficiency { .. } => "efficiency",
+                    AnalysisSpec::Eye { .. } => "eye",
+                    AnalysisSpec::Inrush { .. } => "inrush",
+                    AnalysisSpec::PowerQuality { .. } => "power_quality",
+                    AnalysisSpec::ElectroThermal { .. } => "electro_thermal",
+                    _ => "analysis",
+                };
+                s.push_str("* kirch ");
+                s.push_str(tag);
+                s.push('\n');
             }
         }
     }
@@ -1794,6 +1761,16 @@ pub fn validate_ipc_d356_syntax(content: &str) -> Result<usize, String> {
 }
 
 #[inline(never)]
+fn svg_rect(s: &mut String, cls: &str, x: f64, y: f64, w: f64, h: f64) {
+    let _ = writeln!(s, r##"<rect class="{cls}" x="{x:.2}" y="{y:.2}" width="{w:.2}" height="{h:.2}"/>"##);
+}
+
+#[inline(never)]
+fn svg_circle(s: &mut String, cls: &str, cx: f64, cy: f64, r: f64) {
+    let _ = write!(s, r##"<circle class="{cls}" cx="{cx:.2}" cy="{cy:.2}" r="{r:.2}"/>"##);
+}
+
+#[inline(never)]
 fn svg_cross(s: &mut String, cls: &str, cx: f64, cy: f64, r: f64) {
     let _ = write!(
         s,
@@ -1880,12 +1857,7 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
     for co in &circuit.board.cutouts {
         let rx0 = map_x(co.rect.min_x).min(map_x(co.rect.max_x));
         let ry0 = map_y(co.rect.min_y);
-        let _ = writeln!(
-            s,
-            r##"<rect class="cutout" x="{rx0:.2}" y="{ry0:.2}" width="{:.2}" height="{:.2}"/>"##,
-            co.rect.width(),
-            co.rect.height()
-        );
+        svg_rect(&mut s, "cutout", rx0, ry0, co.rect.width(), co.rect.height());
     }
     let dim_y = pad_t - 3.0;
     let _ = writeln!(
@@ -1911,10 +1883,9 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
     for (fx, fy) in [(fm, fm), (bw - fm, fm), (fm, bh - fm)] {
         let cx = map_x(fx);
         let cy = map_y(fy);
-        let _ = write!(
-            s,
-            r##"<g class="fiducial"><circle class="fid-r" cx="{cx:.2}" cy="{cy:.2}" r="1.0"/><circle class="fid" cx="{cx:.2}" cy="{cy:.2}" r="0.45"/>"##
-        );
+        s.push_str(r##"<g class="fiducial">"##);
+        svg_circle(&mut s, "fid-r", cx, cy, 1.0);
+        svg_circle(&mut s, "fid", cx, cy, 0.45);
         svg_cross(&mut s, "fid-r", cx, cy, 1.35);
         s.push_str("</g>\n");
     }
@@ -1925,10 +1896,8 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
             let cx = map_x(pad.x);
             let cy = map_y(pad.y);
             let r = (d * 0.5).max(0.25);
-            let _ = write!(
-                s,
-                r##"<g class="drill-hole"><circle class="hole" cx="{cx:.2}" cy="{cy:.2}" r="{r:.2}"/>"##
-            );
+            s.push_str(r##"<g class="drill-hole">"##);
+            svg_circle(&mut s, "hole", cx, cy, r);
             svg_cross(&mut s, "dim", cx, cy, r + 0.3);
             s.push_str("</g>\n");
         }
@@ -1937,11 +1906,11 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
         let cx = map_x(mh.x_mm);
         let cy = map_y(mh.y_mm);
         let dr = (mh.drill_mm * 0.5).max(0.3);
-        let _ = write!(s, r##"<g class="mounting-hole">"##);
+        s.push_str(r##"<g class="mounting-hole">"##);
         if let Some(pad_d) = mh.pad_mm {
-            let _ = write!(s, r##"<circle class="fid-r" cx="{cx:.2}" cy="{cy:.2}" r="{:.2}"/>"##, pad_d * 0.5);
+            svg_circle(&mut s, "fid-r", cx, cy, pad_d * 0.5);
         }
-        let _ = write!(s, r##"<circle class="hole" cx="{cx:.2}" cy="{cy:.2}" r="{dr:.2}"/>"##);
+        svg_circle(&mut s, "hole", cx, cy, dr);
         svg_cross(&mut s, "dim", cx, cy, mh.pad_mm.unwrap_or(mh.drill_mm) * 0.5 + 0.4);
         s.push_str("</g>\n");
     }
@@ -1961,12 +1930,7 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
 
         let cx0 = map_x(if bottom_side { cy_r.max_x } else { cy_r.min_x });
         let cy0 = map_y(cy_r.min_y);
-        let _ = writeln!(
-            s,
-            r##"<rect class="cy" x="{cx0:.2}" y="{cy0:.2}" width="{:.2}" height="{:.2}"/>"##,
-            cy_r.width(),
-            cy_r.height()
-        );
+        svg_rect(&mut s, "cy", cx0, cy0, cy_r.width(), cy_r.height());
 
         // Locate physical Pin-1 position on this side
         let (p1x, p1y) = if let Some(pin0) = part.spec.pins.first() {
@@ -1997,20 +1961,15 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
             }
             s.push_str("\"/>\n");
         } else {
-            let _ = writeln!(
-                s,
-                r##"<rect class="body" x="{x0:.2}" y="{y0:.2}" width="{w:.2}" height="{h:.2}"/>"##
-            );
+            svg_rect(&mut s, "body", x0, y0, w, h);
         }
 
         // Pin-1 polarity dot
         let dot_r = (w.min(h) * 0.14).clamp(0.18, 0.42);
         let dx = p1x.clamp(x0 + dot_r + 0.1, x0 + w - dot_r - 0.1);
         let dy = p1y.clamp(y0 + dot_r + 0.1, y0 + h - dot_r - 0.1);
-        let _ = writeln!(
-            s,
-            r##"<circle class="pin1-dot" cx="{dx:.2}" cy="{dy:.2}" r="{dot_r:.2}"/>"##
-        );
+        svg_circle(&mut s, "pin1-dot", dx, dy, dot_r);
+        s.push('\n');
 
         // Auto-centered & auto-rotated RefDes label
         let bx = x0 + w * 0.5;
@@ -2061,6 +2020,11 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
 }
 
 #[inline(never)]
+fn dxf_circle(s: &mut String, layer: &str, cx: f64, cy: f64, r: f64) {
+    let _ = write!(s, "0\nCIRCLE\n8\n{layer}\n10\n{cx:.4}\n20\n{cy:.4}\n40\n{r:.4}\n");
+}
+
+#[inline(never)]
 fn dxf_line(s: &mut String, layer: &str, x0: f64, y0: f64, x1: f64, y1: f64) {
     let _ = write!(
         s,
@@ -2108,19 +2072,9 @@ pub fn generate_board_dxf(circuit: &Circuit, board: &PcbBoard) -> String {
 
     for mh in &board.mounting_holes {
         let cy = h - mh.y_mm;
-        let _ = write!(
-            s,
-            "0\nCIRCLE\n8\nMOUNTING_HOLES\n10\n{:.4}\n20\n{cy:.4}\n40\n{:.4}\n",
-            mh.x_mm,
-            mh.drill_mm * 0.5
-        );
+        dxf_circle(&mut s, "MOUNTING_HOLES", mh.x_mm, cy, mh.drill_mm * 0.5);
         if let Some(pad_d) = mh.pad_mm {
-            let _ = write!(
-                s,
-                "0\nCIRCLE\n8\nMOUNTING_PADS\n10\n{:.4}\n20\n{cy:.4}\n40\n{:.4}\n",
-                mh.x_mm,
-                pad_d * 0.5
-            );
+            dxf_circle(&mut s, "MOUNTING_PADS", mh.x_mm, cy, pad_d * 0.5);
         }
     }
 

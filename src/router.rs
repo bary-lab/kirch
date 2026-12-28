@@ -504,6 +504,56 @@ pub fn place_thermal_vias(
     added
 }
 
+/// Place DRC-safe accompanying GND return vias within `1.0..2.2 mm` of any high-speed signal via
+/// that lacks a nearby GND return via (`> max_dist_mm`). Strictly checks `is_gnd_via_spot_safe` (0 DRC).
+#[inline(never)]
+pub fn place_return_gnd_vias(circuit: &Circuit, board: &mut PcbBoard, max_dist_mm: f64) -> usize {
+    let Some(gnd_idx) = circuit.ground_net_idx() else {
+        return 0;
+    };
+    let rules = &circuit.board.rules;
+    let via_drill = rules.via_drill_mm.min(0.30);
+    let via_size = rules.via_size_mm.max(via_drill + 0.28).min(0.62);
+    let vr = via_size * 0.5;
+    let clr = rules.clearance_mm + 0.06;
+    let min_sep = via_size + clr;
+
+    let targets: Vec<(f64, f64)> = crate::si::analyze_return_vias(circuit, board)
+        .into_iter()
+        .filter(|rv| rv.nearest_gnd_via_mm > max_dist_mm)
+        .map(|rv| (rv.x_mm, rv.y_mm))
+        .collect();
+
+    let mut added = 0usize;
+    for (sx, sy) in targets {
+        // Re-check if an already-placed return via now covers this signal via
+        let already = board.vias.iter().any(|v| {
+            v.net_idx == gnd_idx && (v.x - sx).hypot(v.y - sy) <= max_dist_mm
+        });
+        if already {
+            continue;
+        }
+        'search: for &r in &[1.15_f64, 1.45, 1.75, 2.05, 2.25] {
+            for k in 0..12 {
+                let ang = (k as f64) * (std::f64::consts::TAU / 12.0);
+                let vp = Point::new(sx + r * ang.cos(), sy + r * ang.sin());
+                if is_gnd_via_spot_safe(circuit, board, gnd_idx, vp, vr, clr, min_sep) {
+                    board.vias.push(Via {
+                        net_idx: gnd_idx,
+                        x: vp.x,
+                        y: vp.y,
+                        drill: via_drill,
+                        size: via_size,
+                    });
+                    added += 1;
+                    break 'search;
+                }
+            }
+        }
+    }
+    added
+}
+
 /// Place DRC-safe GND stitching vias on a perimeter + interior grid when `board.stitch_gnd_mm` is set.
 /// Every candidate via is strictly checked against board edge clearance, keepouts, all pads,
 /// foreign-net traces, and existing vias, guaranteeing 0 DRC violations.

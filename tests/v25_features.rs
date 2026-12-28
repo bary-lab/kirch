@@ -5818,3 +5818,158 @@ fn test_v2531_via_impedance_johnson_bogatin_exact_si_via_and_examples_clean() {
         );
     }
 }
+
+#[test]
+fn test_v2532_inductor_saturation_rl_step_exact_and_sim_isat() {
+    // RL step charging: V=10V, R=2Ohm, L=100uH -> tau=50us, I_final = 5.00A
+    let make_rl = |i_sat: &str| {
+        format!(
+            r#"
+        board "RL Inductor Saturation" {{ size: 36mm x 24mm }}
+        parts {{
+            R1: res_1206 = 2
+            L1: ind_0805 = 100u i_sat={i_sat}
+        }}
+        nets {{
+            VIN {{ R1.1 }}
+            SW  {{ R1.2, L1.1 }}
+            GND {{ L1.2 }} @pour
+        }}
+        sim {{
+            supply VIN = dc(10V)
+            op
+            tran 0s..400us step 2us uic probe(SW)
+        }}
+        "#
+        )
+    };
+
+    // 1. i_sat = 4A -> I_peak = 5.00A (< 1% err) -> 125% -> SIM-ISAT Error
+    let dsl_err = make_rl("4A");
+    let c_err = parse_kirch(&dsl_err).expect("parse rl err");
+    let sim_err = run_all_simulations(&c_err).expect("sim rl err");
+    assert_eq!(sim_err.inductor_saturation.len(), 1);
+    let ind = &sim_err.inductor_saturation[0];
+    assert_eq!(ind.designator, "L1");
+    assert!(
+        ((ind.i_peak_a - 5.0) / 5.0).abs() < 0.01,
+        "RL step I_peak={:.4}A vs exact 5.000A",
+        ind.i_peak_a
+    );
+    assert!(ind.i_ripple_a > 4.9, "expected ripple >4.9A from 0->5A step, got {:.3}A", ind.i_ripple_a);
+    assert!(ind.sat_pct > 120.0 && ind.status == "error");
+
+    let mut b_err = auto_place_pcb(&c_err, 0);
+    let mut ev_err = evaluate_hardware(&c_err, &mut b_err, false);
+    kirch::check::refresh_derating_with_sim(&c_err, &sim_err, &mut ev_err);
+    assert!(
+        ev_err.thermal.iter().any(|d| d.code == "SIM-ISAT" && d.severity == Severity::Error),
+        "expected SIM-ISAT Error, got: {:?}",
+        ev_err.thermal
+    );
+    assert!(ev_err.derating.items.iter().any(|it| it.metric == "i_sat_a" && it.status == "error"));
+
+    // Verify WASM JSON exposes `simulation.inductor_saturation`
+    let j = Json::parse(&compile_and_simulate_json(&dsl_err).expect("wasm sim")).expect("json");
+    assert!(matches!(
+        j.get("simulation").and_then(|s| s.get("inductor_saturation")),
+        Some(Json::Array(a)) if a.len() == 1
+    ));
+
+    // 2. i_sat = 5.5A -> ~90.9% -> SIM-ISAT Warning
+    let c_warn = parse_kirch(&make_rl("5.5A")).expect("parse rl warn");
+    let sim_warn = run_all_simulations(&c_warn).expect("sim rl warn");
+    let dw = kirch::check::audit_inductor_saturation(&sim_warn);
+    assert!(dw.iter().any(|d| d.code == "SIM-ISAT" && d.severity == Severity::Warning));
+
+    // 3. i_sat = 8A -> ~62.5% -> 0 SIM-ISAT
+    let c_ok = parse_kirch(&make_rl("8A")).expect("parse rl ok");
+    let sim_ok = run_all_simulations(&c_ok).expect("sim rl ok");
+    assert_eq!(sim_ok.inductor_saturation[0].status, "pass");
+    assert!(kirch::check::audit_inductor_saturation(&sim_ok).is_empty());
+}
+
+#[test]
+fn test_v2532_return_gnd_via_si_retvia_autofix_zero_drc_and_examples_clean() {
+    let dsl = r#"
+        board "HS Return Via Test" {
+            size: 44mm x 28mm
+            layers: 4
+            rules { clearance: 0.20mm; trace: 0.25mm }
+        }
+        parts {
+            R1: res_0603 = 50 @ (8mm, 14mm, 0deg)
+            R2: res_0603 = 50 @ (36mm, 14mm, 0deg)
+        }
+        nets {
+            RF_SIG { R1.1, R2.1 } @impedance(50ohm)
+            GND    { R1.2, R2.2 } @pour
+        }
+    "#;
+    let c = parse_kirch(dsl).expect("parse retvia");
+    let rf_idx = c.nets.iter().position(|n| n.name == "RF_SIG").expect("RF_SIG");
+
+    // 1. Without --autofix: isolated high-speed via at (22, 14) triggers SI-RETVIA
+    let mut b = auto_place_pcb(&c, 0);
+    b.vias.push(kirch::pcb::Via {
+        net_idx: rf_idx,
+        x: 22.0,
+        y: 14.0,
+        size: 0.60,
+        drill: 0.30,
+    });
+    let ev = evaluate_hardware(&c, &mut b, false);
+    assert_eq!(ev.si.return_vias.len(), 1);
+    assert!(ev.si.return_vias[0].exceeds_limit);
+    assert!(ev.si.return_vias[0].nearest_gnd_via_mm > 2.5);
+    assert!(
+        ev.si_diags.iter().any(|d| d.code == "SI-RETVIA"),
+        "expected SI-RETVIA warning, got: {:?}",
+        ev.si_diags
+    );
+    let si_j = kirch::pipeline::si_to_json(&ev.si);
+    assert!(matches!(si_j.get("return_vias"), Some(Json::Array(a)) if a.len() == 1));
+
+    // 2. With --autofix: automatically places DRC-safe GND return via within 2.5mm -> 0 SI-RETVIA & 0 DRC!
+    let mut b_fix = auto_place_pcb(&c, 0);
+    b_fix.vias.push(kirch::pcb::Via {
+        net_idx: rf_idx,
+        x: 22.0,
+        y: 14.0,
+        size: 0.60,
+        drill: 0.30,
+    });
+    let ev_fix = evaluate_hardware(&c, &mut b_fix, true);
+    assert_eq!(ev_fix.si.return_vias.len(), 1);
+    assert!(
+        !ev_fix.si.return_vias[0].exceeds_limit && ev_fix.si.return_vias[0].nearest_gnd_via_mm <= 2.5,
+        "autofix must place GND return via within 2.5mm, got {:.2}mm",
+        ev_fix.si.return_vias[0].nearest_gnd_via_mm
+    );
+    assert!(!ev_fix.si_diags.iter().any(|d| d.code == "SI-RETVIA"));
+    assert_eq!(ev_fix.drc_errors(), 0, "autofix return GND via must have 0 DRC errors: {:?}", ev_fix.drc);
+
+    // 3. Zero SI-RETVIA / SIM-ISAT false alarms across all 5 built-in example boards
+    for ex in [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ] {
+        let src = fs::read_to_string(ex).expect("read example");
+        let ce = parse_kirch(&src).expect("parse example");
+        let sim_e = run_all_simulations(&ce).expect("sim example");
+        assert!(kirch::check::audit_inductor_saturation(&sim_e).is_empty(), "SIM-ISAT false alarm on {ex}");
+        let mut be = auto_place_pcb(&ce, 0);
+        route_pcb(&ce, &mut be, 8);
+        generate_copper_pours(&ce, &mut be);
+        place_silkscreen_labels(&ce, &mut be);
+        let ev_e = evaluate_hardware(&ce, &mut be, false);
+        assert!(
+            !ev_e.si_diags.iter().any(|d| d.code == "SI-RETVIA"),
+            "unexpected SI-RETVIA false alarm on {ex}: {:?}",
+            ev_e.si_diags
+        );
+    }
+}

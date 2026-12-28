@@ -1091,60 +1091,71 @@ pub fn evaluate_hardware(
     for pr in &si.post_route_si {
         if pr.exceeds_limit {
             push_diag(&mut si_diags, "SI-RING", Severity::Warning, format!(
-                "Post-route SI ringing on '{}' (L={:.2}mm, Z0={:.1}Ω, Td={:.1}ps): overshoot {:.1}% > {:.1}% — add ~{:.0}Ω series source termination",
+                "SI ringing '{}' L={:.1}mm Z0={:.1}Ω Td={:.0}ps OS={:.1}%>{:.1}% (add ~{:.0}Ω Rs)",
                 pr.net_name, pr.length_mm, pr.z0_ohm, pr.td_ps, pr.overshoot_pct, pr.max_overshoot_pct, pr.recommended_series_r_ohm
             ));
         }
     }
     for bs in &si.bus_skew {
         if bs.exceeds_tol {
-            let worst = bs
-                .members
-                .iter()
-                .max_by(|a, b| a.add_length_mm.partial_cmp(&b.add_length_mm).unwrap_or(std::cmp::Ordering::Equal));
-            let hint = worst
-                .map(|m| format!("; shortest '{}' needs +{:.2}mm", m.net_name, m.add_length_mm))
-                .unwrap_or_default();
             push_diag(&mut si_diags, "SI-SKEW", Severity::Warning, format!(
-                "Bus length-match skew in '{}' ({:.2}mm / {:.1}ps > tol {:.2}mm){hint}",
+                "Bus skew '{}' {:.2}mm/{:.0}ps > tol {:.2}mm",
                 bs.group_name, bs.skew_mm, bs.skew_ps, bs.tol_mm
             ));
         }
     }
     for st in &si.stubs {
         if st.exceeds_limit {
-            let fix = if st.kind == "via_stub" {
-                "use backdrill or route on outer layers"
-            } else {
-                "trim stub or use daisy-chain routing"
-            };
+            let fix = if st.kind == "via_stub" { " (backdrill)" } else { "" };
             push_diag(&mut si_diags, "SI-STUB", Severity::Warning, format!(
-                "High-speed {} on '{}' ({}, L={:.2}mm, f_null={:.2}GHz at ({:.1},{:.1})mm) — {fix}",
-                st.kind, st.net_name, st.layer, st.length_mm, st.f_null_ghz, st.x_mm, st.y_mm
+                "{} '{}' ({}, L={:.2}mm, f_null={:.2}GHz){fix}",
+                st.kind, st.net_name, st.layer, st.length_mm, st.f_null_ghz
             ));
         }
     }
     for rp in &si.return_path {
         if rp.exceeds_limit {
             push_diag(&mut si_diags, "SI-RET", Severity::Warning, format!(
-                "Return-path split ({}) under '{}' on {} (cross={:.2}mm, detour={:.2}mm, ΔL≈{:.2}nH at ({:.1},{:.1})mm) — reroute around void or add stitching cap",
-                rp.cause, rp.net_name, rp.layer, rp.cross_mm, rp.detour_mm, rp.delta_l_nh, rp.x_mm, rp.y_mm
+                "Return split ({}) '{}' on {} cross={:.2}mm ΔL≈{:.2}nH",
+                rp.cause, rp.net_name, rp.layer, rp.cross_mm, rp.delta_l_nh
             ));
         }
     }
     for dc in &si.diff_coupling {
         if dc.exceeds_limit {
             push_diag(&mut si_diags, "SI-DIFF", Severity::Warning, format!(
-                "Diff pair '{}' ({}/{}) tight-coupling {:.1}% (<70%) or uncoupled run {:.2}mm (>5.0mm, target gap {:.2}mm) — keep traces closely coupled",
-                dc.pair_name, dc.net_p, dc.net_n, dc.coupled_pct, dc.max_uncoupled_mm, dc.target_gap_mm
+                "Diff '{}' coupling {:.1}% / uncoupled {:.2}mm (gap {:.2}mm)",
+                dc.pair_name, dc.coupled_pct, dc.max_uncoupled_mm, dc.target_gap_mm
             ));
         }
     }
     for vi in &si.via_impedance {
         if vi.exceeds_limit {
             push_diag(&mut si_diags, "SI-VIA", Severity::Warning, format!(
-                "High-speed via impedance mismatch on '{}' at ({:.1},{:.1})mm: Z_via={:.1}Ω vs {:.1}Ω ({:.1}% > 35%, |Γ|={:.2}, L={:.2}nH, C={:.2}pF) — optimize pad/antipad dimensions",
-                vi.net_name, vi.x_mm, vi.y_mm, vi.z_via_ohm, vi.target_z0_ohm, vi.mismatch_pct, vi.gamma_mag, vi.l_via_nh, vi.c_via_pf
+                "Via Z mismatch '{}' ({:.1},{:.1}): {:.1}Ω vs {:.1}Ω ({:.1}%, |Γ|={:.2})",
+                vi.net_name, vi.x_mm, vi.y_mm, vi.z_via_ohm, vi.target_z0_ohm, vi.mismatch_pct, vi.gamma_mag
+            ));
+        }
+    }
+
+    if autofix && si.return_vias.iter().any(|rv| rv.exceeds_limit) {
+        let added = crate::router::place_return_gnd_vias(circuit, board, 2.5);
+        if added > 0 {
+            generate_copper_pours(circuit, board);
+            si.return_vias = crate::si::analyze_return_vias(circuit, board);
+            drc = run_drc(circuit, board);
+            if !op_voltages.is_empty() {
+                drc.extend(run_hv_clearance_drc(circuit, board, &op_voltages));
+            }
+            autofix_attempts += 1;
+            autofix_applied.push(format!("SI autofix: +{added} GND return via(s)"));
+        }
+    }
+    for rv in &si.return_vias {
+        if rv.exceeds_limit {
+            push_diag(&mut si_diags, "SI-RETVIA", Severity::Warning, format!(
+                "Via '{}' ({:.1},{:.1}) nearest GND via {:.2}mm > 2.5mm",
+                rv.net_name, rv.x_mm, rv.y_mm, rv.nearest_gnd_via_mm
             ));
         }
     }
@@ -1153,19 +1164,16 @@ pub fn evaluate_hardware(
     let st_audit = crate::dfm::compute_stencil_audit(circuit);
     if st_audit.below_ipc7525_count > 0 {
         push_diag(&mut drc, "DFM-PASTE", Severity::Warning, format!(
-                "IPC-7525 stencil area ratio < 0.66 on {} SMD pad(s) (worst {}: AR={:.3} at {:.2}mm stencil) — consider 0.10mm laser stencil",
-                st_audit.below_ipc7525_count,
-                st_audit.worst_pad_ref,
-                st_audit.min_area_ratio,
-                st_audit.stencil_thickness_mm
-            ));
+            "IPC-7525 AR<0.66 on {} pad(s) ({} AR={:.3}, use 0.10mm)",
+            st_audit.below_ipc7525_count, st_audit.worst_pad_ref, st_audit.min_area_ratio
+        ));
     }
 
     // Top vs Bottom copper balance warpage audit (`DFM-CU` when |F.Cu% - B.Cu%| > 20%)
     let cu_bal = crate::dfm::compute_copper_balance(board);
     if cu_bal.exceeds_limit {
         push_diag(&mut drc, "DFM-CU", Severity::Warning, format!(
-            "Copper balance asymmetry |F.Cu {:.1}% - B.Cu {:.1}%| = {:.1}% > 20% — balance copper pours to prevent reflow warpage",
+            "Copper imbalance |{:.1}%-{:.1}%|={:.1}% > 20%",
             cu_bal.top_copper_pct, cu_bal.bottom_copper_pct, cu_bal.imbalance_pct
         ));
     }
@@ -1494,15 +1502,52 @@ pub fn audit_component_derating(
     )
 }
 
-/// Re-run component derating audit incorporating transient waveform peak envelopes from `sim`.
+/// Audit power inductor core saturation peak currents (`SIM-ISAT`: Warning > 80%, Error > 100%).
+pub fn audit_inductor_saturation(sim: &SimReport) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    for ind in &sim.inductor_saturation {
+        if ind.sat_pct > 100.0 {
+            push_diag(&mut diags, "SIM-ISAT", Severity::Error, format!(
+                "Inductor {} core saturation overload: I_peak={:.3}A > I_sat={:.3}A ({:.1}%, ripple={:.3}A)",
+                ind.designator, ind.i_peak_a, ind.i_sat_a, ind.sat_pct, ind.i_ripple_a
+            ));
+        } else if ind.sat_pct > 80.0 {
+            push_diag(&mut diags, "SIM-ISAT", Severity::Warning, format!(
+                "Inductor {} exceeds 80% saturation derating: I_peak={:.3}A / I_sat={:.3}A ({:.1}%, ripple={:.3}A)",
+                ind.designator, ind.i_peak_a, ind.i_sat_a, ind.sat_pct, ind.i_ripple_a
+            ));
+        }
+    }
+    diags
+}
+
+/// Re-run component derating audit incorporating transient waveform peak envelopes & inductor saturation from `sim`.
 pub fn refresh_derating_with_sim(circuit: &Circuit, sim: &SimReport, eval: &mut EvalReport) {
-    if sim.op.is_none() && sim.transients.is_empty() {
+    if sim.op.is_none() && sim.transients.is_empty() && sim.inductor_saturation.is_empty() {
         return;
     }
-    eval.thermal.retain(|d| d.code != "DERATE-001");
-    let (der, diags) = audit_component_derating(circuit, sim.op.as_ref(), &sim.transients);
+    eval.thermal.retain(|d| d.code != "DERATE-001" && d.code != "SIM-ISAT");
+    let (mut der, diags) = audit_component_derating(circuit, sim.op.as_ref(), &sim.transients);
+    for ind in &sim.inductor_saturation {
+        if ind.sat_pct > 80.0 {
+            der.compliant = false;
+        }
+        if ind.sat_pct > der.worst_stress_pct {
+            der.worst_stress_pct = ind.sat_pct;
+            der.worst_designator = Some(ind.designator.clone());
+        }
+        der.items.push(ComponentDerating {
+            designator: ind.designator.clone(),
+            metric: "i_sat_a".to_string(),
+            actual: ind.i_peak_a,
+            rated: ind.i_sat_a,
+            stress_pct: ind.sat_pct,
+            status: ind.status.clone(),
+        });
+    }
     eval.derating = der;
     eval.thermal.extend(diags);
+    eval.thermal.extend(audit_inductor_saturation(sim));
 }
 
 /// Audit AC loop-stability margins (`SIM-STAB` when Phase Margin < 45°, Gain Margin < 6 dB,
@@ -1536,35 +1581,26 @@ pub fn audit_ac_stability(circuit: &Circuit, sim: &crate::spice::SimReport) -> V
             && pm < min_pm
         {
             push_diag(&mut diags, "SIM-STAB", Severity::Warning, format!(
-                    "Low phase margin on '{}': PM={pm:.1}° < {min_pm:.1}° at UGF={}",
-                    ac.output_net,
-                    crate::math::format_eng(ugf, "Hz")
-                ));
+                "PM '{}' {pm:.1}°<{min_pm:.1}° @ {}", ac.output_net, crate::math::format_eng(ugf, "Hz")
+            ));
         }
         if let (Some(f180), Some(gm)) = (st.phase_180_hz, st.gain_margin_db)
             && gm < min_gm
         {
             push_diag(&mut diags, "SIM-STAB", Severity::Warning, format!(
-                    "Low gain margin on '{}': GM={gm:.1}dB < {min_gm:.1}dB at f180={}",
-                    ac.output_net,
-                    crate::math::format_eng(f180, "Hz")
-                ));
+                "GM '{}' {gm:.1}dB<{min_gm:.1}dB @ {}", ac.output_net, crate::math::format_eng(f180, "Hz")
+            ));
         }
         if st.resonant_peaking_db > max_peak {
             push_diag(&mut diags, "SIM-STAB", Severity::Warning, format!(
-                    "Excessive resonant peaking on '{}': +{:.2}dB > +{max_peak:.1}dB (underdamped response)",
-                    ac.output_net, st.resonant_peaking_db
-                ));
+                "Peak '{}' +{:.2}dB>+{max_peak:.1}dB", ac.output_net, st.resonant_peaking_db
+            ));
         }
         let peak_lim = ac.max_peak_db.unwrap_or(3.0);
-        let is_lowpass_like = ac.passband_db > -20.0;
-        if ac.peaking_db > peak_lim && (ac.max_peak_db.is_some() || is_lowpass_like) {
-            let q_s = ac.q_factor.map(|q| format!(", Q={q:.2}")).unwrap_or_default();
+        if ac.peaking_db > peak_lim && (ac.max_peak_db.is_some() || ac.passband_db > -20.0) {
             push_diag(&mut diags, "SIM-PEAK", Severity::Warning, format!(
-                "Underdamped AC resonance peak on '{}': +{:.2}dB > +{peak_lim:.1}dB at f0={}{q_s} — add series/parallel damping resistor",
-                ac.output_net,
-                ac.peaking_db,
-                crate::math::format_eng(ac.peak_freq_hz, "Hz")
+                "AC peak '{}' +{:.2}dB>+{peak_lim:.1}dB @ {} (add damping)",
+                ac.output_net, ac.peaking_db, crate::math::format_eng(ac.peak_freq_hz, "Hz")
             ));
         }
     }
@@ -1576,86 +1612,51 @@ pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     for pdn in &sim.pdn {
         if pdn.exceeds_target {
-            let ar_note = pdn
-                .anti_resonances
-                .first()
-                .map(|(fa, za)| {
-                    format!(
-                        "; anti-resonance peak {:.3}Ω @ {}",
-                        za,
-                        crate::math::format_eng(*fa, "Hz")
-                    )
-                })
-                .unwrap_or_default();
+            let ar = if pdn.anti_resonances.is_empty() { "" } else { " (anti-resonance)" };
             push_diag(&mut diags, "SI-PDN", Severity::Warning, format!(
-                    "PDN impedance on '{}' exceeds target: Z_max={:.3}Ω > {:.3}Ω @ {}{ar_note}",
-                    pdn.rail_net,
-                    pdn.z_max_ohm,
-                    pdn.z_target_ohm,
-                    crate::math::format_eng(pdn.f_max_hz, "Hz")
-                ));
+                "PDN '{}' Zmax={:.3}Ω>{:.3}Ω @ {}{ar}", pdn.rail_net, pdn.z_max_ohm, pdn.z_target_ohm, crate::math::format_eng(pdn.f_max_hz, "Hz")
+            ));
         }
     }
     for p in &sim.psrr {
         if !p.meets_spec {
             push_diag(&mut diags, "SIM-PSRR", Severity::Warning, format!(
-                "PSRR({} -> {}) below spec: min={:.2}dB < {:.1}dB @ {}",
-                p.supply_net,
-                p.output_net,
-                p.min_psrr_db,
-                p.min_db_spec,
-                crate::math::format_eng(p.f_min_psrr_hz, "Hz")
+                "PSRR {}->{} {:.2}dB<{:.1}dB @ {}", p.supply_net, p.output_net, p.min_psrr_db, p.min_db_spec, crate::math::format_eng(p.f_min_psrr_hz, "Hz")
             ));
         }
     }
     for sp in &sim.sparams {
         if !sp.unconditionally_stable {
             push_diag(&mut diags, "SIM-RFSTAB", Severity::Warning, format!(
-                "RF 2-port ({} -> {}) potentially unstable: min Rollett K={:.3}, max |Δ|={:.3} (requires K > 1 and |Δ| < 1)",
-                sp.port1_net, sp.port2_net, sp.min_rollett_k, sp.max_delta_mag
+                "RF {}->{} unstable: K={:.3} |Δ|={:.3}", sp.port1_net, sp.port2_net, sp.min_rollett_k, sp.max_delta_mag
             ));
         }
     }
     for eff in &sim.efficiency {
         if !eff.meets_spec {
             push_diag(&mut diags, "SIM-EFF", Severity::Warning, format!(
-                "Power conversion efficiency ({} -> {}) = {:.2}% < spec {:.1}% (Pin={:.3}W, Pout={:.3}W, Ploss={:.3}W)",
-                eff.input_source, eff.load_part, eff.efficiency_pct, eff.min_eff_pct, eff.p_in_w, eff.p_out_w, eff.p_loss_w
+                "Eff {}->{} {:.2}%<{:.1}% ({:.3}/{:.3}W)", eff.input_source, eff.load_part, eff.efficiency_pct, eff.min_eff_pct, eff.p_out_w, eff.p_in_w
             ));
         }
     }
     for eye in &sim.eye {
         if !eye.meets_spec {
             push_diag(&mut diags, "SI-EYE", Severity::Warning, format!(
-                "Eye diagram margin failure on '{}' @ {}bps: height {:.1}% ({:.3}V) < min {:.1}% (width={:.2}UI, jitter={:.0}ps)",
-                eye.output_net,
-                crate::math::format_eng(eye.bitrate_bps, ""),
-                eye.eye_height_pct,
-                eye.eye_height_v,
-                eye.min_eye_pct,
-                eye.eye_width_ui,
-                eye.jitter_pp_ps
+                "Eye '{}' H={:.1}%<{:.1}% W={:.2}UI J={:.0}ps", eye.output_net, eye.eye_height_pct, eye.min_eye_pct, eye.eye_width_ui, eye.jitter_pp_ps
             ));
         }
     }
     for inr in &sim.inrush {
         if !inr.meets_spec {
             push_diag(&mut diags, "SIM-INRUSH", Severity::Warning, format!(
-                "Power-up inrush on '{}' exceeded limit: I_peak={:.3}A (max {:.2}A) @ {}, I²t={:.5}A²s, Q={:.3}mC — add soft-start ramp or NTC limiter",
-                inr.source_name,
-                inr.i_peak_a,
-                inr.max_i_a,
-                crate::math::format_eng(inr.t_peak_s, "s"),
-                inr.i2t_a2s,
-                inr.charge_c * 1e3
+                "Inrush '{}' Ipk={:.3}A>{:.2}A I²t={:.5}A²s", inr.source_name, inr.i_peak_a, inr.max_i_a, inr.i2t_a2s
             ));
         }
     }
     for pq in &sim.power_quality {
         if !pq.meets_spec {
             push_diag(&mut diags, "SIM-PF", Severity::Warning, format!(
-                "AC power quality on '{}' @ {:.1}Hz out of spec: PF={:.3} (min {:.2}), THD_I={:.1}% (max {:.1}%), P={:.2}W, S={:.2}VA — add PFC or reactive compensation",
-                pq.source_name, pq.freq_hz, pq.power_factor, pq.min_pf, pq.thd_i_pct, pq.max_thd_pct, pq.real_power_w, pq.apparent_power_va
+                "PQ '{}' PF={:.3}<{:.2} THD={:.1}%>{:.1}%", pq.source_name, pq.power_factor, pq.min_pf, pq.thd_i_pct, pq.max_thd_pct
             ));
         }
     }
@@ -1698,10 +1699,8 @@ pub fn audit_trace_fusing(
         let i2t_melt = crate::dfm::onderdonk_i2t_melt(min_w, t_mm, 25.0);
         if i2t_melt < 2.0 * inr.i2t_a2s {
             push_diag(&mut diags, "DFM-FUSE", Severity::Error, format!(
-                "Copper trace fusing risk on '{}' (w={min_w:.2}mm): Onderdonk I²t_melt={i2t_melt:.4}A²s < 2×inrush {:.4}A²s (10ms fuse={:.1}A) — widen power trace or add soft-start",
-                net.name,
-                inr.i2t_a2s,
-                (i2t_melt / 0.01).sqrt()
+                "Trace fuse '{}' w={min_w:.2}mm: I²t_melt={i2t_melt:.4}<2×{:.4}A²s",
+                net.name, inr.i2t_a2s
             ));
         }
     }

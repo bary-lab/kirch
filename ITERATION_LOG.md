@@ -583,3 +583,15 @@
 - **高速过孔 3D 寄生 L/C 与阻抗不连续审计 (`src/si.rs`, `src/check.rs`, `src/pipeline.rs`)**：
   - 实现 Howard Johnson / Bogatin 过孔寄生电感 $L_{\text{via}} = 5.08 h_{\text{in}}(\ln(4 h_{\text{in}}/d_{\text{in}})+1)$、寄生电容 $C_{\text{via}} = \frac{1.41 \varepsilon_r h_{\text{in}} D_{1,\text{in}}}{D_{2,\text{in}} - D_{1,\text{in}}}$、特征阻抗 $Z_{\text{via}} = \sqrt{L_{\text{via}}/C_{\text{via}}}$ 与反射系数 $|\Gamma|$（误差 **`< 0.5%`**），审计全部高速网过孔输出至 `signal_integrity.via_impedance` JSON，阻抗失配超 `35%` 精准触发 **`SI-VIA`** 告警（超大焊盘精准命中、优化焊盘后清零，全部 5 套内置示例板 0 误报）。
 - **验证状态**：**128/128** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,001,776 B (978.3 KB <= 980 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.32` — 功率电感磁芯饱和审计 (`SIM-ISAT`) + 高速过孔伴随回流地孔与自动补放 (`SI-RETVIA`) + 130+ 测试里程碑与跨页瘦身至 `962.2 KB`
+- **功率电感磁芯饱和峰值与纹波电流审计 (`src/dsl.rs`, `src/spice.rs`, `src/check.rs`, `src/pipeline.rs`, `src/main.rs`)**：
+  - 支持在 `.kirch` 电感器件上声明 `i_sat=`（兼容 `L1: ind_0805 = 100u i_sat=4A` 裸键值及 `(i_sat=4A)` 写法），自动在 DC OP 与瞬态状态轨迹中提取每颗电感的峰值电流 $I_{L,\text{peak}}$、谷值与纹波 $\Delta I_L = I_{\max} - I_{\min}$，输出至 `simulation.inductor_saturation` 与 `derating` JSON；超 `80%` 发 Warning、超 `100%` 发 **`SIM-ISAT` Error**。
+  - **黄金解析验证**：RL 瞬态阶跃充电（$V=10\,\text{V}, R=2\,\Omega, L=100\,\mu\text{H}, I_{\text{final}}=5.00\,\text{A}$）实测 $I_{L,\text{peak}}$ 误差 **`< 1.0%`**，`i_sat=4A` 精准触发 `SIM-ISAT Error`、`i_sat=5.5A` 触发 `Warning`、`i_sat=8A` 清零告警。
+- **高速换层过孔伴随回流地孔审计与 `--autofix` 自动补放 (`src/si.rs`, `src/router.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - `analyze_return_vias` 审计全部高速网络信号过孔距最近 `GND` 过孔/通孔地脚的距离 `nearest_gnd_via_mm`，输出至 `signal_integrity.return_vias` JSON，`> 2.5 mm` 精准触发 **`SI-RETVIA`**；`place_return_gnd_vias` 在 `--autofix` 中复用 `is_gnd_via_spot_safe` 自动于 `1.15..2.25 mm` 安全环补放 DRC 安全 `GND` 回流过孔，验证补放后 `SI-RETVIA` 归零且 `0 DRC` 错误（5 套内置示例板 0 误报）。
+- **系统化跨页无损瘦身 (`src/dsl.rs`, `src/library.rs`, `src/json.rs`, `src/pipeline.rs`, `src/html_viewer.rs`, `src/dfm.rs`, `src/diff.rs`, `src/export.rs`, `src/mcp.rs`, `src/canvas.rs`, `src/check.rs`, `src/main.rs`)**：
+  - 通过 `SimClause` 统一 14 条分析解析分支、纯文本零指针查表压缩 36 款内置封装、消除 55+ 处 `Iterator::collect` 闭包单态化与去内联 `blend_pixel`/`stamp_rhs`/`svg_rect`/`svg_circle`，在新增两项完整功能的同时将 `release-lite` 从 `1,001,776 B (978.3 KB)` 逆向跨页压降 **`-16.1 KB` 回到 `985,280 B (962.2 KB)`**（`__DATA_CONST = 32,256 B` 余 `512 B`）。
+- **验证状态**：**130/130** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,280 B (962.2 KB <= 963 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

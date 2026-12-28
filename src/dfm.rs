@@ -779,41 +779,32 @@ fn compute_ict_coverage(circuit: &Circuit) -> IctCoverageReport {
     }
 }
 
+#[inline(never)]
 fn quote_to_json(q: &QtyQuote) -> Json {
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     Json::kv("qty|pcb_fab_usd|pcba_setup_usd|pcba_joints_usd|bom_parts_usd|total_usd|unit_total_usd", vec![Json::Number(q.qty as f64), Json::Number(r2(q.pcb_fab_usd)), Json::Number(r2(q.pcba_setup_usd)), Json::Number(r2(q.pcba_joints_usd)), Json::Number(r2(q.bom_parts_usd)), Json::Number(r2(q.total_usd)), Json::Number(r2(q.unit_total_usd))])
 }
 
 /// Serialize `DfmSummary` to structured JSON.
+#[inline(never)]
 pub fn dfm_to_json(dfm: &DfmSummary) -> Json {
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
 
-    let bom_j: Vec<Json> = dfm
-        .bom
-        .iter()
-        .map(|b| {
-            Json::kv("item|type|value|footprint|mount|designators|qty_per_board|total_qty|unit_cost_usd|extended_cost_usd", vec![Json::Number(b.item_no as f64), Json::str_val(&b.part_type), Json::str_val(&b.value), Json::str_val(&b.footprint), Json::str_val(&b.mount_type), Json::Array(b.designators.iter().map(Json::str_val).collect()), Json::Number(b.qty_per_board as f64), Json::Number(b.total_qty as f64), Json::Number(r3(b.unit_cost_usd)), Json::Number(r2(b.extended_cost_usd))])
-        })
-        .collect();
+    let mut bom_j = Vec::new();
+    for b in &dfm.bom {
+        Json::kv_push(&mut bom_j, "item|type|value|footprint|mount|designators|qty_per_board|total_qty|unit_cost_usd|extended_cost_usd", vec![Json::Number(b.item_no as f64), Json::str_val(&b.part_type), Json::str_val(&b.value), Json::str_val(&b.footprint), Json::str_val(&b.mount_type), Json::str_arr(&b.designators), Json::Number(b.qty_per_board as f64), Json::Number(b.total_qty as f64), Json::Number(r3(b.unit_cost_usd)), Json::Number(r2(b.extended_cost_usd))]);
+    }
+    let mut fusing_j = Vec::new();
+    for f in &dfm.fusing {
+        Json::kv_push(&mut fusing_j, "net|min_width_mm|area_cmil|i2t_melt_a2s|fuse_i_10ms_a|fuse_i_100ms_a", vec![Json::str_val(&f.net_name), Json::Number(r3(f.min_width_mm)), Json::Number(r2(f.area_cmil)), Json::Number(r3(f.i2t_melt_a2s)), Json::Number(r2(f.fuse_i_10ms_a)), Json::Number(r2(f.fuse_i_100ms_a))]);
+    }
+    let mut breaks_j = Vec::new();
+    for q in &dfm.price_breaks {
+        breaks_j.push(quote_to_json(q));
+    }
 
-    Json::kv("board_area_cm2|layers|min_trace_mm|min_clearance_mm|min_via_drill_mm|min_annular_ring_mm|min_mask_dam_mm|dead_copper_islands_removed|process_tier|ipc_class|total_parts|unique_bom_lines|smd_parts|tht_parts|total_solder_joints|total_drills|unique_drill_tools|physical|test_coverage_pct|ict|stencil|copper_balance|fusing|requested_quote|price_breaks|bom", vec![Json::Number(r2(dfm.board_area_cm2)), Json::Number(dfm.layers as f64), Json::Number(r3(dfm.min_trace_mm)), Json::Number(r3(dfm.min_clearance_mm)), Json::Number(r3(dfm.min_via_drill_mm)), dfm.min_annular_ring_mm
-                .map(|v| Json::Number(r3(v)))
-                .unwrap_or(Json::Null), dfm.min_mask_dam_mm
-                .map(|v| Json::Number(r3(v)))
-                .unwrap_or(Json::Null), Json::Number(dfm.dead_copper_islands_removed as f64), Json::str_val(&dfm.process_tier), Json::str_val(&dfm.ipc_class), Json::Number(dfm.total_parts as f64), Json::Number(dfm.unique_bom_lines as f64), Json::Number(dfm.smd_parts as f64), Json::Number(dfm.tht_parts as f64), Json::Number(dfm.total_solder_joints as f64), Json::Number(dfm.total_drills as f64), Json::Number(dfm.unique_drill_tools as f64), Json::kv("fr4_mass_g|copper_mass_g|components_mass_g|total_mass_g|cog_x_mm|cog_y_mm", vec![Json::Number(r3(dfm.physical.fr4_mass_g)), Json::Number(r3(dfm.physical.copper_mass_g)), Json::Number(r3(dfm.physical.components_mass_g)), Json::Number(r3(dfm.physical.total_mass_g)), Json::Number(r2(dfm.physical.cog_x_mm)), Json::Number(r2(dfm.physical.cog_y_mm))]), Json::Number(r2(dfm.ict.test_coverage_pct)), Json::kv("total_nets|covered_nets|testpoint_count|tht_accessible_nets|test_coverage_pct|uncovered_nets", vec![Json::Number(dfm.ict.total_nets as f64), Json::Number(dfm.ict.covered_nets as f64), Json::Number(dfm.ict.testpoint_count as f64), Json::Number(dfm.ict.tht_accessible_nets as f64), Json::Number(r2(dfm.ict.test_coverage_pct)), Json::Array(dfm.ict.uncovered_nets.iter().map(Json::str_val).collect()),]), Json::kv("thickness_mm|shrink_pct|smd_apertures|min_area_ratio|worst_pad|below_ipc7525_count", vec![Json::Number(dfm.stencil.stencil_thickness_mm), Json::Number(dfm.stencil.paste_shrink_pct), Json::Number(dfm.stencil.smd_aperture_count as f64), Json::Number(r3(dfm.stencil.min_area_ratio)), Json::str_val(&dfm.stencil.worst_pad_ref), Json::Number(dfm.stencil.below_ipc7525_count as f64)]), dfm.copper_balance
-                .as_ref()
-                .map(|cb| {
-                    Json::kv("top_copper_pct|bottom_copper_pct|imbalance_pct|exceeds_limit", vec![Json::Number(r2(cb.top_copper_pct)), Json::Number(r2(cb.bottom_copper_pct)), Json::Number(r2(cb.imbalance_pct)), Json::Bool(cb.exceeds_limit)])
-                })
-                .unwrap_or(Json::Null), Json::Array(
-                dfm.fusing
-                    .iter()
-                    .map(|f| {
-                        Json::kv("net|min_width_mm|area_cmil|i2t_melt_a2s|fuse_i_10ms_a|fuse_i_100ms_a", vec![Json::str_val(&f.net_name), Json::Number(r3(f.min_width_mm)), Json::Number(r2(f.area_cmil)), Json::Number(r3(f.i2t_melt_a2s)), Json::Number(r2(f.fuse_i_10ms_a)), Json::Number(r2(f.fuse_i_100ms_a))])
-                    })
-                    .collect(),
-            ), quote_to_json(&dfm.requested_quote), Json::Array(dfm.price_breaks.iter().map(quote_to_json).collect()), Json::Array(bom_j)])
+    Json::kv("board_area_cm2|layers|min_trace_mm|min_clearance_mm|min_via_drill_mm|min_annular_ring_mm|min_mask_dam_mm|dead_copper_islands_removed|process_tier|ipc_class|total_parts|unique_bom_lines|smd_parts|tht_parts|total_solder_joints|total_drills|unique_drill_tools|physical|test_coverage_pct|ict|stencil|copper_balance|fusing|requested_quote|price_breaks|bom", vec![Json::Number(r2(dfm.board_area_cm2)), Json::Number(dfm.layers as f64), Json::Number(r3(dfm.min_trace_mm)), Json::Number(r3(dfm.min_clearance_mm)), Json::Number(r3(dfm.min_via_drill_mm)), dfm.min_annular_ring_mm.map(|v| Json::Number(r3(v))).unwrap_or(Json::Null), dfm.min_mask_dam_mm.map(|v| Json::Number(r3(v))).unwrap_or(Json::Null), Json::Number(dfm.dead_copper_islands_removed as f64), Json::str_val(&dfm.process_tier), Json::str_val(&dfm.ipc_class), Json::Number(dfm.total_parts as f64), Json::Number(dfm.unique_bom_lines as f64), Json::Number(dfm.smd_parts as f64), Json::Number(dfm.tht_parts as f64), Json::Number(dfm.total_solder_joints as f64), Json::Number(dfm.total_drills as f64), Json::Number(dfm.unique_drill_tools as f64), Json::kv("fr4_mass_g|copper_mass_g|components_mass_g|total_mass_g|cog_x_mm|cog_y_mm", vec![Json::Number(r3(dfm.physical.fr4_mass_g)), Json::Number(r3(dfm.physical.copper_mass_g)), Json::Number(r3(dfm.physical.components_mass_g)), Json::Number(r3(dfm.physical.total_mass_g)), Json::Number(r2(dfm.physical.cog_x_mm)), Json::Number(r2(dfm.physical.cog_y_mm))]), Json::Number(r2(dfm.ict.test_coverage_pct)), Json::kv("total_nets|covered_nets|testpoint_count|tht_accessible_nets|test_coverage_pct|uncovered_nets", vec![Json::Number(dfm.ict.total_nets as f64), Json::Number(dfm.ict.covered_nets as f64), Json::Number(dfm.ict.testpoint_count as f64), Json::Number(dfm.ict.tht_accessible_nets as f64), Json::Number(r2(dfm.ict.test_coverage_pct)), Json::str_arr(&dfm.ict.uncovered_nets)]), Json::kv("thickness_mm|shrink_pct|smd_apertures|min_area_ratio|worst_pad|below_ipc7525_count", vec![Json::Number(dfm.stencil.stencil_thickness_mm), Json::Number(dfm.stencil.paste_shrink_pct), Json::Number(dfm.stencil.smd_aperture_count as f64), Json::Number(r3(dfm.stencil.min_area_ratio)), Json::str_val(&dfm.stencil.worst_pad_ref), Json::Number(dfm.stencil.below_ipc7525_count as f64)]), dfm.copper_balance.as_ref().map(|cb| Json::kv("top_copper_pct|bottom_copper_pct|imbalance_pct|exceeds_limit", vec![Json::Number(r2(cb.top_copper_pct)), Json::Number(r2(cb.bottom_copper_pct)), Json::Number(r2(cb.imbalance_pct)), Json::Bool(cb.exceeds_limit)])).unwrap_or(Json::Null), Json::Array(fusing_j), quote_to_json(&dfm.requested_quote), Json::Array(breaks_j), Json::Array(bom_j)])
 }
 
 /// Format a crisp terminal BOM & DFM manufacturing cost table.

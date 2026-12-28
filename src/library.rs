@@ -321,238 +321,177 @@ fn two_pin_smd(
     }
 }
 
+/// Compact table-driven lookup for all 17 standard 2-pin SMD footprints (zero `__DATA_CONST` pointers).
+#[inline(never)]
+fn lookup_two_pin_smd(key: &str) -> Option<ComponentSpec> {
+    const TABLE: &str = "\
+res_0402 r_0402|res_0402|R|R_0402_1005Metric|R|1|0.55|0.6|1|0.5|400|0.0625|1|P A IN|2|N B OUT
+res_0603 r_0603 res resistor|res_0603|R|R_0603_1608Metric|R|1.6|0.8|0.9|1.6|0.8|300|0.1|1|P A IN|2|N B OUT
+res_0805 r_0805|res_0805|R|R_0805_2012Metric|R|2|1|1.3|2|1.25|220|0.125|1|P A IN|2|N B OUT
+res_1206 r_1206|res_1206|R|R_1206_3216Metric|R|3|1.2|1.7|3.2|1.6|160|0.25|1|P A IN|2|N B OUT
+cap_0402 c_0402|cap_0402|C|C_0402_1005Metric|C|1|0.55|0.6|1|0.5|350|0.05|1|P + POS|2|N - NEG
+cap_0603 c_0603 cap capacitor|cap_0603|C|C_0603_1608Metric|C|1.6|0.8|0.9|1.6|0.8|280|0.1|1|P + POS|2|N - NEG
+cap_0805 c_0805|cap_0805|C|C_0805_2012Metric|C|2|1|1.3|2|1.25|200|0.15|1|P + POS|2|N - NEG
+cap_1206 c_1206 cap_pol_1206|cap_1206|C|C_1206_3216Metric|P|3|1.2|1.7|3.2|1.6|150|0.25|1|P + POS|2|N - NEG
+ind_0603 l_0603|ind_0603|I|L_0603_1608Metric|I|1.6|0.8|0.9|1.6|0.8|250|0.15|1|IN A|2|OUT B
+ind_0805 l_0805 ind inductor|ind_0805|I|L_0805_2012Metric|I|2|1|1.3|2|1.25|180|0.25|1|IN A|2|OUT B
+ind_1210 l_1210|ind_1210|I|L_1210_3225Metric|I|3|1.2|2.5|3.2|2.5|120|0.5|1|IN A|2|OUT B
+fuse_0805 fuse|fuse_0805|F|Fuse_0805_2012Metric|F|2|1|1.3|2|1.25|200|0.25|1|IN|2|OUT
+diode_sod123 diode|diode_sod123|D|D_SOD-123|D|3.2|0.9|1.1|2.7|1.6|250|0.5|A|1 ANODE +|K|2 C CATHODE -
+schottky_sod123 schottky|schottky_sod123|S|D_SOD-123|S|3.2|0.9|1.1|2.7|1.6|230|0.5|A|1 ANODE +|K|2 C CATHODE -
+zener_sod123 zener|zener_sod123|Z|D_SOD-123|Z|3.2|0.9|1.1|2.7|1.6|250|0.5|A|1 ANODE|K|2 C CATHODE
+led_0603 led|led_0603|L|LED_0603_1608Metric|L|1.6|0.8|0.9|1.6|0.8|350|0.08|A|1 ANODE +|K|2 C CATHODE -
+led_0805|led_0805|L|LED_0805_2012Metric|L|2|1|1.3|2|1.25|280|0.1|A|1 ANODE +|K|2 C CATHODE -";
+    for row in TABLE.lines() {
+        let mut it = row.split('|');
+        let Some(aliases) = it.next() else { continue };
+        if !aliases.split_whitespace().any(|a| a == key) {
+            continue;
+        }
+        let (Some(tn), Some(kc), Some(fp), Some(sc)) = (it.next(), it.next(), it.next(), it.next()) else {
+            return None;
+        };
+        let mut nums = [0.0_f64; 7];
+        for slot in &mut nums {
+            *slot = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        }
+        let (Some(p1n), Some(p1a), Some(p2n), Some(p2a)) = (it.next(), it.next(), it.next(), it.next()) else {
+            return None;
+        };
+        let kind = match kc {
+            "R" => PartKind::Resistor,
+            "C" => PartKind::Capacitor,
+            "I" => PartKind::Inductor,
+            "F" => PartKind::Fuse,
+            "D" => PartKind::Diode,
+            "S" => PartKind::Schottky,
+            "Z" => PartKind::Zener,
+            _ => PartKind::Led,
+        };
+        let sym = match sc {
+            "R" => SymbolStyle::Resistor,
+            "C" => SymbolStyle::Capacitor,
+            "P" => SymbolStyle::CapacitorPol,
+            "I" => SymbolStyle::Inductor,
+            "F" => SymbolStyle::Fuse,
+            "D" => SymbolStyle::Diode,
+            "S" => SymbolStyle::Schottky,
+            "Z" => SymbolStyle::Zener,
+            _ => SymbolStyle::Led,
+        };
+        return Some(two_pin_smd(
+            tn, kind, fp, sym,
+            nums[0], nums[1], nums[2], nums[3], nums[4], nums[5], nums[6],
+            (p1n, p1a), (p2n, p2a),
+        ));
+    }
+    None
+}
+
+#[inline(never)]
+fn lookup_general_spec(key: &str) -> Option<ComponentSpec> {
+    const TABLE: &str = "\
+npn_sot23 npn|npn_sot23|N|SOT-23|N|2.9,1.3,3.8,3.8,350,0.25|1|B|BASE|I|-0.95|1.1|0.7|0.9|R|0|L;2|E|EMITTER|P|0.95|1.1|0.7|0.9|R|0|B;3|C|COLLECTOR|P|0|-1.1|0.7|0.9|R|0|T
+pnp_sot23 pnp|pnp_sot23|P|SOT-23|P|2.9,1.3,3.8,3.8,350,0.25|1|B|BASE|I|-0.95|1.1|0.7|0.9|R|0|L;2|E|EMITTER|P|0.95|1.1|0.7|0.9|R|0|T;3|C|COLLECTOR|P|0|-1.1|0.7|0.9|R|0|B
+nmos_sot23 nmos|nmos_sot23|M|SOT-23|M|2.9,1.3,3.8,3.8,350,0.3|1|G|GATE|I|-0.95|1.1|0.7|0.9|R|0|L;2|S|SOURCE|P|0.95|1.1|0.7|0.9|R|0|B;3|D|DRAIN|P|0|-1.1|0.7|0.9|R|0|T
+pmos_sot23 pmos|pmos_sot23|Q|SOT-23|Q|2.9,1.3,3.8,3.8,350,0.3|1|G|GATE|I|-0.95|1.1|0.7|0.9|R|0|L;2|S|SOURCE|P|0.95|1.1|0.7|0.9|R|0|T;3|D|DRAIN|P|0|-1.1|0.7|0.9|R|0|B
+mosfet_to252 dpak_nmos|mosfet_to252|M|TO-252-2_DPAK|M|6.6,6.1,7.8,10.4,50,2.5|1|G|GATE|I|-2.28|3.8|1.3|2.2|R|0|L;2|D|DRAIN TAB|P|0|-2.6|5.6|5.4|R|0|T;3|S|SOURCE|P|2.28|3.8|1.3|2.2|R|0|B
+opamp_soic8 opamp|opamp_soic8|O|SOIC-8_3.9x4.9mm_P1.27mm|O|3.9,4.9,7.8,5.8,120,0.6|1|NULL1|NC1|N|-2.7|-1.905|1.5|0.62|R|0|B;2|INM|IN- - INV|I|-2.7|-0.635|1.5|0.62|R|0|L;3|INP|IN+ + NONINV|I|-2.7|0.635|1.5|0.62|R|0|L;4|VEE|V- VSS GND|Pi|-2.7|1.905|1.5|0.62|R|0|B;5|NULL2|NC2|N|2.7|1.905|1.5|0.62|R|0|B;6|OUT|VO Y|O|2.7|0.635|1.5|0.62|R|0|R;7|VCC|V+ VDD|Pi|2.7|-0.635|1.5|0.62|R|0|T;8|NC|NC3|N|2.7|-1.905|1.5|0.62|R|0|T
+timer555_soic8 ne555 555|timer555_soic8|5|SOIC-8_3.9x4.9mm_P1.27mm|B|3.9,4.9,7.8,5.8,120,0.6|1|GND|VSS|G|-2.7|-1.905|1.5|0.62|R|0|B;2|TRIG|TR|I|-2.7|-0.635|1.5|0.62|R|0|L;3|OUT|Q|O|-2.7|0.635|1.5|0.62|R|0|R;4|RST|RESET|I|-2.7|1.905|1.5|0.62|R|0|T;5|CV|CTRL|P|2.7|1.905|1.5|0.62|R|0|R;6|THRES|THR|I|2.7|0.635|1.5|0.62|R|0|L;7|DIS|DISCH|O|2.7|-0.635|1.5|0.62|R|0|L;8|VCC|VDD|Pi|2.7|-1.905|1.5|0.62|R|0|T
+ldo_sot223 ams1117 ldo|ldo_sot223|L|SOT-223-3_TabPin2|B|6.5,3.5,7.8,8.4,90,1|1|GND|ADJ|G|-2.3|3.1|1.1|1.6|R|0|B;2|OUT|VOUT|Po|0|3.1|1.1|1.6|R|0|R;3|IN|VIN|Pi|2.3|3.1|1.1|1.6|R|0|L;4|TAB|OUT_TAB|N|0|-3.1|3.4|1.6|R|0|T
+ldo_sot23_5|ldo_sot23_5|L|SOT-23-5|B|2.9,1.6,4,4.4,220,0.4|1|IN|VIN|Pi|-0.95|1.3|0.55|1|R|0|L;2|GND|VSS|G|0|1.3|0.55|1|R|0|B;3|EN|SHDN|I|0.95|1.3|0.55|1|R|0|L;4|NC|BYP|N|0.95|-1.3|0.55|1|R|0|B;5|OUT|VOUT|Po|-0.95|-1.3|0.55|1|R|0|R
+xtal_3225 crystal xtal|xtal_3225|X|Crystal_SMD_3225-4Pin_3.2x2.5mm|X|3.2,2.5,4.4,3.6,200,0.01|1|X1|IN XI|P|-1.1|0.85|1.1|0.9|R|0|L;2|GND1|GND|G|1.1|0.85|1.1|0.9|R|0|B;3|X2|OUT XO|P|1.1|-0.85|1.1|0.9|R|0|R;4|GND2|SHIELD|N|-1.1|-0.85|1.1|0.9|R|0|B
+tact_sw switch button|tact_sw|W|SW_SPST_SMD_4.5x4.5mm|W|4.5,4.5,7.4,5.6,200,0.05|1|A|IN|P|-2.8|0|1.2|1.4|R|0|L;2|B|OUT|P|2.8|0|1.2|1.4|R|0|R
+sw vsw vswitch switch_vc|sw|V|SW_VC_4Pin_3.2x2.8mm|B|3.2,2.8,5.4,4.2,90,1.5|1|IN|D A P S1 POS|P|-1.6|-0.75|0.9|0.6|R|0|L;2|OUT|S B N S2 NEG|P|1.6|-0.75|0.9|0.6|R|0|R;3|CTRL_P|CTRL G GATE CP VP|I|-1.6|0.75|0.9|0.6|R|0|T;4|CTRL_N|REF CN VN GND|I|1.6|0.75|0.9|0.6|R|0|B
+i2c_sensor_lga8 i2c_sensor bme280|i2c_sensor_lga8|S|LGA-8_4.2x5.0mm_P1.27mm|B|3.4,4.6,6.8,5.6,150,0.05|1|VDD|VCC 3V3|Pi|-2.1|-1.905|1.2|0.65|R|0|T;2|GND|VSS|G|-2.1|-0.635|1.2|0.65|R|0|B;3|SCL|SCK|I|-2.1|0.635|1.2|0.65|R|0|L;4|SDA|SDI|B|-2.1|1.905|1.2|0.65|R|0|L;5|ADDR|SDO|I|2.1|1.905|1.2|0.65|R|0|R;6|CSB|CS|I|2.1|0.635|1.2|0.65|R|0|R;7|INT|DRDY|O|2.1|-0.635|1.2|0.65|R|0|R;8|NC||N|2.1|-1.905|1.2|0.65|R|0|R
+usb_c_power usb_c usbc|usb_c_power|K|USB_C_Receptacle_HRO_TYPE-C-31-M-12|K|7.4,9,9.2,10.6,80,15|1|VBUS|5V PWR|Po|3.2|-3.125|1.4|0.8|R|0|R;2|CC1||P|3.2|-1.875|1.4|0.8|R|0|R;3|DP|D+|B|3.2|-0.625|1.4|0.8|R|0|R;4|DN|D-|B|3.2|0.625|1.4|0.8|R|0|R;5|CC2||P|3.2|1.875|1.4|0.8|R|0|R;6|GND|VSS|G|3.2|3.125|1.4|0.8|R|0|R
+audio_jack jack_3v5|audio_jack|K|Jack_3.5mm_TRS_Horizontal|K|8,6,9.4,7.6,100,1|1|TIP|SIG IN OUT L|P|2.5|-2|1.7|1.7|C|1|R;2|RING|R|N|2.5|0|1.7|1.7|C|1|R;3|SLEEVE|GND|G|2.5|2|1.7|1.7|C|1|R
+tp_1mm tp testpoint testpoint_1mm|tp_1mm|T|TestPoint_Pad_D1.0mm|K|1,1,1.8,1.8,100,0.5|1|TP|P PAD IN SIG|P|0|0|1|1|C|0|L
+cap_elec_5mm cap_elec|cap_elec_5mm|C|CP_Radial_D5.0mm_P2.00mm|E|5,5,5.8,5.8,120,0.5|1|+|P POS|P|-1|0|1.5|1.5|R|0.8|L;2|-|N NEG|P|1|0|1.5|1.5|C|0.8|R";
+    for row in TABLE.lines() {
+        let mut it = row.splitn(7, '|');
+        let Some(aliases) = it.next() else { continue };
+        if !aliases.split_whitespace().any(|a| a == key) {
+            continue;
+        }
+        let (Some(tn), Some(kc), Some(fp), Some(sc), Some(ds), Some(pins)) =
+            (it.next(), it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
+            return None;
+        };
+        let mut dims = [0.0_f64; 6];
+        for (slot, tok) in dims.iter_mut().zip(ds.split(',')) {
+            *slot = tok.parse().unwrap_or(0.0);
+        }
+        let kind = match kc {
+            "C" => PartKind::Capacitor,
+            "N" => PartKind::Npn,
+            "P" => PartKind::Pnp,
+            "M" => PartKind::Nmos,
+            "Q" => PartKind::Pmos,
+            "O" => PartKind::OpAmp,
+            "5" => PartKind::Timer555,
+            "L" => PartKind::Ldo,
+            "X" => PartKind::Crystal,
+            "W" => PartKind::Switch,
+            "V" => PartKind::VSwitch,
+            "S" => PartKind::Sensor,
+            "T" => PartKind::TestPoint,
+            _ => PartKind::Connector,
+        };
+        let sym = match sc {
+            "E" => SymbolStyle::CapacitorPol,
+            "N" => SymbolStyle::Npn,
+            "P" => SymbolStyle::Pnp,
+            "M" => SymbolStyle::Nmos,
+            "Q" => SymbolStyle::Pmos,
+            "O" => SymbolStyle::OpAmp,
+            "X" => SymbolStyle::Crystal,
+            "W" => SymbolStyle::Switch,
+            "K" => SymbolStyle::Connector,
+            _ => SymbolStyle::IcBox,
+        };
+        return Some(build_spec(tn, kind, fp, sym, dims, &pins.replace(';', "\n")));
+    }
+    None
+}
+
 /// Look up a built-in component specification by its DSL type name (case-insensitive, supports common aliases).
 pub fn lookup_component(raw_type: &str) -> Option<ComponentSpec> {
     let key = raw_type.trim().to_ascii_lowercase();
+    if let Some(spec) = lookup_two_pin_smd(&key).or_else(|| lookup_general_spec(&key)) {
+        return Some(spec);
+    }
+    const MCUS: &str = "\
+rp2040_mod rp2040|rp2040_mod|RP2040_Stamp_16Pin_P2.54mm|14,21,2.54|1|VDD|VCC 3V3 V3V3|Pi|T;2|GND|VSS|G|B;3|XIN|OSC_IN|I|L;4|XOUT|OSC_OUT|O|L;5|RUN|RST RESET|I|L;6|BOOT|BOOTSEL|I|L;7|USB_DP|DP D+|B|L;8|USB_DN|DN D-|B|L@9|SDA|GP4 I2C_SDA|B|R;10|SCL|GP5 I2C_SCL|B|R;11|LED_IO|GP25 STAT|O|R;12|TX|GP0 UART_TX|O|R;13|RX|GP1 UART_RX|I|R;14|GPIO2|GP2|B|R;15|GPIO3|GP3|B|R;16|ADC0|GP26|I|R
+esp32_mod esp32|esp32_mod|ESP32_C3_Module_16Pin_P2.0mm|14,18,2|1|VDD|VCC 3V3 V3V3|Pi|T;2|GND|VSS|G|B;3|EN|RST RESET|I|L;4|BOOT|IO9|I|L;5|USB_DP|IO19 DP|B|L;6|USB_DN|IO18 DN|B|L;7|IO0|ADC0|B|L;8|IO1|ADC1|B|L@9|SDA|IO4|B|R;10|SCL|IO5|B|R;11|LED_IO|IO8 STAT|O|R;12|TX|IO21|O|R;13|RX|IO20|I|R;14|IO6|SCLK|B|R;15|IO7|MOSI|B|R;16|IO10|CS|B|R
+stm32_lqfp32 stm32|stm32_lqfp32|STM32_Module_16Pin_P2.0mm|12,18,2|1|VDD|VCC 3V3|Pi|T;2|GND|VSS|G|B;3|NRST|RST|I|L;4|BOOT0|BOOT|I|L;5|OSC_IN|XIN|I|L;6|OSC_OUT|XOUT|O|L;7|SWDIO||B|L;8|SWCLK||I|L@9|SDA|PB7|B|R;10|SCL|PB6|B|R;11|LED_IO|PA5|O|R;12|TX|PA9|O|R;13|RX|PA10|I|R;14|PA0|ADC0|B|R;15|PA1|ADC1|B|R;16|PA2|ADC2|B|R";
+    for row in MCUS.lines() {
+        let mut it = row.splitn(5, '|');
+        let (Some(al), Some(tn), Some(fp), Some(ds), Some(sides)) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        if !al.split_whitespace().any(|a| a == key) {
+            continue;
+        }
+        let mut nums = [0.0_f64; 3];
+        for (slot, tok) in nums.iter_mut().zip(ds.split(',')) {
+            *slot = tok.parse().unwrap_or(0.0);
+        }
+        if let Some((l, r)) = sides.split_once('@') {
+            return Some(build_mcu_module(tn, fp, nums[0], nums[1], nums[2], &l.replace(';', "\n"), &r.replace(';', "\n")));
+        }
+    }
     let spec = match key.as_str() {
-        // ---- Resistors ----
-        "res_0402" | "r_0402" => two_pin_smd(
-            "res_0402", PartKind::Resistor, "R_0402_1005Metric", SymbolStyle::Resistor,
-            1.0, 0.55, 0.6, 1.0, 0.5, 400.0, 0.0625,
-            ("1", "P A IN"), ("2", "N B OUT"),
-        ),
-        "res_0603" | "r_0603" | "res" | "resistor" => two_pin_smd(
-            "res_0603", PartKind::Resistor, "R_0603_1608Metric", SymbolStyle::Resistor,
-            1.6, 0.8, 0.9, 1.6, 0.8, 300.0, 0.1,
-            ("1", "P A IN"), ("2", "N B OUT"),
-        ),
-        "res_0805" | "r_0805" => two_pin_smd(
-            "res_0805", PartKind::Resistor, "R_0805_2012Metric", SymbolStyle::Resistor,
-            2.0, 1.0, 1.3, 2.0, 1.25, 220.0, 0.125,
-            ("1", "P A IN"), ("2", "N B OUT"),
-        ),
-        "res_1206" | "r_1206" => two_pin_smd(
-            "res_1206", PartKind::Resistor, "R_1206_3216Metric", SymbolStyle::Resistor,
-            3.0, 1.2, 1.7, 3.2, 1.6, 160.0, 0.25,
-            ("1", "P A IN"), ("2", "N B OUT"),
-        ),
-
-        // ---- Capacitors ----
-        "cap_0402" | "c_0402" => two_pin_smd(
-            "cap_0402", PartKind::Capacitor, "C_0402_1005Metric", SymbolStyle::Capacitor,
-            1.0, 0.55, 0.6, 1.0, 0.5, 350.0, 0.05,
-            ("1", "P + POS"), ("2", "N - NEG"),
-        ),
-        "cap_0603" | "c_0603" | "cap" | "capacitor" => two_pin_smd(
-            "cap_0603", PartKind::Capacitor, "C_0603_1608Metric", SymbolStyle::Capacitor,
-            1.6, 0.8, 0.9, 1.6, 0.8, 280.0, 0.1,
-            ("1", "P + POS"), ("2", "N - NEG"),
-        ),
-        "cap_0805" | "c_0805" => two_pin_smd(
-            "cap_0805", PartKind::Capacitor, "C_0805_2012Metric", SymbolStyle::Capacitor,
-            2.0, 1.0, 1.3, 2.0, 1.25, 200.0, 0.15,
-            ("1", "P + POS"), ("2", "N - NEG"),
-        ),
-        "cap_1206" | "c_1206" | "cap_pol_1206" => two_pin_smd(
-            "cap_1206", PartKind::Capacitor, "C_1206_3216Metric", SymbolStyle::CapacitorPol,
-            3.0, 1.2, 1.7, 3.2, 1.6, 150.0, 0.25,
-            ("1", "P + POS"), ("2", "N - NEG"),
-        ),
-        "cap_elec_5mm" | "cap_elec" => ComponentSpec {
-            type_name: "cap_elec_5mm".to_string(),
-            kind: PartKind::Capacitor,
-            footprint_name: "CP_Radial_D5.0mm_P2.00mm".to_string(),
-            symbol: SymbolStyle::CapacitorPol,
-            body_w: 5.0,
-            body_h: 5.0,
-            courtyard_w: 5.8,
-            courtyard_h: 5.8,
-            rtheta_ja: 120.0,
-            max_power_w: 0.5,
-            pins: vec![
-                pin("1", "+", "P POS", PinElecType::Passive, -1.0, 0.0, 1.5, 1.5, PadShape::Rect, Some(0.8), SchSide::Left),
-                pin("2", "-", "N NEG", PinElecType::Passive, 1.0, 0.0, 1.5, 1.5, PadShape::Circle, Some(0.8), SchSide::Right),
-            ],
-        },
-
-        // ---- Inductors & Fuses ----
-        "ind_0603" | "l_0603" => two_pin_smd(
-            "ind_0603", PartKind::Inductor, "L_0603_1608Metric", SymbolStyle::Inductor,
-            1.6, 0.8, 0.9, 1.6, 0.8, 250.0, 0.15,
-            ("1", "IN A"), ("2", "OUT B"),
-        ),
-        "ind_0805" | "l_0805" | "ind" | "inductor" => two_pin_smd(
-            "ind_0805", PartKind::Inductor, "L_0805_2012Metric", SymbolStyle::Inductor,
-            2.0, 1.0, 1.3, 2.0, 1.25, 180.0, 0.25,
-            ("1", "IN A"), ("2", "OUT B"),
-        ),
-        "ind_1210" | "l_1210" => two_pin_smd(
-            "ind_1210", PartKind::Inductor, "L_1210_3225Metric", SymbolStyle::Inductor,
-            3.0, 1.2, 2.5, 3.2, 2.5, 120.0, 0.5,
-            ("1", "IN A"), ("2", "OUT B"),
-        ),
-        "fuse_0805" | "fuse" => two_pin_smd(
-            "fuse_0805", PartKind::Fuse, "Fuse_0805_2012Metric", SymbolStyle::Fuse,
-            2.0, 1.0, 1.3, 2.0, 1.25, 200.0, 0.25,
-            ("1", "IN"), ("2", "OUT"),
-        ),
-
-        // ---- Diodes & LEDs ----
-        "diode_sod123" | "diode" => two_pin_smd(
-            "diode_sod123", PartKind::Diode, "D_SOD-123", SymbolStyle::Diode,
-            3.2, 0.9, 1.1, 2.7, 1.6, 250.0, 0.5,
-            ("A", "1 ANODE +"), ("K", "2 C CATHODE -"),
-        ),
-        "schottky_sod123" | "schottky" => two_pin_smd(
-            "schottky_sod123", PartKind::Schottky, "D_SOD-123", SymbolStyle::Schottky,
-            3.2, 0.9, 1.1, 2.7, 1.6, 230.0, 0.5,
-            ("A", "1 ANODE +"), ("K", "2 C CATHODE -"),
-        ),
-        "zener_sod123" | "zener" => two_pin_smd(
-            "zener_sod123", PartKind::Zener, "D_SOD-123", SymbolStyle::Zener,
-            3.2, 0.9, 1.1, 2.7, 1.6, 250.0, 0.5,
-            ("A", "1 ANODE"), ("K", "2 C CATHODE"),
-        ),
-        "led_0603" | "led" => two_pin_smd(
-            "led_0603", PartKind::Led, "LED_0603_1608Metric", SymbolStyle::Led,
-            1.6, 0.8, 0.9, 1.6, 0.8, 350.0, 0.08,
-            ("A", "1 ANODE +"), ("K", "2 C CATHODE -"),
-        ),
-        "led_0805" => two_pin_smd(
-            "led_0805", PartKind::Led, "LED_0805_2012Metric", SymbolStyle::Led,
-            2.0, 1.0, 1.3, 2.0, 1.25, 280.0, 0.1,
-            ("A", "1 ANODE +"), ("K", "2 C CATHODE -"),
-        ),
-
-        // ---- Transistors (SOT-23) ----
-        "npn_sot23" | "npn" => build_spec(
-            "npn_sot23", PartKind::Npn, "SOT-23", SymbolStyle::Npn,
-            [2.9, 1.3, 3.8, 3.8, 350.0, 0.25],
-            "1|B|BASE|I|-0.95|1.1|0.7|0.9|R|0|L\n2|E|EMITTER|P|0.95|1.1|0.7|0.9|R|0|B\n3|C|COLLECTOR|P|0|-1.1|0.7|0.9|R|0|T",
-        ),
-        "pnp_sot23" | "pnp" => build_spec(
-            "pnp_sot23", PartKind::Pnp, "SOT-23", SymbolStyle::Pnp,
-            [2.9, 1.3, 3.8, 3.8, 350.0, 0.25],
-            "1|B|BASE|I|-0.95|1.1|0.7|0.9|R|0|L\n2|E|EMITTER|P|0.95|1.1|0.7|0.9|R|0|T\n3|C|COLLECTOR|P|0|-1.1|0.7|0.9|R|0|B",
-        ),
-        "nmos_sot23" | "nmos" => build_spec(
-            "nmos_sot23", PartKind::Nmos, "SOT-23", SymbolStyle::Nmos,
-            [2.9, 1.3, 3.8, 3.8, 350.0, 0.3],
-            "1|G|GATE|I|-0.95|1.1|0.7|0.9|R|0|L\n2|S|SOURCE|P|0.95|1.1|0.7|0.9|R|0|B\n3|D|DRAIN|P|0|-1.1|0.7|0.9|R|0|T",
-        ),
-        "pmos_sot23" | "pmos" => build_spec(
-            "pmos_sot23", PartKind::Pmos, "SOT-23", SymbolStyle::Pmos,
-            [2.9, 1.3, 3.8, 3.8, 350.0, 0.3],
-            "1|G|GATE|I|-0.95|1.1|0.7|0.9|R|0|L\n2|S|SOURCE|P|0.95|1.1|0.7|0.9|R|0|T\n3|D|DRAIN|P|0|-1.1|0.7|0.9|R|0|B",
-        ),
-        "mosfet_to252" | "dpak_nmos" => build_spec(
-            "mosfet_to252", PartKind::Nmos, "TO-252-2_DPAK", SymbolStyle::Nmos,
-            [6.6, 6.1, 7.8, 10.4, 50.0, 2.5],
-            "1|G|GATE|I|-2.28|3.8|1.3|2.2|R|0|L\n2|D|DRAIN TAB|P|0|-2.6|5.6|5.4|R|0|T\n3|S|SOURCE|P|2.28|3.8|1.3|2.2|R|0|B",
-        ),
-
-        // ---- Op-Amp (SOIC-8 standard pinout, e.g. TL071 / OPA134 / uA741) ----
-        "opamp_soic8" | "opamp" => build_spec(
-            "opamp_soic8", PartKind::OpAmp, "SOIC-8_3.9x4.9mm_P1.27mm", SymbolStyle::OpAmp,
-            [3.9, 4.9, 7.8, 5.8, 120.0, 0.6],
-            "1|NULL1|NC1|N|-2.7|-1.905|1.5|0.62|R|0|B\n2|INM|IN- - INV|I|-2.7|-0.635|1.5|0.62|R|0|L\n3|INP|IN+ + NONINV|I|-2.7|0.635|1.5|0.62|R|0|L\n4|VEE|V- VSS GND|Pi|-2.7|1.905|1.5|0.62|R|0|B\n5|NULL2|NC2|N|2.7|1.905|1.5|0.62|R|0|B\n6|OUT|VO Y|O|2.7|0.635|1.5|0.62|R|0|R\n7|VCC|V+ VDD|Pi|2.7|-0.635|1.5|0.62|R|0|T\n8|NC|NC3|N|2.7|-1.905|1.5|0.62|R|0|T",
-        ),
-
-        // ---- NE555 Timer (SOIC-8) ----
-        "timer555_soic8" | "ne555" | "555" => build_spec(
-            "timer555_soic8", PartKind::Timer555, "SOIC-8_3.9x4.9mm_P1.27mm", SymbolStyle::IcBox,
-            [3.9, 4.9, 7.8, 5.8, 120.0, 0.6],
-            "1|GND|VSS|G|-2.7|-1.905|1.5|0.62|R|0|B\n2|TRIG|TR|I|-2.7|-0.635|1.5|0.62|R|0|L\n3|OUT|Q|O|-2.7|0.635|1.5|0.62|R|0|R\n4|RST|RESET|I|-2.7|1.905|1.5|0.62|R|0|T\n5|CV|CTRL|P|2.7|1.905|1.5|0.62|R|0|R\n6|THRES|THR|I|2.7|0.635|1.5|0.62|R|0|L\n7|DIS|DISCH|O|2.7|-0.635|1.5|0.62|R|0|L\n8|VCC|VDD|Pi|2.7|-1.905|1.5|0.62|R|0|T",
-        ),
-
-        // ---- LDO Voltage Regulators ----
-        "ldo_sot223" | "ams1117" | "ldo" => build_spec(
-            "ldo_sot223", PartKind::Ldo, "SOT-223-3_TabPin2", SymbolStyle::IcBox,
-            [6.5, 3.5, 7.8, 8.4, 90.0, 1.0],
-            "1|GND|ADJ|G|-2.3|3.1|1.1|1.6|R|0|B\n2|OUT|VOUT|Po|0|3.1|1.1|1.6|R|0|R\n3|IN|VIN|Pi|2.3|3.1|1.1|1.6|R|0|L\n4|TAB|OUT_TAB|N|0|-3.1|3.4|1.6|R|0|T",
-        ),
-        "ldo_sot23_5" => build_spec(
-            "ldo_sot23_5", PartKind::Ldo, "SOT-23-5", SymbolStyle::IcBox,
-            [2.9, 1.6, 4.0, 4.4, 220.0, 0.4],
-            "1|IN|VIN|Pi|-0.95|1.3|0.55|1|R|0|L\n2|GND|VSS|G|0|1.3|0.55|1|R|0|B\n3|EN|SHDN|I|0.95|1.3|0.55|1|R|0|L\n4|NC|BYP|N|0.95|-1.3|0.55|1|R|0|B\n5|OUT|VOUT|Po|-0.95|-1.3|0.55|1|R|0|R",
-        ),
-
-        // ---- Crystal 3225 SMD ----
-        "xtal_3225" | "crystal" | "xtal" => build_spec(
-            "xtal_3225", PartKind::Crystal, "Crystal_SMD_3225-4Pin_3.2x2.5mm", SymbolStyle::Crystal,
-            [3.2, 2.5, 4.4, 3.6, 200.0, 0.01],
-            "1|X1|IN XI|P|-1.1|0.85|1.1|0.9|R|0|L\n2|GND1|GND|G|1.1|0.85|1.1|0.9|R|0|B\n3|X2|OUT XO|P|1.1|-0.85|1.1|0.9|R|0|R\n4|GND2|SHIELD|N|-1.1|-0.85|1.1|0.9|R|0|B",
-        ),
-
-        // ---- Tactile Switch & Voltage-Controlled Switch ----
-        "tact_sw" | "switch" | "button" => build_spec(
-            "tact_sw", PartKind::Switch, "SW_SPST_SMD_4.5x4.5mm", SymbolStyle::Switch,
-            [4.5, 4.5, 7.4, 5.6, 200.0, 0.05],
-            "1|A|IN|P|-2.8|0|1.2|1.4|R|0|L\n2|B|OUT|P|2.8|0|1.2|1.4|R|0|R",
-        ),
-        "sw" | "vsw" | "vswitch" | "switch_vc" => build_spec(
-            "sw", PartKind::VSwitch, "SW_VC_4Pin_3.2x2.8mm", SymbolStyle::IcBox,
-            [3.2, 2.8, 5.4, 4.2, 90.0, 1.5],
-            "1|IN|D A P S1 POS|P|-1.6|-0.75|0.9|0.6|R|0|L\n2|OUT|S B N S2 NEG|P|1.6|-0.75|0.9|0.6|R|0|R\n3|CTRL_P|CTRL G GATE CP VP|I|-1.6|0.75|0.9|0.6|R|0|T\n4|CTRL_N|REF CN VN GND|I|1.6|0.75|0.9|0.6|R|0|B",
-        ),
-
-        // ---- I2C Sensor (8-pin SOIC/LGA breakout footprint, e.g. BME280 / SHT40) ----
-        "i2c_sensor_lga8" | "i2c_sensor" | "bme280" => build_spec(
-            "i2c_sensor_lga8", PartKind::Sensor, "LGA-8_4.2x5.0mm_P1.27mm", SymbolStyle::IcBox,
-            [3.4, 4.6, 6.8, 5.6, 150.0, 0.05],
-            "1|VDD|VCC 3V3|Pi|-2.1|-1.905|1.2|0.65|R|0|T\n2|GND|VSS|G|-2.1|-0.635|1.2|0.65|R|0|B\n3|SCL|SCK|I|-2.1|0.635|1.2|0.65|R|0|L\n4|SDA|SDI|B|-2.1|1.905|1.2|0.65|R|0|L\n5|ADDR|SDO|I|2.1|1.905|1.2|0.65|R|0|R\n6|CSB|CS|I|2.1|0.635|1.2|0.65|R|0|R\n7|INT|DRDY|O|2.1|-0.635|1.2|0.65|R|0|R\n8|NC||N|2.1|-1.905|1.2|0.65|R|0|R",
-        ),
-
-        // ---- MCU Modules: RP2040 / ESP32 / STM32 ----
-        "rp2040_mod" | "rp2040" => build_mcu_module(
-            "rp2040_mod", "RP2040_Stamp_16Pin_P2.54mm", 14.0, 21.0, 2.54,
-            "1|VDD|VCC 3V3 V3V3|Pi|T\n2|GND|VSS|G|B\n3|XIN|OSC_IN|I|L\n4|XOUT|OSC_OUT|O|L\n5|RUN|RST RESET|I|L\n6|BOOT|BOOTSEL|I|L\n7|USB_DP|DP D+|B|L\n8|USB_DN|DN D-|B|L",
-            "9|SDA|GP4 I2C_SDA|B|R\n10|SCL|GP5 I2C_SCL|B|R\n11|LED_IO|GP25 STAT|O|R\n12|TX|GP0 UART_TX|O|R\n13|RX|GP1 UART_RX|I|R\n14|GPIO2|GP2|B|R\n15|GPIO3|GP3|B|R\n16|ADC0|GP26|I|R",
-        ),
-        "esp32_mod" | "esp32" => build_mcu_module(
-            "esp32_mod", "ESP32_C3_Module_16Pin_P2.0mm", 14.0, 18.0, 2.0,
-            "1|VDD|VCC 3V3 V3V3|Pi|T\n2|GND|VSS|G|B\n3|EN|RST RESET|I|L\n4|BOOT|IO9|I|L\n5|USB_DP|IO19 DP|B|L\n6|USB_DN|IO18 DN|B|L\n7|IO0|ADC0|B|L\n8|IO1|ADC1|B|L",
-            "9|SDA|IO4|B|R\n10|SCL|IO5|B|R\n11|LED_IO|IO8 STAT|O|R\n12|TX|IO21|O|R\n13|RX|IO20|I|R\n14|IO6|SCLK|B|R\n15|IO7|MOSI|B|R\n16|IO10|CS|B|R",
-        ),
         "bga_16" | "bga16" | "bga_4x4" => build_bga_16(),
         "qfn_32" | "qfn32" => build_qfn_32(),
-        "stm32_lqfp32" | "stm32" => build_mcu_module(
-            "stm32_lqfp32", "STM32_Module_16Pin_P2.0mm", 12.0, 18.0, 2.0,
-            "1|VDD|VCC 3V3|Pi|T\n2|GND|VSS|G|B\n3|NRST|RST|I|L\n4|BOOT0|BOOT|I|L\n5|OSC_IN|XIN|I|L\n6|OSC_OUT|XOUT|O|L\n7|SWDIO||B|L\n8|SWCLK||I|L",
-            "9|SDA|PB7|B|R\n10|SCL|PB6|B|R\n11|LED_IO|PA5|O|R\n12|TX|PA9|O|R\n13|RX|PA10|I|R\n14|PA0|ADC0|B|R\n15|PA1|ADC1|B|R\n16|PA2|ADC2|B|R",
-        ),
-
-        // ---- Connectors ----
-        "usb_c_power" | "usb_c" | "usbc" => build_spec(
-            "usb_c_power", PartKind::Connector, "USB_C_Receptacle_HRO_TYPE-C-31-M-12", SymbolStyle::Connector,
-            [7.4, 9.0, 9.2, 10.6, 80.0, 15.0],
-            "1|VBUS|5V PWR|Po|3.2|-3.125|1.4|0.8|R|0|R\n2|CC1||P|3.2|-1.875|1.4|0.8|R|0|R\n3|DP|D+|B|3.2|-0.625|1.4|0.8|R|0|R\n4|DN|D-|B|3.2|0.625|1.4|0.8|R|0|R\n5|CC2||P|3.2|1.875|1.4|0.8|R|0|R\n6|GND|VSS|G|3.2|3.125|1.4|0.8|R|0|R",
-        ),
-        "audio_jack" | "jack_3v5" => build_spec(
-            "audio_jack", PartKind::Connector, "Jack_3.5mm_TRS_Horizontal", SymbolStyle::Connector,
-            [8.0, 6.0, 9.4, 7.6, 100.0, 1.0],
-            "1|TIP|SIG IN OUT L|P|2.5|-2|1.7|1.7|C|1|R\n2|RING|R|N|2.5|0|1.7|1.7|C|1|R\n3|SLEEVE|GND|G|2.5|2|1.7|1.7|C|1|R",
-        ),
         "header_1x2" | "conn_1x2" => build_header_1xn("header_1x2", 2),
         "header_1x3" | "conn_1x3" => build_header_1xn("header_1x3", 3),
         "header_1x4" | "conn_1x4" => build_header_1xn("header_1x4", 4),
         "header_1x6" | "conn_1x6" => build_header_1xn("header_1x6", 6),
         "header_2x4" | "conn_2x4" => build_header_2xn("header_2x4", 4),
-        "tp_1mm" | "tp" | "testpoint" | "testpoint_1mm" => build_spec(
-            "tp_1mm", PartKind::TestPoint, "TestPoint_Pad_D1.0mm", SymbolStyle::Connector,
-            [1.0, 1.0, 1.8, 1.8, 100.0, 0.5],
-            "1|TP|P PAD IN SIG|P|0|0|1|1|C|0|L",
-        ),
         _ => return None,
     };
     Some(spec)

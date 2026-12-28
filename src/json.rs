@@ -30,6 +30,25 @@ impl Json {
         )
     }
 
+    #[inline(never)]
+    pub fn kv_push(out: &mut Vec<Json>, keys: &str, vals: Vec<Json>) {
+        out.push(Self::kv(keys, vals));
+    }
+
+    #[inline(never)]
+    pub fn str_arr(items: &[String]) -> Self {
+        let mut out = Vec::with_capacity(items.len());
+        for s in items {
+            out.push(Self::Str(s.clone()));
+        }
+        Self::Array(out)
+    }
+
+    #[inline(never)]
+    pub fn s(v: &str) -> Self {
+        Self::Str(v.to_string())
+    }
+
     pub fn str_val(s: impl Into<String>) -> Self {
         Self::Str(s.into())
     }

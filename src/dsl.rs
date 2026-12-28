@@ -18,6 +18,11 @@ fn err_at(line: usize, col: usize, msg: &str) -> String {
     format!("line {line}:{col}: {msg}")
 }
 
+#[inline(never)]
+fn err_kv(line: usize, col: usize, msg: &str, arg: &str) -> String {
+    format!("line {line}:{col}: {msg} '{arg}'")
+}
+
 #[derive(Clone, PartialEq)]
 enum TokKind {
     Ident(String),
@@ -271,6 +276,42 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
+struct SimClause {
+    kvs: Vec<(String, f64)>,
+    named: Vec<(String, String)>,
+    range: Option<(f64, f64)>,
+    bare: Option<String>,
+}
+
+impl SimClause {
+    #[inline(never)]
+    fn opt_num(&self, keys: &str) -> Option<f64> {
+        self.kvs
+            .iter()
+            .rev()
+            .find(|(k, _)| keys.split('|').any(|a| k == a))
+            .map(|(_, v)| *v)
+    }
+    #[inline(never)]
+    fn num(&self, keys: &str, default: f64) -> f64 {
+        self.opt_num(keys).unwrap_or(default)
+    }
+    #[inline(never)]
+    fn name(&self, keys: &str) -> Option<String> {
+        self.named
+            .iter()
+            .rev()
+            .find(|(k, _)| keys.split('|').any(|a| k == a))
+            .map(|(_, v)| v.clone())
+    }
+    #[inline(never)]
+    fn req_name(&self, keys: &str, line: usize, col: usize, msg: &str) -> Result<String, String> {
+        self.name(keys)
+            .or_else(|| self.bare.clone())
+            .ok_or_else(|| err_at(line, col, msg))
+    }
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -286,12 +327,16 @@ impl Parser {
         }
     }
 
+    #[inline(never)]
     fn peek(&self) -> &Token {
-        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+        self.peek_offset(0)
     }
 
+    #[inline(never)]
     fn peek_offset(&self, off: usize) -> &Token {
-        &self.tokens[(self.pos + off).min(self.tokens.len() - 1)]
+        static EOF_TOK: Token = Token { kind: TokKind::Eof, line: 0, col: 0 };
+        let last = self.tokens.len().saturating_sub(1);
+        self.tokens.get((self.pos + off).min(last)).unwrap_or(&EOF_TOK)
     }
 
     #[inline(never)]
@@ -303,6 +348,7 @@ impl Parser {
         tok
     }
 
+    #[inline(never)]
     fn skip_semis(&mut self) {
         while matches!(self.peek().kind, TokKind::Semi) {
             self.bump();
@@ -338,9 +384,21 @@ impl Parser {
     #[inline(never)]
     fn expect_eng(&mut self) -> Result<f64, String> {
         let (raw, line, col) = self.expect_atom()?;
-        let v = parse_eng_value(&raw).map_err(|e| format!("line {line}:{col}: {e}"))?;
+        let v = parse_eng_value(&raw).map_err(|e| err_at(line, col, &e))?;
         if !v.is_finite() {
-            return Err(format!("line {line}:{col}: non-finite numeric value '{raw}'"));
+            return Err(err_kv(line, col, "non-finite numeric value", &raw));
+        }
+        Ok(v)
+    }
+
+    #[inline(never)]
+    fn parse_board_num(&mut self, line: usize, col: usize, lo: f64, hi: f64, name: &str) -> Result<f64, String> {
+        if matches!(self.peek().kind, TokKind::Colon | TokKind::Eq) {
+            self.bump();
+        }
+        let v = self.expect_eng()?;
+        if !(lo..=hi).contains(&v) {
+            return Err(format!("line {line}:{col}: {name} {v} out of range ({lo}..{hi})"));
         }
         Ok(v)
     }
@@ -553,60 +611,18 @@ impl Parser {
                         "blue" => MaskColor::Blue,
                         "red" => MaskColor::Red,
                         "white" => MaskColor::White,
-                        other => return Err(format!("line {vline}:{vcol}: unknown mask color '{other}'")),
+                        other => return Err(err_kv(vline, vcol, "unknown mask color", other)),
                     };
                 }
                 "rules" => {
                     self.parse_rules(&mut board.rules)?;
                 }
-                "thickness" | "thickness_mm" => {
-                    self.expect_tok(&TokKind::Colon)?;
-                    let v = self.expect_eng()?;
-                    if !(0.2..=6.0).contains(&v) {
-                        return Err(format!("line {line}:{col}: board thickness {v}mm out of range (0.2..6.0mm)"));
-                    }
-                    board.thickness_mm = v;
-                }
-                "substrate_er" | "er" | "dk" => {
-                    self.expect_tok(&TokKind::Colon)?;
-                    let v = self.expect_eng()?;
-                    if !(1.0..=30.0).contains(&v) {
-                        return Err(format!("line {line}:{col}: substrate_er {v} out of range (1.0..30.0)"));
-                    }
-                    board.substrate_er = v;
-                }
-                "tan_delta" | "df" | "loss_tangent" => {
-                    self.expect_tok(&TokKind::Colon)?;
-                    let v = self.expect_eng()?;
-                    if !(0.0..=0.5).contains(&v) {
-                        return Err(format!("line {line}:{col}: tan_delta {v} out of range (0.0..0.5)"));
-                    }
-                    board.tan_delta = v;
-                }
-                "copper_oz" | "copper" => {
-                    self.expect_tok(&TokKind::Colon)?;
-                    let v = self.expect_eng()?;
-                    if !(0.25..=6.0).contains(&v) {
-                        return Err(format!("line {line}:{col}: copper_oz {v} out of range (0.25..6.0 oz)"));
-                    }
-                    board.copper_oz = v;
-                }
-                "prepreg" | "prepreg_mm" => {
-                    self.expect_tok(&TokKind::Colon)?;
-                    let v = self.expect_eng()?;
-                    if !(0.05..=2.0).contains(&v) {
-                        return Err(format!("line {line}:{col}: prepreg {v}mm out of range (0.05..2.0mm)"));
-                    }
-                    board.prepreg_mm = Some(v);
-                }
-                "stitch_gnd" | "gnd_stitch" => {
-                    self.expect_tok(&TokKind::Colon)?;
-                    let v = self.expect_eng()?;
-                    if !(1.0..=50.0).contains(&v) {
-                        return Err(format!("line {line}:{col}: stitch_gnd {v}mm out of range (1.0..50.0mm)"));
-                    }
-                    board.stitch_gnd_mm = Some(v);
-                }
+                "thickness" | "thickness_mm" => board.thickness_mm = self.parse_board_num(line, col, 0.2, 6.0, "thickness")?,
+                "substrate_er" | "er" | "dk" => board.substrate_er = self.parse_board_num(line, col, 1.0, 30.0, "substrate_er")?,
+                "tan_delta" | "df" | "loss_tangent" => board.tan_delta = self.parse_board_num(line, col, 0.0, 0.5, "tan_delta")?,
+                "copper_oz" | "copper" => board.copper_oz = self.parse_board_num(line, col, 0.25, 6.0, "copper_oz")?,
+                "prepreg" | "prepreg_mm" => board.prepreg_mm = Some(self.parse_board_num(line, col, 0.05, 2.0, "prepreg")?),
+                "stitch_gnd" | "gnd_stitch" => board.stitch_gnd_mm = Some(self.parse_board_num(line, col, 1.0, 50.0, "stitch_gnd")?),
                 "thermal_vias" | "thermal_via" => {
                     if matches!(self.peek().kind, TokKind::Colon | TokKind::Eq) {
                         self.bump();
@@ -614,16 +630,7 @@ impl Parser {
                     let (v, _, _) = self.expect_atom()?;
                     board.thermal_vias = matches!(v.to_ascii_lowercase().as_str(), "true" | "on" | "yes" | "1");
                 }
-                "corner_radius" | "corner_r" | "radius" => {
-                    if matches!(self.peek().kind, TokKind::Colon | TokKind::Eq) {
-                        self.bump();
-                    }
-                    let v = self.expect_eng()?;
-                    if !(0.0..=25.0).contains(&v) {
-                        return Err(format!("line {line}:{col}: corner_radius {v}mm out of range (0..25mm)"));
-                    }
-                    board.corner_radius_mm = v;
-                }
+                "corner_radius" | "corner_r" | "radius" => board.corner_radius_mm = self.parse_board_num(line, col, 0.0, 25.0, "corner_radius")?,
                 "mounting_hole" | "mount_hole" => {
                     if matches!(self.peek().kind, TokKind::Colon) {
                         self.bump();
@@ -760,9 +767,7 @@ impl Parser {
                         tol_mm,
                     });
                 }
-                other => {
-                    return Err(format!("line {line}:{col}: unknown board property '{other}'"));
-                }
+                other => return Err(err_kv(line, col, "unknown board property", other)),
             }
             self.skip_semis();
         }
@@ -786,7 +791,7 @@ impl Parser {
                 "via_drill" => rules.via_drill_mm = val,
                 "via_size" | "via_diameter" => rules.via_size_mm = val,
                 "edge_clearance" => rules.edge_clearance_mm = val,
-                other => return Err(format!("line {line}:{col}: unknown design rule '{other}'")),
+                other => return Err(err_kv(line, col, "unknown design rule", other)),
             }
             self.skip_semis();
         }
@@ -854,7 +859,7 @@ impl Parser {
 
         let key = name.to_ascii_lowercase();
         if subckts.iter().any(|(k, _)| k == &key) {
-            return Err(format!("line {line}:{col}: duplicate subckt '{name}'"));
+            return Err(err_kv(line, col, "duplicate subckt", &name));
         }
         subckts.push((
             key,
@@ -963,7 +968,7 @@ impl Parser {
                     }
                 }
                 load_kicad_mod(&fp_path)
-                    .map_err(|e| format!("line {fline}:{fcol}: {e}"))?
+                    .map_err(|e| err_at(fline, fcol, &e))?
             } else {
                 let Some(found) = lookup_component(&part_type) else {
                     return Err(format!(
@@ -975,7 +980,7 @@ impl Parser {
 
             let key_upper = designator.to_ascii_uppercase();
             if part_index.contains_key(&key_upper) {
-                return Err(format!("line {line}:{col}: duplicate part designator '{designator}'"));
+                return Err(err_kv(line, col, "duplicate part designator", &designator));
             }
 
             let mut value_str = spec.type_name.clone();
@@ -1058,6 +1063,27 @@ impl Parser {
                         }
                         self.expect_tok(&TokKind::RParen)?;
                         fixed_placement = Some((x, y, rot));
+                    }
+                } else if matches!(self.peek_offset(1).kind, TokKind::Eq) {
+                    let (pk, _, _) = self.expect_atom()?;
+                    self.expect_tok(&TokKind::Eq)?;
+                    let (raw_v, pline, pcol) = self.expect_atom()?;
+                    if raw_v.starts_with('$') {
+                        if part_param_exprs.is_none() {
+                            return Err(format!(
+                                "line {pline}:{pcol}: parameter reference '{raw_v}' is only valid inside a subckt"
+                            ));
+                        }
+                        p_exprs.insert(pk.to_ascii_lowercase(), raw_v);
+                    } else {
+                        let pv = parse_eng_value(&raw_v)
+                            .map_err(|e| format!("line {pline}:{pcol}: {e}"))?;
+                        if !pv.is_finite() {
+                            return Err(format!(
+                                "line {pline}:{pcol}: non-finite numeric value '{raw_v}'"
+                            ));
+                        }
+                        params.insert(pk.to_ascii_lowercase(), pv);
                     }
                 } else {
                     break;
@@ -1177,9 +1203,7 @@ impl Parser {
                             self.expect_tok(&TokKind::RParen)?;
                         }
                     }
-                    other => {
-                        return Err(format!("line {line}:{col}: unknown net attribute '@{other}'"));
-                    }
+                    other => return Err(err_kv(line, col, "unknown net attribute", other)),
                 }
             }
 
@@ -1236,6 +1260,44 @@ impl Parser {
     #[inline(never)]
     fn parse_first_name_parens(&mut self) -> Result<Option<String>, String> {
         Ok(self.parse_name_list_parens()?.into_iter().next())
+    }
+
+    #[inline(never)]
+    fn parse_sim_clause(&mut self, named_kws: &str) -> Result<SimClause, String> {
+        let mut c = SimClause {
+            kvs: Vec::new(),
+            named: Vec::new(),
+            range: None,
+            bare: None,
+        };
+        if matches!(self.peek().kind, TokKind::LParen) {
+            c.bare = self.parse_first_name_parens()?;
+        }
+        loop {
+            if let Some((k, v)) = self.try_kv_eng()? {
+                c.kvs.push((k, v));
+                if matches!(self.peek().kind, TokKind::Comma) {
+                    self.bump();
+                }
+            } else if let Some(rng) = self.try_range_eng()? {
+                c.range = Some(rng);
+            } else if self.eat_kw("pts|points") {
+                c.kvs.push(("pts".to_string(), self.expect_eng()?));
+            } else if !named_kws.is_empty()
+                && matches!(self.peek_offset(1).kind, TokKind::LParen)
+                && let TokKind::Ident(ref raw_k) = self.peek().kind
+                && named_kws.split('|').any(|a| raw_k.eq_ignore_ascii_case(a))
+            {
+                let k = raw_k.to_ascii_lowercase();
+                self.bump();
+                if let Some(s) = self.parse_first_name_parens()? {
+                    c.named.push((k, s));
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(c)
     }
 
     #[inline(never)]
@@ -1430,30 +1492,15 @@ impl Parser {
                     } else {
                         self.expect_atom()?.0
                     };
-                    let mut max_overshoot_pct = 15.0_f64;
-                    let mut r_source_ohm = 15.0_f64;
-                    let mut r_load_ohm = 1e6_f64;
-                    let mut rise_s = 0.25e-9_f64;
-                    while let Some((k, v)) = self.try_kv_eng()? {
-                        match k.as_str() {
-                            "max_overshoot" | "overshoot" | "max_os" => {
-                                max_overshoot_pct = if v <= 1.0 && v > 0.0 { v * 100.0 } else { v }.max(0.5);
-                            }
-                            "rs" | "r_source" | "r_drv" => r_source_ohm = v.max(0.1),
-                            "rl" | "r_load" => r_load_ohm = v.max(1.0),
-                            "rise" | "tr" | "t_rise" => rise_s = v.max(1e-12),
-                            _ => {}
-                        }
-                        if matches!(self.peek().kind, TokKind::Comma) {
-                            self.bump();
-                        }
-                    }
+                    let c = self.parse_sim_clause("")?;
+                    let raw_os = c.num("max_overshoot|overshoot|max_os", 15.0);
+                    let max_overshoot_pct = if raw_os <= 1.0 && raw_os > 0.0 { raw_os * 100.0 } else { raw_os }.max(0.5);
                     sim.tline_nets.push(TLineNetAuditSpec {
                         net_name,
                         max_overshoot_pct,
-                        r_source_ohm,
-                        r_load_ohm,
-                        rise_s,
+                        r_source_ohm: c.num("rs|r_source|r_drv", 15.0).max(0.1),
+                        r_load_ohm: c.num("rl|r_load", 1e6).max(1.0),
+                        rise_s: c.num("rise|tr|t_rise", 0.25e-9).max(1e-12),
                     });
                 }
                 "op" => {
@@ -1487,41 +1534,18 @@ impl Parser {
                     let f_start = self.expect_eng()?;
                     self.expect_tok(&TokKind::DotDot)?;
                     let f_stop = self.expect_eng()?;
-                    let mut points = 120usize;
-                    let mut input_source = String::new();
-                    let mut output_net = String::new();
-                    let mut max_peak_db: Option<f64> = None;
-                    loop {
-                        if let Some((k, v)) = self.try_kv_eng()? {
-                            if matches!(k.as_str(), "max_peak" | "max_peaking" | "peak_limit") {
-                                max_peak_db = Some(v.max(0.0));
-                            }
-                        } else if self.eat_kw("pts|points") {
-                            points = self.expect_eng()? as usize;
-                        } else if self.eat_kw("input|in") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                input_source = s;
-                            }
-                        } else if self.eat_kw("output|out|probe") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                output_net = s;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    if input_source.is_empty()
-                        && let Some(first_src) = sim.sources.first()
-                    {
-                        input_source = first_src.name.clone();
-                    }
+                    let c = self.parse_sim_clause("input|in|output|out|probe")?;
+                    let input_source = c
+                        .name("input|in")
+                        .or_else(|| sim.sources.first().map(|s| s.name.clone()))
+                        .unwrap_or_default();
                     sim.analyses.push(AnalysisSpec::Ac {
                         f_start,
                         f_stop,
-                        points: points.clamp(10, 2000),
+                        points: (c.num("pts|points", 120.0) as usize).clamp(10, 2000),
                         input_source,
-                        output_net,
-                        max_peak_db,
+                        output_net: c.name("output|out|probe").unwrap_or_default(),
+                        max_peak_db: c.opt_num("max_peak|max_peaking|peak_limit").map(|v| v.max(0.0)),
                     });
                 }
                 "tran" => {
@@ -1653,109 +1677,52 @@ impl Parser {
                     });
                 }
                 "stability" | "stab" => {
-                    // stability [output(VOUT)] [min_pm=45] [min_gm=6] [max_peak=6]
-                    let mut min_pm_deg = 45.0_f64;
-                    let mut min_gm_db = 6.0_f64;
-                    let mut max_peaking_db = 6.0_f64;
-                    let mut output_net: Option<String> = None;
-                    loop {
-                        if let Some((k, v)) = self.try_kv_eng()? {
-                            match k.as_str() {
-                                "pm" | "min_pm" | "phase_margin" => min_pm_deg = v.clamp(0.0, 180.0),
-                                "gm" | "min_gm" | "gain_margin" => min_gm_db = v.clamp(0.0, 60.0),
-                                "peak" | "max_peak" | "peaking" => max_peaking_db = v.clamp(0.0, 40.0),
-                                _ => {}
-                            }
-                        } else if self.eat_kw("output|out|probe") {
-                            output_net = self.parse_first_name_parens()?;
-                        } else {
-                            break;
-                        }
-                    }
+                    let c = self.parse_sim_clause("output|out|probe")?;
                     sim.analyses.push(AnalysisSpec::Stability {
-                        min_pm_deg,
-                        min_gm_db,
-                        max_peaking_db,
-                        output_net,
+                        min_pm_deg: c.num("pm|min_pm|phase_margin", 45.0).clamp(0.0, 180.0),
+                        min_gm_db: c.num("gm|min_gm|gain_margin", 6.0).clamp(0.0, 60.0),
+                        max_peaking_db: c.num("peak|max_peak|peaking", 6.0).clamp(0.0, 40.0),
+                        output_net: c.name("output|out|probe"),
                     });
                 }
                 "pdn" => {
-                    // pdn rail(V3V3) [z_target=0.25] [v_ripple=50mV i_step=0.2A] [f_start=1e3 f_stop=1e8] [points=60]
-                    let mut rail_net = String::new();
-                    let mut z_target_ohm: Option<f64> = None;
-                    let mut v_ripple: Option<f64> = None;
-                    let mut i_step: Option<f64> = None;
-                    let mut f_start = 1e3_f64;
-                    let mut f_stop = 1e8_f64;
-                    let mut points = 80usize;
-                    loop {
-                        if let Some((k, v)) = self.try_kv_eng()? {
-                            match k.as_str() {
-                                "z_target" | "ztarget" | "target" => z_target_ohm = Some(v.max(1e-4)),
-                                "v_ripple" | "vripple" | "dv" => v_ripple = Some(v.abs()),
-                                "i_step" | "istep" | "di" => i_step = Some(v.abs()),
-                                "f_start" | "fstart" => f_start = v.max(1.0),
-                                "f_stop" | "fstop" => f_stop = v.max(10.0),
-                                "points" | "pts" => points = (v.round() as usize).clamp(16, 2000),
-                                _ => {}
-                            }
-                        } else if let Some((a, b)) = self.try_range_eng()? {
-                            f_start = a.max(1.0);
-                            f_stop = b.max(10.0);
-                        } else if self.eat_kw("rail|net|probe|output") {
-                            if let Some(r) = self.parse_first_name_parens()? {
-                                rail_net = r;
-                            }
-                        } else if self.eat_kw("pts|points") {
-                            points = (self.expect_eng()?.round() as usize).clamp(16, 2000);
-                        } else {
-                            break;
+                    let c = self.parse_sim_clause("rail|net|probe|output")?;
+                    let rail_net = c.req_name("rail|net|probe|output", line, col, "pdn analysis requires rail(NET)")?;
+                    let (f_start, f_stop) = c.range.unwrap_or((
+                        c.num("f_start|fstart", 1e3),
+                        c.num("f_stop|fstop", 1e8),
+                    ));
+                    let f_start = f_start.max(1.0);
+                    let f_stop = f_stop.max(10.0).max(f_start * 10.0);
+                    let z_target = c.opt_num("z_target|ztarget|target").map(|v| v.max(1e-4)).unwrap_or_else(|| {
+                        match (c.opt_num("v_ripple|vripple|dv"), c.opt_num("i_step|istep|di")) {
+                            (Some(dv), Some(di)) if di.abs() > 1e-9 => (dv.abs() / di.abs()).max(1e-4),
+                            _ => 0.25,
                         }
-                    }
-                    if rail_net.is_empty() {
-                        return Err(err_at(line, col, "pdn analysis requires rail(NET)"));
-                    }
-                    let z_target = z_target_ohm.unwrap_or_else(|| match (v_ripple, i_step) {
-                        (Some(dv), Some(di)) if di > 1e-9 => (dv / di).max(1e-4),
-                        _ => 0.25,
                     });
                     sim.analyses.push(AnalysisSpec::Pdn {
                         rail_net,
                         z_target_ohm: z_target,
                         f_start,
-                        f_stop: f_stop.max(f_start * 10.0),
-                        points,
+                        f_stop,
+                        points: (c.num("points|pts", 80.0).round() as usize).clamp(16, 2000),
                     });
                 }
                 "noise" => {
                     let f_start = self.expect_eng()?;
                     self.expect_tok(&TokKind::DotDot)?;
                     let f_stop = self.expect_eng()?;
-                    let mut points = 120usize;
-                    let mut output_net = String::new();
-                    let mut ref_signal_vrms = 1.0_f64;
-                    loop {
-                        if self.eat_kw("pts|points") {
-                            points = self.expect_eng()? as usize;
-                        } else if self.eat_kw("output|out|probe") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                output_net = s;
-                            }
-                        } else if self.eat_kw("ref|vref") {
-                            self.expect_tok(&TokKind::LParen)?;
-                            ref_signal_vrms = self.expect_eng()?.abs().max(1e-6);
-                            self.expect_tok(&TokKind::RParen)?;
-                        } else {
-                            break;
-                        }
-                    }
-                    if output_net.is_empty() {
-                        return Err(err_at(line, col, "noise analysis requires output(NET)"));
-                    }
+                    let c = self.parse_sim_clause("output|out|probe|ref|vref")?;
+                    let output_net = c.req_name("output|out|probe", line, col, "noise analysis requires output(NET)")?;
+                    let ref_signal_vrms = c
+                        .name("ref|vref")
+                        .and_then(|s| parse_eng_value(&s).ok())
+                        .map(|v| v.abs().max(1e-6))
+                        .unwrap_or(1.0);
                     sim.analyses.push(AnalysisSpec::Noise {
                         f_start,
                         f_stop,
-                        points: points.clamp(16, 2000),
+                        points: (c.num("pts|points", 120.0) as usize).clamp(16, 2000),
                         output_net,
                         ref_signal_vrms,
                     });
@@ -1805,9 +1772,7 @@ impl Parser {
                         }
                     }
                     if log_scale && (start <= 0.0 || stop <= 0.0) {
-                        return Err(format!(
-                            "line {line}:{col}: log param_sweep requires positive start/stop values"
-                        ));
+                        return Err(err_at(line, col, "log param_sweep requires positive start/stop values"));
                     }
                     sim.analyses.push(AnalysisSpec::ParamSweep {
                         target,
@@ -1819,122 +1784,43 @@ impl Parser {
                     });
                 }
                 "sparam" | "sp" => {
-                    // sparam 1kHz..100MHz pts 100 z0=50ohm port1(VIN) port2(VOUT)
                     let f_start = self.expect_eng()?;
                     self.expect_tok(&TokKind::DotDot)?;
                     let f_stop = self.expect_eng()?;
-                    let mut points = 100usize;
-                    let mut z0_ohm = 50.0_f64;
-                    let mut port1_net = String::new();
-                    let mut port2_net = String::new();
-                    loop {
-                        if let Some((k, v)) = self.try_kv_eng()? {
-                            if matches!(k.as_str(), "z0" | "r0" | "zref") {
-                                z0_ohm = v.max(1.0);
-                            }
-                        } else if self.eat_kw("pts|points") {
-                            points = self.expect_eng()?.round() as usize;
-                        } else if self.eat_kw("port1|p1|in|input") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                port1_net = s;
-                            }
-                        } else if self.eat_kw("port2|p2|out|output") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                port2_net = s;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    if port1_net.is_empty() || port2_net.is_empty() {
-                        return Err(format!(
-                            "line {line}:{col}: sparam analysis requires port1(NET1) and port2(NET2)"
-                        ));
-                    }
+                    let c = self.parse_sim_clause("port1|p1|in|input|port2|p2|out|output")?;
+                    let port1_net = c.req_name("port1|p1|in|input", line, col, "sparam requires port1/port2")?;
+                    let port2_net = c.req_name("port2|p2|out|output", line, col, "sparam requires port1/port2")?;
                     sim.analyses.push(AnalysisSpec::SParam {
                         f_start,
                         f_stop,
-                        points: points.clamp(5, 2000),
-                        z0_ohm,
+                        points: (c.num("pts|points", 100.0).round() as usize).clamp(5, 2000),
+                        z0_ohm: c.num("z0|r0|zref", 50.0).max(1.0),
                         port1_net,
                         port2_net,
                     });
                 }
                 "zin" | "zout" => {
-                    let is_input = kw.eq_ignore_ascii_case("zin");
-                    let mut node_net = String::new();
-                    let mut f_start = 100.0_f64;
-                    let mut f_stop = 10_000_000.0_f64;
-                    let mut points = 40usize;
-                    loop {
-                        if let Some((k, v)) = self.try_kv_eng()? {
-                            match k.as_str() {
-                                "f_start" | "start" => f_start = v,
-                                "f_stop" | "stop" => f_stop = v,
-                                "points" | "pts" => points = v.round() as usize,
-                                _ => {}
-                            }
-                        } else if self.eat_kw("node|net|port|output|input") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                node_net = s;
-                            }
-                        } else if self.eat_kw("pts|points") {
-                            points = self.expect_eng()?.round() as usize;
-                        } else {
-                            break;
-                        }
-                    }
-                    if node_net.is_empty() {
-                        return Err(format!("line {line}:{col}: {kw} requires node(NET)"));
-                    }
+                    let c = self.parse_sim_clause("node|net|port|output|input")?;
+                    let node_net = c.req_name("node|net|port|output|input", line, col, "zin/zout requires node(NET)")?;
                     sim.analyses.push(AnalysisSpec::Impedance {
-                        is_input,
+                        is_input: kw.eq_ignore_ascii_case("zin"),
                         node_net,
-                        f_start,
-                        f_stop,
-                        points: points.clamp(4, 2000),
+                        f_start: c.num("f_start|start", 100.0),
+                        f_stop: c.num("f_stop|stop", 10_000_000.0),
+                        points: (c.num("points|pts", 40.0).round() as usize).clamp(4, 2000),
                     });
                 }
                 "psrr" => {
-                    let mut supply_net = String::new();
-                    let mut output_net = String::new();
-                    let mut min_db = 40.0_f64;
-                    let mut f_start = 100.0_f64;
-                    let mut f_stop = 1_000_000.0_f64;
-                    let mut points = 40usize;
-                    loop {
-                        if let Some((k, v)) = self.try_kv_eng()? {
-                            match k.as_str() {
-                                "min_db" | "min" | "spec" => min_db = v,
-                                "f_start" | "start" => f_start = v,
-                                "f_stop" | "stop" => f_stop = v,
-                                "points" | "pts" => points = v.round() as usize,
-                                _ => {}
-                            }
-                        } else if self.eat_kw("supply|rail|in|input") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                supply_net = s;
-                            }
-                        } else if self.eat_kw("output|out") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                output_net = s;
-                            }
-                        } else if self.eat_kw("pts|points") {
-                            points = self.expect_eng()?.round() as usize;
-                        } else {
-                            break;
-                        }
-                    }
-                    if supply_net.is_empty() || output_net.is_empty() {
-                        return Err(err_at(line, col, "psrr requires supply(VCC) and output(VOUT)"));
-                    }
+                    let c = self.parse_sim_clause("supply|rail|in|input|output|out")?;
+                    let supply_net = c.req_name("supply|rail|in|input", line, col, "psrr requires supply(VCC) and output(VOUT)")?;
+                    let output_net = c.req_name("output|out", line, col, "psrr requires supply(VCC) and output(VOUT)")?;
                     sim.analyses.push(AnalysisSpec::Psrr {
                         supply_net,
                         output_net,
-                        min_db,
-                        f_start,
-                        f_stop,
-                        points: points.clamp(4, 2000),
+                        min_db: c.num("min_db|min|spec", 40.0),
+                        f_start: c.num("f_start|start", 100.0),
+                        f_stop: c.num("f_stop|stop", 1_000_000.0),
+                        points: (c.num("points|pts", 40.0).round() as usize).clamp(4, 2000),
                     });
                 }
                 "sens" | "sensitivity" => {
@@ -1990,170 +1876,57 @@ impl Parser {
                     });
                 }
                 "efficiency" | "eff" => {
-                    // efficiency input(V_IN) load(R_LOAD) [min_eff=80] [window_pct=25]
-                    let mut input_source = String::new();
-                    let mut load_part = String::new();
-                    let mut min_eff_pct = 80.0_f64;
-                    let mut window_pct = 25.0_f64;
-                    loop {
-                        if let Some((k, v)) = self.try_kv_eng()? {
-                            match k.as_str() {
-                                "min_eff" | "min" | "target" => min_eff_pct = v.clamp(1.0, 99.9),
-                                "window_pct" | "window" => window_pct = v.clamp(5.0, 100.0),
-                                _ => {}
-                            }
-                        } else if self.eat_kw("input|in|source|src") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                input_source = s;
-                            }
-                        } else if self.eat_kw("load|rload|out") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                load_part = s;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    if input_source.is_empty() || load_part.is_empty() {
-                        return Err(err_at(line, col, "efficiency requires input(SRC) and load(PART)"));
-                    }
+                    let c = self.parse_sim_clause("input|in|source|src|load|rload|out")?;
+                    let input_source = c.req_name("input|in|source|src", line, col, "efficiency requires input(SRC) and load(PART)")?;
+                    let load_part = c.req_name("load|rload|out", line, col, "efficiency requires input(SRC) and load(PART)")?;
                     sim.analyses.push(AnalysisSpec::Efficiency {
                         input_source,
                         load_part,
-                        min_eff_pct,
-                        window_pct,
+                        min_eff_pct: c.num("min_eff|min|target", 80.0).clamp(1.0, 99.9),
+                        window_pct: c.num("window_pct|window", 25.0).clamp(5.0, 100.0),
                     });
                 }
                 "eye" => {
-                    // eye input(V_IN) output(VOUT) bitrate=100M [bits=24] [rise=0.5ns] [min_eye=50]
-                    let mut input_source = String::new();
-                    let mut output_net = String::new();
-                    let mut bitrate_bps = 100e6_f64;
-                    let mut bits = 24usize;
-                    let mut rise_s: Option<f64> = None;
-                    let mut min_eye_pct = 50.0_f64;
-                    loop {
-                        if let Some((k, v)) = self.try_kv_eng()? {
-                            match k.as_str() {
-                                "bitrate" | "rate" | "bps" => bitrate_bps = v.max(1e3),
-                                "bits" | "n" => bits = (v.round() as usize).clamp(8, 64),
-                                "rise" | "tr" => rise_s = Some(v.max(1e-12)),
-                                "min_eye" | "min" => min_eye_pct = v.clamp(1.0, 99.0),
-                                _ => {}
-                            }
-                        } else if self.eat_kw("input|in|source|src") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                input_source = s;
-                            }
-                        } else if self.eat_kw("output|out|probe|node") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                output_net = s;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    if input_source.is_empty() || output_net.is_empty() {
-                        return Err(err_at(line, col, "eye requires input(SRC) and output(NET)"));
-                    }
+                    let c = self.parse_sim_clause("input|in|source|src|output|out|probe|node")?;
+                    let input_source = c.req_name("input|in|source|src", line, col, "eye requires input(SRC) and output(NET)")?;
+                    let output_net = c.req_name("output|out|probe|node", line, col, "eye requires input(SRC) and output(NET)")?;
+                    let bitrate_bps = c.num("bitrate|rate|bps", 100e6).max(1e3);
                     let ui_s = 1.0 / bitrate_bps;
-                    let rise = rise_s.unwrap_or(0.05 * ui_s).min(0.45 * ui_s);
+                    let rise = c.opt_num("rise|tr").map(|v| v.max(1e-12)).unwrap_or(0.05 * ui_s).min(0.45 * ui_s);
                     sim.analyses.push(AnalysisSpec::Eye {
                         input_source,
                         output_net,
                         bitrate_bps,
-                        bits,
+                        bits: (c.num("bits|n", 24.0).round() as usize).clamp(8, 64),
                         rise_s: rise,
-                        min_eye_pct,
+                        min_eye_pct: c.num("min_eye|min", 50.0).clamp(1.0, 99.0),
                     });
                 }
                 "inrush" => {
-                    // inrush [source(V_IN)] [max_i=2.0] [max_i2t=0.05]
-                    let mut source_name = String::new();
-                    let mut max_i_a = 2.0_f64;
-                    let mut max_i2t: Option<f64> = None;
-                    if matches!(self.peek().kind, TokKind::LParen)
-                        && let Some(s) = self.parse_first_name_parens()?
-                    {
-                        source_name = s;
-                    }
-                    loop {
-                        if let Some((k, v)) = self.try_kv_eng()? {
-                            match k.as_str() {
-                                "max_i" | "imax" | "limit" => max_i_a = v.max(1e-6),
-                                "max_i2t" | "i2t" => max_i2t = Some(v.max(1e-12)),
-                                _ => {}
-                            }
-                        } else if self.eat_kw("source|src|input|in|supply") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                source_name = s;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    if source_name.is_empty() {
-                        return Err(err_at(line, col, "inrush requires source(V_SRC)"));
-                    }
+                    let c = self.parse_sim_clause("source|src|input|in|supply")?;
+                    let source_name = c.req_name("source|src|input|in|supply", line, col, "inrush requires source(V_SRC)")?;
                     sim.analyses.push(AnalysisSpec::Inrush {
                         source_name,
-                        max_i_a,
-                        max_i2t,
+                        max_i_a: c.num("max_i|imax|limit", 2.0).max(1e-6),
+                        max_i2t: c.opt_num("max_i2t|i2t").map(|v| v.max(1e-12)),
                     });
                 }
                 "power_quality" | "pq" => {
-                    // power_quality [source(V_IN)] [freq=50] [min_pf=0.85] [max_thd=20]
-                    let mut source_name = String::new();
-                    let mut freq_hz = 50.0_f64;
-                    let mut min_pf = 0.85_f64;
-                    let mut max_thd_pct = 20.0_f64;
-                    if matches!(self.peek().kind, TokKind::LParen)
-                        && let Some(s) = self.parse_first_name_parens()?
-                    {
-                        source_name = s;
-                    }
-                    loop {
-                        if let Some((k, v)) = self.try_kv_eng()? {
-                            match k.as_str() {
-                                "freq" | "f" => freq_hz = v.max(0.1),
-                                "min_pf" | "pf" => min_pf = v.clamp(0.0, 1.0),
-                                "max_thd" | "thd" => max_thd_pct = v.clamp(0.1, 500.0),
-                                _ => {}
-                            }
-                        } else if self.eat_kw("source|src|input|in|supply") {
-                            if let Some(s) = self.parse_first_name_parens()? {
-                                source_name = s;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    if source_name.is_empty() {
-                        return Err(err_at(line, col, "power_quality requires source(V_SRC)"));
-                    }
+                    let c = self.parse_sim_clause("source|src|input|in|supply")?;
+                    let source_name = c.req_name("source|src|input|in|supply", line, col, "power_quality requires source(V_SRC)")?;
                     sim.analyses.push(AnalysisSpec::PowerQuality {
                         source_name,
-                        freq_hz,
-                        min_pf,
-                        max_thd_pct,
+                        freq_hz: c.num("freq|f", 50.0).max(0.1),
+                        min_pf: c.num("min_pf|pf", 0.85).clamp(0.0, 1.0),
+                        max_thd_pct: c.num("max_thd|thd", 20.0).clamp(0.1, 500.0),
                     });
                 }
                 "electro_thermal" | "electrothermal" | "etherm" => {
-                    let mut max_iter = 6usize;
-                    let mut tol_c = 0.2_f64;
-                    let mut runaway_c = 135.0_f64;
-                    while let Some((k, v)) = self.try_kv_eng()? {
-                        match k.as_str() {
-                            "max_iter" | "iters" | "iter" => max_iter = (v.round() as usize).clamp(2, 32),
-                            "tol" | "tol_c" => tol_c = v.clamp(0.01, 10.0),
-                            "runaway" | "runaway_c" | "max_temp" => runaway_c = v.clamp(50.0, 300.0),
-                            _ => {}
-                        }
-                    }
+                    let c = self.parse_sim_clause("")?;
                     sim.analyses.push(AnalysisSpec::ElectroThermal {
-                        max_iter,
-                        tol_c,
-                        runaway_c,
+                        max_iter: (c.num("max_iter|iters|iter", 6.0).round() as usize).clamp(2, 32),
+                        tol_c: c.num("tol|tol_c", 0.2).clamp(0.01, 10.0),
+                        runaway_c: c.num("runaway|runaway_c|max_temp", 135.0).clamp(50.0, 300.0),
                     });
                 }
                 "assert" => {
@@ -2299,14 +2072,10 @@ impl Parser {
                             sim.assertions
                                 .push(SimAssertion::InrushMax { source_name, max_i_a });
                         }
-                        other => {
-                            return Err(format!("line {mline}:{mcol}: unknown assert mode '{other}'"));
-                        }
+                        other => return Err(err_kv(mline, mcol, "unknown assert mode", other)),
                     }
                 }
-                other => {
-                    return Err(format!("line {line}:{col}: unknown sim directive '{other}'"));
-                }
+                other => return Err(err_kv(line, col, "unknown sim directive", other)),
             }
             self.skip_semis();
         }
@@ -2469,7 +2238,7 @@ impl Parser {
                 if let Ok(v) = parse_eng_value(other) {
                     Ok(Waveform::Dc(v))
                 } else {
-                    Err(format!("line {line}:{col}: unknown waveform '{other}'"))
+                    Err(err_kv(line, col, "unknown waveform", other))
                 }
             }
         }

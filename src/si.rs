@@ -402,6 +402,15 @@ pub struct ViaImpedanceReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct ReturnViaReport {
+    pub net_name: String,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub nearest_gnd_via_mm: f64,
+    pub exceeds_limit: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct SignalIntegrityReport {
     pub stackup: StackupSummary,
     pub nets: Vec<NetImpedanceReport>,
@@ -416,6 +425,7 @@ pub struct SignalIntegrityReport {
     pub diff_coupling: Vec<DiffCouplingReport>,
     pub insertion_loss: Vec<InsertionLossReport>,
     pub via_impedance: Vec<ViaImpedanceReport>,
+    pub return_vias: Vec<ReturnViaReport>,
 }
 
 /// Howard Johnson / Bogatin 3D via parasitic inductance (nH), capacitance (pF), characteristic
@@ -757,6 +767,7 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
     let diff_coupling = analyze_diff_coupling(circuit, board);
     let insertion_loss = analyze_insertion_loss(circuit, &net_len, &net_inner_len, h, b, t, er);
     let via_impedance = analyze_via_impedance(circuit, board, er);
+    let return_vias = analyze_return_vias(circuit, board);
 
     SignalIntegrityReport {
         stackup,
@@ -772,7 +783,60 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
         diff_coupling,
         insertion_loss,
         via_impedance,
+        return_vias,
     }
+}
+
+/// High-speed signal via accompanying GND return-via proximity audit (`SI-RETVIA`, limit 2.5 mm).
+#[inline(never)]
+pub(crate) fn analyze_return_vias(circuit: &Circuit, board: &PcbBoard) -> Vec<ReturnViaReport> {
+    let is_hs = high_speed_net_mask(circuit);
+    let gnd_idx = circuit.ground_net_idx();
+    let mut gnd_pts: Vec<(f64, f64)> = Vec::new();
+    if let Some(gi) = gnd_idx {
+        for v in &board.vias {
+            if v.net_idx == gi {
+                gnd_pts.push((v.x, v.y));
+            }
+        }
+        for p in &board.pads {
+            if p.net_idx == Some(gi) && p.is_through_hole() {
+                gnd_pts.push((p.x, p.y));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for via in &board.vias {
+        if via.net_idx >= circuit.nets.len()
+            || circuit.nets[via.net_idx].is_ground
+            || !is_hs[via.net_idx]
+        {
+            continue;
+        }
+        let nearest = gnd_pts
+            .iter()
+            .map(|&(gx, gy)| (via.x - gx).hypot(via.y - gy))
+            .fold(999.0_f64, f64::min);
+        out.push(ReturnViaReport {
+            net_name: circuit.nets[via.net_idx].name.clone(),
+            x_mm: via.x,
+            y_mm: via.y,
+            nearest_gnd_via_mm: nearest,
+            exceeds_limit: nearest > 2.5,
+        });
+    }
+    crate::math::compact_sort_by(&mut out, |a, b| {
+        b.exceeds_limit
+            .cmp(&a.exceeds_limit)
+            .then_with(|| {
+                b.nearest_gnd_via_mm
+                    .partial_cmp(&a.nearest_gnd_via_mm)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    out.truncate(16);
+    out
 }
 
 /// High-speed signal via 3D parasitic L/C & impedance discontinuity audit (`SI-VIA`).

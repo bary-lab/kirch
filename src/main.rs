@@ -9,7 +9,7 @@ use std::process;
 
 use kirch::check::{
     audit_ac_stability, audit_pdn_impedance, audit_trace_fusing, autofix_high_current_net_widths,
-    evaluate_hardware, run_coupled_electro_thermal, run_erc,
+    evaluate_hardware, refresh_derating_with_sim, run_coupled_electro_thermal, run_erc,
 };
 use kirch::dfm::{analyze_dfm, dfm_to_json, format_bom_table};
 use kirch::diff::{diff_circuits, diff_to_json, format_diff_text};
@@ -30,7 +30,7 @@ use kirch::panel::{PanelConfig, export_panel_manufacturing};
 use kirch::pcb::auto_place_pcb;
 use kirch::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
 use kirch::pipeline::{
-    diag_to_json, eval_summary_json, outcome_to_json, render_all_sim_plots, run_full_build,
+    diag_arr, eval_summary_json, outcome_to_json, render_all_sim_plots, run_full_build,
     run_full_build_opts, sim_to_json,
 };
 use kirch::router::route_pcb;
@@ -79,9 +79,11 @@ fn build_routed_board(circuit: &kirch::circuit::Circuit) -> kirch::pcb::PcbBoard
 }
 
 #[inline(never)]
-fn append_diags<'a>(buf: &mut String, it: impl Iterator<Item = &'a kirch::check::Diagnostic>) {
-    for d in it {
-        let _ = writeln!(buf, "  [{} {}] {}", d.severity.as_str().to_ascii_uppercase(), d.code, d.message);
+fn append_diags(buf: &mut String, lists: &[&[kirch::check::Diagnostic]]) {
+    for list in lists {
+        for d in *list {
+            let _ = writeln!(buf, "  [{} {}] {}", d.severity.as_str().to_ascii_uppercase(), d.code, d.message);
+        }
     }
 }
 
@@ -141,28 +143,31 @@ fn append_sim_summary(s: &mut String, rep: &kirch::spice::SimReport) {
         }
     }
     for pdn in &rep.pdn {
-        let _ = writeln!(s, "SPICE PDN ({}): Zmin={:.4}Ω Zmax={:.4}Ω target={:.3}Ω [{}]", pdn.rail_net, pdn.z_min_ohm, pdn.z_max_ohm, pdn.z_target_ohm, if pdn.exceeds_target { "OVER" } else { "PASS" });
+        let _ = writeln!(s, "PDN {}: Z={:.4}..{:.4}Ω (target {:.3}Ω)", pdn.rail_net, pdn.z_min_ohm, pdn.z_max_ohm, pdn.z_target_ohm);
     }
     for sn in &rep.sensitivity {
-        let _ = writeln!(s, "SPICE Sens ({}, V={:+.4}V):", sn.output_net, sn.output_voltage_v);
-        for e in sn.entries.iter().take(6) {
-            let _ = writeln!(s, "  {}.{:<4} dV/dp={:+.4e} rel={:+.4}", e.element, e.param, e.abs_sens, e.rel_sens);
-        }
+        let _ = writeln!(s, "Sens {} ({:+.4}V): {} params", sn.output_net, sn.output_voltage_v, sn.entries.len());
     }
     for t in &rep.transfer_functions {
-        let _ = writeln!(s, "SPICE TF ({}/{}): Av={:+.4} Rin={} Rout={}", t.output_net, t.input_source, t.gain, format_eng(t.r_in_ohm, "Ω"), format_eng(t.r_out_ohm, "Ω"));
+        let _ = writeln!(s, "TF {}/{}: Av={:+.4} Rin={} Rout={}", t.output_net, t.input_source, t.gain, format_eng(t.r_in_ohm, "Ω"), format_eng(t.r_out_ohm, "Ω"));
     }
     for e in &rep.efficiency {
-        let _ = writeln!(s, "SPICE Eff ({}->{}): {:.2}% Pin={:.3}W Pout={:.3}W Rip={:.2}% [{}]", e.input_source, e.load_part, e.efficiency_pct, e.p_in_w, e.p_out_w, e.output_ripple_pct, if e.meets_spec { "PASS" } else { "LOW" });
+        let _ = writeln!(s, "Eff {}->{}: {:.2}% ({:.3}W/{:.3}W)", e.input_source, e.load_part, e.efficiency_pct, e.p_out_w, e.p_in_w);
     }
     for e in &rep.eye {
-        let _ = writeln!(s, "SPICE Eye ({} @ {}bps): H={:.1}% W={:.2}UI Jpp={:.0}ps [{}]", e.output_net, format_eng(e.bitrate_bps, ""), e.eye_height_pct, e.eye_width_ui, e.jitter_pp_ps, if e.meets_spec { "PASS" } else { "FAIL" });
+        let _ = writeln!(s, "Eye {}: H={:.1}% W={:.2}UI Jpp={:.0}ps", e.output_net, e.eye_height_pct, e.eye_width_ui, e.jitter_pp_ps);
     }
     for r in &rep.inrush {
-        let _ = writeln!(s, "SPICE Inrush ({}): Ipk={:.3}A Iss={:.3}A I2t={:.5}A2s Q={:.3}mC [{}]", r.source_name, r.i_peak_a, r.i_steady_a, r.i2t_a2s, r.charge_c * 1e3, if r.meets_spec { "PASS" } else { "OVER" });
+        let _ = writeln!(s, "Inrush {}: Ipk={:.3}A I2t={:.5}A2s", r.source_name, r.i_peak_a, r.i2t_a2s);
     }
     for q in &rep.power_quality {
-        let _ = writeln!(s, "SPICE PQ ({} @ {:.0}Hz): PF={:.3} THD_I={:.1}% P={:.2}W S={:.2}VA [{}]", q.source_name, q.freq_hz, q.power_factor, q.thd_i_pct, q.real_power_w, q.apparent_power_va, if q.meets_spec { "PASS" } else { "FAIL" });
+        let _ = writeln!(s, "PQ {}: PF={:.3} THD_I={:.1}%", q.source_name, q.power_factor, q.thd_i_pct);
+    }
+    if let Some(et) = &rep.electro_thermal {
+        let _ = writeln!(s, "ElectroThermal ({} it): Tmax {:.1}->{:.1}°C{}", et.iterations, et.initial_t_max_c, et.final_t_max_c, if et.runaway { " [RUNAWAY]" } else { "" });
+    }
+    for ind in &rep.inductor_saturation {
+        let _ = writeln!(s, "ISat {}: Ipk={:.3}A/{:.3}A ({:.1}%)", ind.designator, ind.i_peak_a, ind.i_sat_a, ind.sat_pct);
     }
     for a in &rep.assertions {
         let _ = writeln!(s, "Assert [{}]: {} (actual={:.4})", if a.passed { "PASS" } else { "FAIL" }, a.description, a.actual);
@@ -320,7 +325,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     let _ = writeln!(buf, "Design: {} parts | {} nets | {}", circuit.parts.len(), circuit.nets.len(), dfm.process_tier);
     let _ = writeln!(buf, "Physical: mass={:.2}g CoG=({:.2},{:.2})mm", dfm.physical.total_mass_g, dfm.physical.cog_x_mm, dfm.physical.cog_y_mm);
     let _ = writeln!(buf, "ICT Testability: {}/{} nets ({:.1}%) | TPs={} | Uncovered: {uncov} | Static ERC: {} errors, {} warnings", dfm.ict.covered_nets, dfm.ict.total_nets, dfm.ict.test_coverage_pct, dfm.ict.testpoint_count, errs, erc.len().saturating_sub(errs));
-    append_diags(&mut buf, erc.iter());
+    append_diags(&mut buf, &[&erc]);
     print!("{buf}");
     Ok(())
 }
@@ -347,8 +352,18 @@ fn cmd_import_sch(args: &[String]) -> Result<(), String> {
         fs::write(out_p, &dsl).map_err(|e| format!("write {}: {e}", out_p.display()))?;
     }
     if json {
-        let parts_j = sch.parts.iter().map(|p| Json::kv("designator|type|value|lib_id|footprint", vec![Json::str_val(&p.designator), Json::str_val(&p.kirch_type), Json::str_val(&p.value), Json::str_val(&p.lib_id), Json::str_val(&p.footprint)])).collect();
-        let nets_j = sch.nets.iter().map(|n| Json::kv("name|pins", vec![Json::str_val(&n.name), Json::Array(n.connections.iter().map(|(d, p)| Json::str_val(format!("{d}.{p}"))).collect())])).collect();
+        let mut parts_j = Vec::new();
+        for p in &sch.parts {
+            Json::kv_push(&mut parts_j, "designator|type|value|lib_id|footprint", vec![Json::str_val(&p.designator), Json::str_val(&p.kirch_type), Json::str_val(&p.value), Json::str_val(&p.lib_id), Json::str_val(&p.footprint)]);
+        }
+        let mut nets_j = Vec::new();
+        for n in &sch.nets {
+            let mut ps = Vec::new();
+            for (d, p) in &n.connections {
+                ps.push(Json::str_val(format!("{d}.{p}")));
+            }
+            Json::kv_push(&mut nets_j, "name|pins", vec![Json::str_val(&n.name), Json::Array(ps)]);
+        }
         print_json(&Json::kv("title|part_count|net_count|parts|nets|dsl", vec![Json::str_val(&sch.title), Json::Number(sch.parts.len() as f64), Json::Number(sch.nets.len() as f64), Json::Array(parts_j), Json::Array(nets_j), Json::str_val(&dsl)]));
     } else if let Some(out_p) = out_file {
         println!("Imported '{}' ({} parts, {} nets) -> {}", sch.title, sch.parts.len(), sch.nets.len(), out_p.display());
@@ -377,7 +392,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let _ = writeln!(buf, "=== kirch build: {} ===\nBoard: {:.1}x{:.1}mm | {}L | {} parts | {} nets", out.circuit.board.name, out.board.width_mm, out.board.height_mm, out.board.layers, out.circuit.parts.len(), out.circuit.nets.len());
         append_sim_summary(&mut buf, &out.sim);
         let _ = writeln!(buf, "Route: {:.1}% | {:.1}mm | {} vias | Z0={:.1}Ω Zdiff={:.1}Ω | ERC={} DRC={} | {:.1}ms -> {}", out.board.routing_completion_pct(&out.circuit), out.board.total_trace_length_mm(), out.board.vias.len(), st.default_microstrip_z0_ohm, st.default_diff_z_ohm, out.eval.erc_errors(), out.eval.drc_errors(), out.timings.total_ms, opts.out_dir.display());
-        append_diags(&mut buf, out.eval.erc.iter().chain(out.eval.drc.iter()).chain(out.eval.thermal.iter()).chain(out.eval.si_diags.iter()));
+        append_diags(&mut buf, &[&out.eval.erc, &out.eval.drc, &out.eval.thermal, &out.eval.si_diags]);
         print!("{buf}");
     }
     if out.eval.drc_errors() > 0 || out.sim.assertions.iter().any(|a| !a.passed) {
@@ -406,9 +421,11 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                 | kirch::circuit::AnalysisSpec::Inrush { .. }
                 | kirch::circuit::AnalysisSpec::PowerQuality { .. }
                 | kirch::circuit::AnalysisSpec::ElectroThermal { .. }
+                | kirch::circuit::AnalysisSpec::Transient { .. }
         )
     }) && let Ok(mut sim_r) = run_all_simulations(&circuit)
     {
+        refresh_derating_with_sim(&circuit, &sim_r, &mut ev);
         run_coupled_electro_thermal(&circuit, &board, &mut sim_r, &mut ev);
         ev.si_diags.extend(audit_ac_stability(&circuit, &sim_r));
         ev.si_diags.extend(audit_pdn_impedance(&sim_r));
@@ -423,7 +440,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
             "Eval ({}): ERC={} DRC={} Power={:.2}mW Z0={:.1}Ω Autofix={}\n",
             circuit.board.name, ev.erc_errors(), ev.drc_errors(), ev.total_power_w * 1e3, ev.si.stackup.default_microstrip_z0_ohm, ev.autofix_attempts
         );
-        append_diags(&mut buf, ev.erc.iter().chain(ev.drc.iter()).chain(ev.thermal.iter()).chain(ev.si_diags.iter()));
+        append_diags(&mut buf, &[&ev.erc, &ev.drc, &ev.thermal, &ev.si_diags]);
         print!("{buf}");
     }
     if ev.erc_errors() > 0 || ev.drc_errors() > 0 {
@@ -499,7 +516,10 @@ fn run() -> Result<(), String> {
             let opts = parse_opts(rest, false)?;
             let s = load_kicad_mod(&opts.file)?;
             if opts.json {
-                let pins = s.pins.iter().map(|p| Json::kv("number|x_mm|y_mm|w_mm|h_mm|drill_mm", vec![Json::str_val(&p.number), Json::Number(p.pad_x), Json::Number(p.pad_y), Json::Number(p.pad_w), Json::Number(p.pad_h), p.drill.map(Json::Number).unwrap_or(Json::Null)])).collect();
+                let mut pins = Vec::new();
+                for p in &s.pins {
+                    Json::kv_push(&mut pins, "number|x_mm|y_mm|w_mm|h_mm|drill_mm", vec![Json::str_val(&p.number), Json::Number(p.pad_x), Json::Number(p.pad_y), Json::Number(p.pad_w), Json::Number(p.pad_h), p.drill.map(Json::Number).unwrap_or(Json::Null)]);
+                }
                 print_json(&Json::kv("footprint|body_mm|courtyard_mm|pin_count|pins", vec![Json::str_val(&s.footprint_name), Json::Array(vec![Json::Number(s.body_w), Json::Number(s.body_h)]), Json::Array(vec![Json::Number(s.courtyard_w), Json::Number(s.courtyard_h)]), Json::Number(s.pins.len() as f64), Json::Array(pins)]));
             } else {
                 println!("Imported '{}' | body {:.2}x{:.2}mm | {} pads", s.footprint_name, s.body_w, s.body_h, s.pins.len());
@@ -522,12 +542,12 @@ fn run() -> Result<(), String> {
             if opts.json {
                 let mut j = sim_to_json(&rep);
                 if let Json::Object(ref mut kvs) = j {
-                    kvs.push(("stability_diagnostics".to_string(), Json::Array(diags.iter().map(diag_to_json).collect())));
+                    kvs.push(("stability_diagnostics".to_string(), diag_arr(&diags)));
                 }
                 print_json(&j);
             } else {
                 let mut buf = format!("Simulated {} -> {}\n", c.board.name, opts.out_dir.display());
-                append_diags(&mut buf, diags.iter());
+                append_diags(&mut buf, &[&diags]);
                 append_sim_summary(&mut buf, &rep);
                 print!("{buf}");
             }

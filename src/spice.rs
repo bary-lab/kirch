@@ -684,6 +684,17 @@ pub struct ElectroThermalResult {
     pub part_temps_c: Vec<(String, f64)>,
 }
 
+#[derive(Debug, Clone)]
+pub struct InductorSatReport {
+    pub designator: String,
+    pub i_peak_a: f64,
+    pub i_min_a: f64,
+    pub i_ripple_a: f64,
+    pub i_sat_a: f64,
+    pub sat_pct: f64,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -707,6 +718,7 @@ pub struct SimReport {
     pub inrush: Vec<InrushResult>,
     pub power_quality: Vec<PowerQualityResult>,
     pub electro_thermal: Option<ElectroThermalResult>,
+    pub inductor_saturation: Vec<InductorSatReport>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -1406,13 +1418,13 @@ fn stamp_vccs(a: &mut [f64], dim: usize, out_p: usize, out_n: usize, ctrl_p: usi
     }
 }
 
-#[inline]
+#[inline(never)]
 fn stamp_rhs(b: &mut [f64], n_pos: usize, n_neg: usize, current_from_pos_to_neg: f64) {
     if n_pos > 0 {
-        b[n_pos - 1] -= current_from_pos_to_neg;
+        add_at(b, n_pos - 1, -current_from_pos_to_neg);
     }
     if n_neg > 0 {
-        b[n_neg - 1] += current_from_pos_to_neg;
+        add_at(b, n_neg - 1, current_from_pos_to_neg);
     }
 }
 
@@ -3419,7 +3431,11 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     .sim
                     .assertions
                     .iter()
-                    .any(|a| matches!(a, SimAssertion::InrushMax { .. }));
+                    .any(|a| matches!(a, SimAssertion::InrushMax { .. }))
+                    || circuit.parts.iter().any(|p| {
+                        p.spec.kind == PartKind::Inductor
+                            && p.param("i_sat").or_else(|| p.param("isat")).is_some()
+                    });
                 let res = crate::spice_tran::run_transient_with_states(
                     circuit,
                     &netlist,
@@ -3701,6 +3717,66 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 report.electro_thermal = Some(et);
             }
         }
+    }
+
+    // Power inductor core saturation & ripple current audit (`i_sat=` / `isat=`)
+    for (pi, part) in circuit.parts.iter().enumerate() {
+        if part.spec.kind != PartKind::Inductor {
+            continue;
+        }
+        let Some(i_sat) = part.param("i_sat").or_else(|| part.param("isat")) else {
+            continue;
+        };
+        if i_sat <= 1e-9 {
+            continue;
+        }
+        let Some(branch) = netlist.elements.iter().find_map(|e| match e {
+            SpiceElem::Inductor { part_idx: Some(idx), branch, .. } if *idx == pi => Some(*branch),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let col = netlist.num_nodes + branch;
+        let i_op = x_op.get(col).copied().unwrap_or(0.0);
+        let mut i_peak = i_op.abs();
+        let mut i_min = i_op;
+        let mut i_max = i_op;
+        let mut has_tran = false;
+        for tr in &report.transients {
+            if tr.state_dim > col && tr.states_flat.len() == tr.time_s.len() * tr.state_dim && !tr.time_s.is_empty() {
+                let d = tr.state_dim;
+                for k in 0..tr.time_s.len() {
+                    let cur = tr.states_flat[k * d + col];
+                    if !has_tran {
+                        i_min = cur;
+                        i_max = cur;
+                        has_tran = true;
+                    } else {
+                        i_min = i_min.min(cur);
+                        i_max = i_max.max(cur);
+                    }
+                    i_peak = i_peak.max(cur.abs());
+                }
+            }
+        }
+        let i_ripple = (i_max - i_min).max(0.0);
+        let sat_pct = (i_peak / i_sat) * 100.0;
+        let status = if sat_pct > 100.0 {
+            "error"
+        } else if sat_pct > 80.0 {
+            "warning"
+        } else {
+            "pass"
+        };
+        report.inductor_saturation.push(InductorSatReport {
+            designator: part.designator.clone(),
+            i_peak_a: i_peak,
+            i_min_a: i_min,
+            i_ripple_a: i_ripple,
+            i_sat_a: i_sat,
+            sat_pct,
+            status: status.to_string(),
+        });
     }
 
     // Evaluate assertions

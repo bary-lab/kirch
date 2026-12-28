@@ -9,9 +9,14 @@ use crate::check::EvalReport;
 use crate::circuit::Circuit;
 use crate::json::Json;
 use crate::pcb::PcbBoard;
-use crate::pipeline::{diag_to_json, si_to_json, sim_to_json};
+use crate::pipeline::{diag_arr, si_to_json, sim_to_json};
 use crate::schematic::{SchematicLayout, render_schematic_svg_string};
 use crate::spice::SimReport;
+
+#[inline(never)]
+fn r3(v: f64) -> Json {
+    Json::Number((v * 1000.0).round() / 1000.0)
+}
 
 /// Build the complete zero-CDN interactive HTML5 viewer document as a UTF-8 string.
 pub fn generate_html_viewer(
@@ -21,131 +26,98 @@ pub fn generate_html_viewer(
     sim: &SimReport,
     eval: &EvalReport,
 ) -> String {
-    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let mut parts_json = Vec::new();
+    for pl in &board.placements {
+        let p = &circuit.parts[pl.part_idx];
+        let br = pl.body_rect(circuit);
+        Json::kv_push(&mut parts_json, "ref|val|fp|x|y|rot|bx0|by0|bw|bh|bot", vec![Json::s(&p.designator), Json::s(&p.value_str), Json::s(&p.spec.footprint_name), r3(pl.x), r3(pl.y), Json::Number(pl.rot_deg), r3(br.min_x), r3(br.min_y), r3(br.width()), r3(br.height()), Json::Bool(pl.bottom)]);
+    }
 
-    let parts_json: Vec<Json> = board
-        .placements
-        .iter()
-        .map(|pl| {
-            let p = &circuit.parts[pl.part_idx];
-            let br = pl.body_rect(circuit);
-            Json::kv("ref|val|fp|x|y|rot|bx0|by0|bw|bh|bot", vec![Json::str_val(&p.designator), Json::str_val(&p.value_str), Json::str_val(&p.spec.footprint_name), Json::Number(r3(pl.x)), Json::Number(r3(pl.y)), Json::Number(pl.rot_deg), Json::Number(r3(br.min_x)), Json::Number(r3(br.min_y)), Json::Number(r3(br.width())), Json::Number(r3(br.height())), Json::Bool(pl.bottom)])
-        })
-        .collect();
+    let mut nets_json = Vec::new();
+    for (ni, n) in circuit.nets.iter().enumerate() {
+        let mut len = 0.0_f64;
+        for t in &board.traces {
+            if t.net_idx == ni {
+                len += t.length();
+            }
+        }
+        Json::kv_push(&mut nets_json, "id|name|w|len|gnd", vec![Json::Number(ni as f64), Json::s(&n.name), r3(n.trace_width(&circuit.board.rules)), Json::Number((len * 100.0).round() / 100.0), Json::Bool(n.is_ground)]);
+    }
 
-    let nets_json: Vec<Json> = circuit
-        .nets
-        .iter()
-        .enumerate()
-        .map(|(ni, n)| {
-            let len: f64 = board
-                .traces
-                .iter()
-                .filter(|t| t.net_idx == ni)
-                .map(|t| t.length())
-                .sum();
-            Json::kv("id|name|w|len|gnd", vec![Json::Number(ni as f64), Json::str_val(&n.name), Json::Number(r3(n.trace_width(&circuit.board.rules))), Json::Number((len * 100.0).round() / 100.0), Json::Bool(n.is_ground)])
-        })
-        .collect();
+    let mut pads_json = Vec::new();
+    for p in &board.pads {
+        Json::kv_push(&mut pads_json, "net|part|pin|x|y|w|h|tht|drill|circ|bot", vec![p.net_idx.map(|i| Json::Number(i as f64)).unwrap_or(Json::Null), Json::s(&circuit.parts[p.part_idx].designator), Json::s(&p.pin_name), r3(p.x), r3(p.y), r3(p.w), r3(p.h), Json::Bool(p.is_through_hole()), p.drill.map(r3).unwrap_or(Json::Null), Json::Bool(matches!(p.shape, crate::library::PadShape::Circle)), Json::Bool(p.on_bottom)]);
+    }
 
-    let pads_json: Vec<Json> = board
-        .pads
-        .iter()
-        .map(|p| {
-            Json::kv("net|part|pin|x|y|w|h|tht|drill|circ|bot", vec![p.net_idx.map(|i| Json::Number(i as f64)).unwrap_or(Json::Null), Json::str_val(&circuit.parts[p.part_idx].designator), Json::str_val(&p.pin_name), Json::Number(r3(p.x)), Json::Number(r3(p.y)), Json::Number(r3(p.w)), Json::Number(r3(p.h)), Json::Bool(p.is_through_hole()), p.drill.map(|d| Json::Number(r3(d))).unwrap_or(Json::Null), Json::Bool(matches!(p.shape, crate::library::PadShape::Circle)), Json::Bool(p.on_bottom)])
-        })
-        .collect();
+    let mut traces_json = Vec::new();
+    for t in &board.traces {
+        Json::kv_push(&mut traces_json, "net|layer|x0|y0|x1|y1|w", vec![Json::Number(t.net_idx as f64), Json::s(t.layer.kicad_name()), r3(t.x0), r3(t.y0), r3(t.x1), r3(t.y1), r3(t.width)]);
+    }
 
-    let traces_json: Vec<Json> = board
-        .traces
-        .iter()
-        .map(|t| {
-            Json::kv("net|layer|x0|y0|x1|y1|w", vec![Json::Number(t.net_idx as f64), Json::str_val(t.layer.kicad_name()), Json::Number(r3(t.x0)), Json::Number(r3(t.y0)), Json::Number(r3(t.x1)), Json::Number(r3(t.y1)), Json::Number(r3(t.width))])
-        })
-        .collect();
+    let mut tds_json = Vec::new();
+    for td in &board.teardrops {
+        let mut pts = Vec::new();
+        for &(x, y) in &td.pts {
+            pts.push(Json::Array(vec![r3(x), r3(y)]));
+        }
+        Json::kv_push(&mut tds_json, "net|layer|pts", vec![Json::Number(td.net_idx as f64), Json::s(td.layer.kicad_name()), Json::Array(pts)]);
+    }
 
-    let tds_json: Vec<Json> = board
-        .teardrops
-        .iter()
-        .map(|td| {
-            Json::kv("net|layer|pts", vec![Json::Number(td.net_idx as f64), Json::str_val(td.layer.kicad_name()), Json::Array(
-                        td.pts
-                            .iter()
-                            .map(|&(x, y)| Json::Array(vec![Json::Number(r3(x)), Json::Number(r3(y))]))
-                            .collect(),
-                    ),])
-        })
-        .collect();
+    let mut vias_json = Vec::new();
+    for v in &board.vias {
+        Json::kv_push(&mut vias_json, "net|x|y|sz|dr", vec![Json::Number(v.net_idx as f64), r3(v.x), r3(v.y), r3(v.size), r3(v.drill)]);
+    }
 
-    let vias_json: Vec<Json> = board
-        .vias
-        .iter()
-        .map(|v| {
-            Json::kv("net|x|y|sz|dr", vec![Json::Number(v.net_idx as f64), Json::Number(r3(v.x)), Json::Number(r3(v.y)), Json::Number(r3(v.size)), Json::Number(r3(v.drill))])
-        })
-        .collect();
+    let mut keepouts_json = Vec::new();
+    for ko in &circuit.board.keepouts {
+        Json::kv_push(&mut keepouts_json, "name|x0|y0|w|h", vec![Json::s(&ko.name), r3(ko.rect.min_x), r3(ko.rect.min_y), r3(ko.rect.width()), r3(ko.rect.height())]);
+    }
 
-    let keepouts_json: Vec<Json> = circuit
-        .board
-        .keepouts
-        .iter()
-        .map(|ko| {
-            Json::kv("name|x0|y0|w|h", vec![Json::str_val(&ko.name), Json::Number(r3(ko.rect.min_x)), Json::Number(r3(ko.rect.min_y)), Json::Number(r3(ko.rect.width())), Json::Number(r3(ko.rect.height()))])
-        })
-        .collect();
+    let mut cutouts_json = Vec::new();
+    for co in &circuit.board.cutouts {
+        Json::kv_push(&mut cutouts_json, "name|x0|y0|w|h", vec![Json::s(&co.name), r3(co.rect.min_x), r3(co.rect.min_y), r3(co.rect.width()), r3(co.rect.height())]);
+    }
 
-    let cutouts_json: Vec<Json> = circuit
-        .board
-        .cutouts
-        .iter()
-        .map(|co| {
-            Json::kv("name|x0|y0|w|h", vec![Json::str_val(&co.name), Json::Number(r3(co.rect.min_x)), Json::Number(r3(co.rect.min_y)), Json::Number(r3(co.rect.width())), Json::Number(r3(co.rect.height()))])
-        })
-        .collect();
+    let mut silk_json = Vec::new();
+    for s in &board.silk_labels {
+        Json::kv_push(&mut silk_json, "t|x|y|h|rot|bot", vec![Json::s(&s.text), r3(s.x), r3(s.y), r3(s.height_mm), Json::Number(s.rot_deg), Json::Bool(s.bottom)]);
+    }
 
-    let silk_json: Vec<Json> = board
-        .silk_labels
-        .iter()
-        .map(|s| {
-            Json::kv("t|x|y|h|rot|bot", vec![Json::str_val(&s.text), Json::Number(r3(s.x)), Json::Number(r3(s.y)), Json::Number(r3(s.height_mm)), Json::Number(s.rot_deg), Json::Bool(s.bottom)])
-        })
-        .collect();
-
-    let mhs_json: Vec<Json> = board
-        .mounting_holes
-        .iter()
-        .map(|m| {
-            Json::kv("x|y|d|p", vec![Json::Number(r3(m.x_mm)), Json::Number(r3(m.y_mm)), Json::Number(r3(m.drill_mm)), m.pad_mm.map(|v| Json::Number(r3(v))).unwrap_or(Json::Null)])
-        })
-        .collect();
+    let mut mhs_json = Vec::new();
+    for m in &board.mounting_holes {
+        Json::kv_push(&mut mhs_json, "x|y|d|p", vec![r3(m.x_mm), r3(m.y_mm), r3(m.drill_mm), m.pad_mm.map(r3).unwrap_or(Json::Null)]);
+    }
 
     // Compact AC/Noise/Transient series for interactive canvas plots
-    let ac_plots: Vec<Json> = sim
-        .ac
-        .iter()
-        .map(|a| {
-            Json::kv("net|f|db|ph|fc", vec![Json::str_val(&a.output_net), Json::Array(a.freqs_hz.iter().map(|&v| Json::Number((v * 10.0).round() / 10.0)).collect()), Json::Array(a.mag_db.iter().map(|&v| Json::Number((v * 100.0).round() / 100.0)).collect()), Json::Array(a.phase_deg.iter().map(|&v| Json::Number((v * 10.0).round() / 10.0)).collect()), a.cutoff_3db_hz.map(Json::Number).unwrap_or(Json::Null)])
-        })
-        .collect();
+    let mut ac_plots = Vec::new();
+    for a in &sim.ac {
+        let mut fs = Vec::new();
+        for &v in &a.freqs_hz { fs.push(Json::Number((v * 10.0).round() / 10.0)); }
+        let mut dbs = Vec::new();
+        for &v in &a.mag_db { dbs.push(Json::Number((v * 100.0).round() / 100.0)); }
+        let mut phs = Vec::new();
+        for &v in &a.phase_deg { phs.push(Json::Number((v * 10.0).round() / 10.0)); }
+        Json::kv_push(&mut ac_plots, "net|f|db|ph|fc", vec![Json::s(&a.output_net), Json::Array(fs), Json::Array(dbs), Json::Array(phs), a.cutoff_3db_hz.map(Json::Number).unwrap_or(Json::Null)]);
+    }
 
-    let noise_plots: Vec<Json> = sim
-        .noise
-        .iter()
-        .map(|n| {
-            Json::kv("net|f|nv|rms_uv|snr_db", vec![Json::str_val(&n.output_net), Json::Array(n.freqs_hz.iter().map(|&v| Json::Number((v * 10.0).round() / 10.0)).collect()), Json::Array(n.spot_nv_rt_hz.iter().map(|&v| Json::Number((v * 1000.0).round() / 1000.0)).collect()), Json::Number((n.total_rms_uv * 1000.0).round() / 1000.0), Json::Number((n.snr_db * 100.0).round() / 100.0)])
-        })
-        .collect();
+    let mut noise_plots = Vec::new();
+    for n in &sim.noise {
+        let mut fs = Vec::new();
+        for &v in &n.freqs_hz { fs.push(Json::Number((v * 10.0).round() / 10.0)); }
+        let mut nvs = Vec::new();
+        for &v in &n.spot_nv_rt_hz { nvs.push(r3(v)); }
+        Json::kv_push(&mut noise_plots, "net|f|nv|rms_uv|snr_db", vec![Json::s(&n.output_net), Json::Array(fs), Json::Array(nvs), r3(n.total_rms_uv), Json::Number((n.snr_db * 100.0).round() / 100.0)]);
+    }
 
     let tm = &eval.thermal_map;
     let t_span = (tm.t_max_c - tm.t_amb_c).max(1.0);
-    let th_grid: Vec<Json> = tm
-        .temp_grid_c
-        .iter()
-        .map(|&t| Json::Number((((t - tm.t_amb_c) / t_span).clamp(0.0, 1.0) * 255.0).round()))
-        .collect();
-    let th_json = Json::kv("c|r|lo|hi|hx|hy|g", vec![Json::Number(tm.cols as f64), Json::Number(tm.rows as f64), Json::Number((tm.t_amb_c * 10.0).round() / 10.0), Json::Number((tm.t_max_c * 10.0).round() / 10.0), Json::Number(r3(tm.hotspot_mm.0)), Json::Number(r3(tm.hotspot_mm.1)), Json::Array(th_grid)]);
+    let mut th_grid = Vec::new();
+    for &t in &tm.temp_grid_c {
+        th_grid.push(Json::Number((((t - tm.t_amb_c) / t_span).clamp(0.0, 1.0) * 255.0).round()));
+    }
+    let th_json = Json::kv("c|r|lo|hi|hx|hy|g", vec![Json::Number(tm.cols as f64), Json::Number(tm.rows as f64), Json::Number((tm.t_amb_c * 10.0).round() / 10.0), Json::Number((tm.t_max_c * 10.0).round() / 10.0), r3(tm.hotspot_mm.0), r3(tm.hotspot_mm.1), Json::Array(th_grid)]);
 
-    let payload = Json::kv("name|version|w|h|cr|layers|mask|has_pour|edge_clr|route_pct|erc_errs|drc_errs|erc|drc|si|sim|th|ac_plots|noise_plots|parts|nets|pads|traces|teardrops|vias|keepouts|cutouts|mhs|silk", vec![Json::str_val(&circuit.board.name), Json::str_val(env!("CARGO_PKG_VERSION")), Json::Number(board.width_mm), Json::Number(board.height_mm), Json::Number(r3(circuit.board.corner_radius_mm)), Json::Number(board.layers as f64), Json::str_val(circuit.board.mask.as_str()), Json::Bool(!board.pours.is_empty()), Json::Number(circuit.board.rules.edge_clearance_mm), Json::Number((board.routing_completion_pct(circuit) * 100.0).round() / 100.0), Json::Number(eval.erc_errors() as f64), Json::Number(eval.drc_errors() as f64), Json::Array(eval.erc.iter().map(diag_to_json).collect()), Json::Array(eval.drc.iter().map(diag_to_json).collect()), si_to_json(&eval.si), sim_to_json(sim), th_json, Json::Array(ac_plots), Json::Array(noise_plots), Json::Array(parts_json), Json::Array(nets_json), Json::Array(pads_json), Json::Array(traces_json), Json::Array(tds_json), Json::Array(vias_json), Json::Array(keepouts_json), Json::Array(cutouts_json), Json::Array(mhs_json), Json::Array(silk_json)]);
+    let payload = Json::kv("name|version|w|h|cr|layers|mask|has_pour|edge_clr|route_pct|erc_errs|drc_errs|erc|drc|si|sim|th|ac_plots|noise_plots|parts|nets|pads|traces|teardrops|vias|keepouts|cutouts|mhs|silk", vec![Json::s(&circuit.board.name), Json::s(env!("CARGO_PKG_VERSION")), Json::Number(board.width_mm), Json::Number(board.height_mm), r3(circuit.board.corner_radius_mm), Json::Number(board.layers as f64), Json::s(circuit.board.mask.as_str()), Json::Bool(!board.pours.is_empty()), Json::Number(circuit.board.rules.edge_clearance_mm), Json::Number((board.routing_completion_pct(circuit) * 100.0).round() / 100.0), Json::Number(eval.erc_errors() as f64), Json::Number(eval.drc_errors() as f64), diag_arr(&eval.erc), diag_arr(&eval.drc), si_to_json(&eval.si), sim_to_json(sim), th_json, Json::Array(ac_plots), Json::Array(noise_plots), Json::Array(parts_json), Json::Array(nets_json), Json::Array(pads_json), Json::Array(traces_json), Json::Array(tds_json), Json::Array(vias_json), Json::Array(keepouts_json), Json::Array(cutouts_json), Json::Array(mhs_json), Json::Array(silk_json)]);
 
     let safe_json = payload.to_compact_string().replace("</", "<\\/");
     let sch_svg = render_schematic_svg_string(circuit, sch);

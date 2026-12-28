@@ -6,12 +6,12 @@ use std::path::PathBuf;
 
 use crate::check::{evaluate_hardware, run_erc};
 use crate::dsl::parse_kirch;
-use crate::export::{export_all_manufacturing, generate_bom_csv};
+use crate::export::generate_bom_csv;
 use crate::json::Json;
 use crate::pcb::auto_place_pcb;
 use crate::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
 use crate::pipeline::{
-    diag_to_json, eval_summary_json, outcome_to_json, render_all_sim_plots, run_full_build_opts,
+    diag_arr, eval_summary_json, outcome_to_json, render_all_sim_plots, run_full_build_opts,
     sim_to_json,
 };
 use crate::router::route_pcb;
@@ -90,19 +90,16 @@ pub fn handle_jsonrpc_message(raw: &str) -> Option<Json> {
     match method {
         "initialize" => Some(jsonrpc_ok(
             req_id,
-            Json::obj(vec![
-                ("protocolVersion", Json::str_val("2024-11-05")),
-                (
-                    "capabilities",
-                    Json::obj(vec![("tools", Json::obj(vec![]))]),
-                ),
-                (
-                    "serverInfo",
+            Json::kv(
+                "protocolVersion|capabilities|serverInfo",
+                vec![
+                    Json::str_val("2024-11-05"),
+                    Json::kv("tools", vec![Json::Object(Vec::new())]),
                     Json::kv("name|version", vec![Json::str_val("kirch"), Json::str_val(env!("CARGO_PKG_VERSION"))]),
-                ),
-            ]),
+                ],
+            ),
         )),
-        "ping" => Some(jsonrpc_ok(req_id, Json::obj(vec![]))),
+        "ping" => Some(jsonrpc_ok(req_id, Json::Object(Vec::new()))),
         "tools/list" => Some(jsonrpc_ok(req_id, Json::kv("tools", vec![slim_tool_defs()]))),
         "tools/call" => {
             let Some(p) = params else {
@@ -130,12 +127,26 @@ pub fn handle_jsonrpc_message(raw: &str) -> Option<Json> {
 }
 
 fn slim_tool_defs() -> Json {
-    const COMMON: &str = r#""source":{"type":"string","description":"Inline .kirch DSL"},"file":{"type":"string","description":"Path to .kirch file"},"out_dir":{"type":"string","description":"Output directory"}"#;
-    const AUTO: &str = r#","autofix":{"type":"boolean","description":"Run DRC autofix"}"#;
-    let raw = format!(
-        r#"[{{"name":"kirch_compile","description":"Compile .kirch DSL to netlist, BOM, ERC, and schematic SVG/PNG.","inputSchema":{{"type":"object","properties":{{{COMMON}}}}}}},{{"name":"kirch_simulate","description":"Run pure-Rust MNA SPICE (DC/AC/Stability/Tran/Temp/MC/Corner/Noise/FFT/Sweep/SParam).","inputSchema":{{"type":"object","properties":{{{COMMON}}}}}}},{{"name":"kirch_layout_route","description":"Auto-place, route 2L/4L 45-deg traces, pour GND, avoid silk collisions, render PCB PNGs.","inputSchema":{{"type":"object","properties":{{{COMMON}}}}}}},{{"name":"kirch_eval","description":"Run ERC, exact Euclidean DRC, thermal, SI & stencil audit with optional autofix.","inputSchema":{{"type":"object","properties":{{{COMMON}{AUTO}}}}}}},{{"name":"kirch_export","description":"Closed-loop build exporting Gerbers (incl. Paste), Excellon, IPC-D-356, BOM/CPL, Assembly SVG, KiCad & 3D GLB.","inputSchema":{{"type":"object","properties":{{{COMMON}{AUTO}}}}}}}]"#
-    );
-    Json::parse(&raw).unwrap_or(Json::Array(Vec::new()))
+    const COMMON: &str = r#""source":{"type":"string"},"file":{"type":"string"},"out_dir":{"type":"string"}"#;
+    const AUTO: &str = r#","autofix":{"type":"boolean"}"#;
+    let mut out = Vec::new();
+    for (name, desc, auto) in [
+        ("kirch_compile", "Compile .kirch DSL to netlist, BOM, ERC & schematic.", false),
+        ("kirch_simulate", "Run MNA SPICE (DC/AC/Tran/Noise/FFT/MC/SParam).", false),
+        ("kirch_layout_route", "Auto-place, route 2L/4L PCB, pour GND & render PNGs.", false),
+        ("kirch_eval", "Run ERC, DRC, thermal, SI & DFM audit with autofix.", true),
+        ("kirch_export", "Full build exporting Gerber, Excellon, KiCad, DXF & GLB.", true),
+    ] {
+        let props = if auto {
+            format!("{{{COMMON}{AUTO}}}")
+        } else {
+            format!("{{{COMMON}}}")
+        };
+        let schema = Json::parse(&format!(r#"{{"type":"object","properties":{props}}}"#))
+            .unwrap_or(Json::Null);
+        Json::kv_push(&mut out, "name|description|inputSchema", vec![Json::str_val(name), Json::str_val(desc), schema]);
+    }
+    Json::Array(out)
 }
 
 fn load_source_and_outdir(args: Option<&Json>) -> Result<(String, PathBuf), String> {
@@ -170,23 +181,26 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
             render_schematic_svg(&circuit, &sch, &svg_p)?;
             render_schematic_png(&circuit, &sch, &png_p)?;
             let bom = generate_bom_csv(&circuit);
-            Ok(Json::kv("board|parts|nets|erc|bom_csv|schematic_svg|schematic_png", vec![Json::str_val(&circuit.board.name), Json::Number(circuit.parts.len() as f64), Json::Number(circuit.nets.len() as f64), Json::Array(erc.iter().map(diag_to_json).collect()), Json::str_val(bom), Json::str_val(svg_p.display().to_string()), Json::str_val(png_p.display().to_string())]))
+            Ok(Json::kv("board|parts|nets|erc|bom_csv|schematic_svg|schematic_png", vec![Json::str_val(&circuit.board.name), Json::Number(circuit.parts.len() as f64), Json::Number(circuit.nets.len() as f64), diag_arr(&erc), Json::str_val(bom), Json::str_val(svg_p.display().to_string()), Json::str_val(png_p.display().to_string())]))
         }
         "kirch_simulate" => {
             let circuit = parse_kirch(&src)?;
             let rep = run_all_simulations(&circuit)?;
             let sp = render_all_sim_plots(&circuit.board.name, &rep, &out_dir)?;
-            let plots: Vec<Json> = sp
-                .transient_pngs
-                .into_iter()
-                .chain(sp.bode_pngs)
-                .chain(sp.dc_pngs)
-                .chain(sp.noise_pngs)
-                .chain(sp.fft_pngs)
-                .chain(sp.pdn_pngs)
-                .chain(sp.mc_pngs)
-                .map(|p| Json::str_val(p.display().to_string()))
-                .collect();
+            let mut plots = Vec::new();
+            for list in [
+                &sp.transient_pngs,
+                &sp.bode_pngs,
+                &sp.dc_pngs,
+                &sp.noise_pngs,
+                &sp.fft_pngs,
+                &sp.pdn_pngs,
+                &sp.mc_pngs,
+            ] {
+                for p in list {
+                    plots.push(Json::str_val(p.display().to_string()));
+                }
+            }
             Ok(Json::kv("simulation|plots", vec![sim_to_json(&rep), Json::Array(plots)]))
         }
         "kirch_layout_route" => {
@@ -216,7 +230,6 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
             let html = args.and_then(|a| a.get("html")).and_then(Json::as_bool).unwrap_or(false);
             let fab_zip = args.and_then(|a| a.get("fab_zip")).and_then(Json::as_bool).unwrap_or(false);
             let outcome = run_full_build_opts(&src, None, &out_dir, autofix, html, fab_zip)?;
-            let _ = export_all_manufacturing(&outcome.circuit, &outcome.schematic, &outcome.board, &out_dir)?;
             Ok(outcome_to_json(&outcome))
         }
         other => Err(format!("unknown kirch MCP tool '{other}'")),
