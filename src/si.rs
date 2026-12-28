@@ -288,12 +288,67 @@ pub struct CrosstalkPairReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct IrDropReport {
+    pub net_name: String,
+    pub rail_voltage_v: f64,
+    pub current_a: f64,
+    pub trace_length_mm: f64,
+    pub via_count: usize,
+    pub resistance_ohm: f64,
+    pub voltage_drop_mv: f64,
+    pub drop_pct: f64,
+    pub joule_loss_mw: f64,
+    pub exceeds_limit: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct SignalIntegrityReport {
     pub stackup: StackupSummary,
     pub nets: Vec<NetImpedanceReport>,
     pub diff_pairs: Vec<DiffPairSkewReport>,
     pub ampacity: Vec<TraceAmpacityReport>,
     pub crosstalk: Vec<CrosstalkPairReport>,
+    pub ir_drop: Vec<IrDropReport>,
+}
+
+/// Copper trace DC resistance (`Ohms`) with temperature coefficient (`rho_20C = 1.724e-8 Ohm*m`, `alpha = 0.00393 /K`).
+/// Uses standard copper foil thickness `t_mm = copper_oz * 0.035` (1 oz = 35 um).
+pub fn copper_trace_resistance_ohm(length_mm: f64, width_mm: f64, copper_oz: f64, temp_c: f64) -> f64 {
+    const RHO_20C: f64 = 1.724e-8;
+    const ALPHA_CU: f64 = 0.00393;
+    let rho = RHO_20C * (1.0 + ALPHA_CU * (temp_c - 20.0)).max(0.5);
+    let t_mm = (copper_oz * 0.035).max(0.008);
+    let w_mm = width_mm.max(0.02);
+    (rho * 1e3 * length_mm.max(0.0)) / (w_mm * t_mm)
+}
+
+/// Plated through-hole via barrel DC resistance (`Ohms`, assuming standard 25 um copper barrel plating).
+pub fn via_resistance_ohm(drill_mm: f64, board_thickness_mm: f64, temp_c: f64) -> f64 {
+    const RHO_20C: f64 = 1.724e-8;
+    const ALPHA_CU: f64 = 0.00393;
+    const PLATING_MM: f64 = 0.025;
+    let rho = RHO_20C * (1.0 + ALPHA_CU * (temp_c - 20.0)).max(0.5);
+    let area_mm2 = std::f64::consts::PI * (drill_mm.max(0.1) + PLATING_MM) * PLATING_MM;
+    (rho * 1e3 * board_thickness_mm.max(0.2)) / area_mm2
+}
+
+/// IPC-2221B Table 6-1 (B4 — External conductors with permanent polymer coating / soldermask)
+/// minimum electrical clearance in millimeters for peak voltage difference `delta_v`.
+pub fn ipc2221b_min_clearance_mm(delta_v: f64) -> f64 {
+    let v = delta_v.abs();
+    if v <= 15.0 {
+        0.10
+    } else if v <= 100.0 {
+        0.13
+    } else if v <= 150.0 {
+        0.40
+    } else if v <= 300.0 {
+        0.80
+    } else if v <= 500.0 {
+        1.50
+    } else {
+        1.50 + 0.00305 * (v - 500.0)
+    }
 }
 
 /// Compute stackup impedance summary from `BoardSpec`.
@@ -443,6 +498,7 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
         diff_pairs,
         ampacity: Vec::new(),
         crosstalk,
+        ir_drop: Vec::new(),
     }
 }
 

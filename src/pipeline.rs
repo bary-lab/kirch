@@ -42,7 +42,10 @@ use crate::html_viewer::export_html_viewer;
 use crate::json::Json;
 use crate::pcb::{PcbBoard, auto_place_pcb};
 use crate::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
-use crate::plot::{render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_transient_png};
+use crate::plot::{
+    render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_pdn_png,
+    render_transient_png,
+};
 use crate::router::route_pcb;
 use crate::schematic::{SchematicLayout, layout_schematic, render_schematic_png, render_schematic_svg};
 use crate::si::SignalIntegrityReport;
@@ -67,6 +70,7 @@ pub struct BuildArtifacts {
     pub dc_pngs: Vec<PathBuf>,
     pub noise_pngs: Vec<PathBuf>,
     pub fft_pngs: Vec<PathBuf>,
+    pub pdn_pngs: Vec<PathBuf>,
     pub pcb_top_png: PathBuf,
     pub pcb_bottom_png: PathBuf,
     pub html_viewer: Option<PathBuf>,
@@ -213,6 +217,18 @@ pub fn run_full_build_opts(
         fft_pngs.push(p);
     }
 
+    let mut pdn_pngs = Vec::new();
+    for (i, pdn) in sim.pdn.iter().enumerate() {
+        let name = if i == 0 {
+            "pdn_impedance.png".to_string()
+        } else {
+            format!("pdn_impedance_{}.png", i + 1)
+        };
+        let p = out_dir.join(name);
+        render_pdn_png(&circuit.board.name, pdn, &p)?;
+        pdn_pngs.push(p);
+    }
+
     let pcb_top_png = out_dir.join("pcb_top.png");
     let pcb_bottom_png = out_dir.join("pcb_bottom.png");
     render_pcb_png(&circuit, &board, PcbViewSide::Top, &pcb_top_png)?;
@@ -264,6 +280,7 @@ pub fn run_full_build_opts(
             dc_pngs,
             noise_pngs,
             fft_pngs,
+            pdn_pngs,
             pcb_top_png,
             pcb_bottom_png,
             html_viewer,
@@ -388,12 +405,32 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         })
         .collect();
 
+    let ir_drop: Vec<Json> = si
+        .ir_drop
+        .iter()
+        .map(|ir| {
+            Json::obj(vec![
+                ("net", Json::str_val(&ir.net_name)),
+                ("rail_voltage_v", Json::Number(r3(ir.rail_voltage_v))),
+                ("current_a", Json::Number(r3(ir.current_a))),
+                ("trace_length_mm", Json::Number(r2(ir.trace_length_mm))),
+                ("via_count", Json::Number(ir.via_count as f64)),
+                ("resistance_ohm", Json::Number((ir.resistance_ohm * 1e4).round() / 1e4)),
+                ("voltage_drop_mv", Json::Number(r2(ir.voltage_drop_mv))),
+                ("drop_pct", Json::Number(r2(ir.drop_pct))),
+                ("joule_loss_mw", Json::Number(r2(ir.joule_loss_mw))),
+                ("exceeds_limit", Json::Bool(ir.exceeds_limit)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("stackup", stackup),
         ("controlled_nets", Json::Array(nets)),
         ("diff_pairs", Json::Array(diff_pairs)),
         ("ampacity", Json::Array(ampacity)),
         ("crosstalk", Json::Array(crosstalk)),
+        ("ir_drop", Json::Array(ir_drop)),
     ])
 }
 

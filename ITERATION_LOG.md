@@ -355,3 +355,13 @@
   - `SilkLabel` 新增 `bottom: bool`；`render_pcb_png` 在 `PcbViewSide::Bottom` 视图水平镜像渲染 `@bottom` 器件底面外形、Pin-1 极性点与避让焊盘位号（`pcb_bottom.png`）。
   - `export_panel_manufacturing` 同步阵列输出 `{prefix}-F.Paste.gtp`（双面板同步输出 `B.Paste.gbp`、`B.SilkS.gbo` 与双面 CPL `top`/`bottom`），一并打包进 `panel_fab_gerber.zip`。
 - **验证状态**：**85/85** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **969,280 B (946.6 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.12` — 直流走线 IR-Drop 压降审计 (`SI-IRDROP`) + `pdn_impedance.png` + IPC-2221B 电压感知高压安规间隙 (`DRC-HV`)
+- **走线铜阻直流 IR-Drop 与焦耳损耗审计 + PDN 双对数图 (`src/si.rs`, `src/check.rs`, `src/plot.rs`, `src/pipeline.rs`, `src/main.rs`)**：
+  - 实现 `copper_trace_resistance_ohm`（$\rho_{20^\circ\text{C}} = 1.724\times 10^{-8}\,\Omega\cdot\text{m}$、$\alpha_{\text{Cu}} = 0.00393/\text{K}$、1 oz = `35 µm`）与 `via_resistance_ohm`（25 µm 孔壁镀铜），结合 SPICE DC OP 电流计算每个电源/大电流网络的铜阻 $R_{\text{net}}$、直流压降 $\Delta V_{\text{drop}}$、压降百分比与焦耳发热功率 $P_{\text{loss}}$（闭式解析误差 `< 0.5%`），超过 `2%` 或 `50 mV` 时输出 **`SI-IRDROP`** 并序列化 `signal_integrity.ir_drop` JSON。
+  - 新增纯 Rust `render_pdn_png`，在启用 `pdn` 分析时自动绘制带 $Z_{\text{target}}$ 红色虚线参考与反谐振峰标注的双对数 **`pdn_impedance.png`**。
+- **IPC-2221B 电压感知高压电气间隙安规审计 (`src/si.rs`, `src/check.rs`)**：
+  - 实现 `ipc2221b_min_clearance_mm`（完整覆盖 IPC-2221B Table 6-1 B4 阶梯间距 `0..15V: 0.10mm` → `151..300V: 0.80mm` → `301..500V: 1.50mm` → `>500V` 线性延伸）与 `run_hv_clearance_drc`，自动读取 SPICE DC OP 节点压差检查所有同层走线/焊盘对；`200 V` 与 `GND` 间距 `0.25 mm` 时精确触发 **`DRC-HV`** 错误（要求 `0.80 mm`），拉大至 `1.00 mm` 后清零，且全部 5 个内置低压工程 0 误报。
+- **验证状态**：**87/87** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,840 B (962.7 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

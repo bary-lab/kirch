@@ -29,7 +29,10 @@ use kirch::panel::{PanelConfig, export_panel_manufacturing};
 use kirch::pcb::auto_place_pcb;
 use kirch::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
 use kirch::pipeline::{diag_to_json, outcome_to_json, run_full_build, run_full_build_opts, si_to_json, sim_to_json};
-use kirch::plot::{render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_transient_png};
+use kirch::plot::{
+    render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_pdn_png,
+    render_transient_png,
+};
 use kirch::router::route_pcb;
 use kirch::schematic::layout_schematic;
 use kirch::si::compute_stackup_summary;
@@ -838,6 +841,14 @@ fn run() -> Result<(), String> {
                     format!("fft_spectrum_{}.png", i + 1)
                 });
                 render_fft_png(&circuit.board.name, ff, &p)?;
+            }
+            for (i, pdn) in rep.pdn.iter().enumerate() {
+                let p = opts.out_dir.join(if i == 0 {
+                    "pdn_impedance.png".to_string()
+                } else {
+                    format!("pdn_impedance_{}.png", i + 1)
+                });
+                render_pdn_png(&circuit.board.name, pdn, &p)?;
             }
             for (i, sp) in rep.sparams.iter().enumerate() {
                 let p = opts.out_dir.join(if i == 0 {

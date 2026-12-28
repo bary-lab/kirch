@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::canvas::{Canvas, Color, TextAlign};
 use crate::math::format_eng;
-use crate::spice::{AcResult, DcSweepResult, FftResult, NoiseResult, TransientResult};
+use crate::spice::{AcResult, DcSweepResult, FftResult, NoiseResult, PdnResult, TransientResult};
 
 const BG_OUTER: Color = Color::rgb(10, 15, 24);
 const BG_PLOT: Color = Color::rgb(15, 22, 36);
@@ -896,6 +896,149 @@ pub fn render_fft_png(title: &str, fft: &FftResult, path: &Path) -> Result<(), S
         TextAlign::Center,
     );
 
+    c.save_png(path)
+}
+
+/// Render dark-theme Log-Log PDN Impedance Spectrum PNG (`|Z_pdn(f)|` vs `Hz` with red dashed `Z_target` line & anti-resonance markers).
+pub fn render_pdn_png(title: &str, pdn: &PdnResult, path: &Path) -> Result<(), String> {
+    let w = 1400u32;
+    let h = 820u32;
+    let mut c = Canvas::new(w, h, BG_OUTER);
+
+    c.fill_rect(0.0, 0.0, w as f32, 62.0, BG_CARD);
+    c.draw_line(0.0, 62.0, w as f32, 62.0, 1.5, BORDER_COL);
+    c.fill_rounded_rect(22.0, 16.0, 164.0, 30.0, 6.0, Color::rgb(18, 94, 148));
+    c.draw_text("KIRCH PDN", 104.0, 24.0, 13.5, 1.8, TEXT_PRIMARY, TextAlign::Center);
+    c.draw_text(
+        &format!("{title}  —  PDN Impedance |Z({})|", pdn.rail_net),
+        204.0,
+        22.0,
+        16.0,
+        1.6,
+        TEXT_PRIMARY,
+        TextAlign::Left,
+    );
+
+    let badge = format!(
+        "Zmin={:.3}Ω @ {} | Zmax={:.3}Ω @ {} | Ztgt={:.3}Ω [{}]",
+        pdn.z_min_ohm,
+        format_eng(pdn.f_min_hz, "Hz"),
+        pdn.z_max_ohm,
+        format_eng(pdn.f_max_hz, "Hz"),
+        pdn.z_target_ohm,
+        if pdn.exceeds_target { "OVER" } else { "PASS" }
+    );
+    let badge_col = if pdn.exceeds_target {
+        Color::rgb(248, 81, 73)
+    } else {
+        CH_COLORS[2]
+    };
+    let bw = Canvas::measure_text(&badge, 11.5) + 24.0;
+    let bx = (w as f32) - bw - 22.0;
+    c.fill_rounded_rect(bx, 16.0, bw, 30.0, 6.0, BG_PLOT);
+    c.stroke_rounded_rect(bx, 16.0, bw, 30.0, 6.0, 1.2, badge_col);
+    c.draw_text(&badge, bx + bw * 0.5, 24.0, 11.5, 1.3, badge_col, TextAlign::Center);
+
+    let px = 112.0_f32;
+    let py = 86.0_f32;
+    let pw = (w as f32) - px - 42.0;
+    let ph = (h as f32) - py - 86.0;
+    c.fill_rounded_rect(px, py, pw, ph, 6.0, BG_PLOT);
+    c.stroke_rounded_rect(px, py, pw, ph, 6.0, 1.2, BORDER_COL);
+
+    if pdn.points.len() < 2 {
+        return c.save_png(path);
+    }
+    let log_f0 = pdn.points[0].freq_hz.max(1.0).log10();
+    let Some(last_pt) = pdn.points.last() else {
+        return c.save_png(path);
+    };
+    let log_f1 = last_pt.freq_hz.max(10.0).log10();
+
+    let mut y_min = pdn.z_target_ohm.max(1e-4).log10();
+    let mut y_max = y_min;
+    for pt in &pdn.points {
+        if pt.z_ohm.is_finite() && pt.z_ohm > 0.0 {
+            let l = pt.z_ohm.log10();
+            y_min = y_min.min(l);
+            y_max = y_max.max(l);
+        }
+    }
+    let ly_lo = (y_min - 0.3).floor();
+    let ly_hi = (y_max + 0.3).ceil().max(ly_lo + 1.0);
+
+    let map_f = |f: f64| -> f32 {
+        px + (((f.max(1.0).log10() - log_f0) / (log_f1 - log_f0).max(1e-9)) as f32) * pw
+    };
+    let map_z = |z: f64| -> f32 {
+        let l = z.max(10.0_f64.powf(ly_lo)).log10().clamp(ly_lo, ly_hi);
+        py + ph - (((l - ly_lo) / (ly_hi - ly_lo).max(1e-6)) as f32) * ph
+    };
+
+    for dec in (log_f0.floor() as i32)..=(log_f1.ceil() as i32) {
+        let base = 10.0_f64.powi(dec);
+        for m in 1..=9 {
+            let f = base * (m as f64);
+            let lf = f.log10();
+            if lf < log_f0 - 1e-6 || lf > log_f1 + 1e-6 {
+                continue;
+            }
+            let sx = map_f(f);
+            c.draw_line(sx, py + 1.0, sx, py + ph - 1.0, 1.0, if m == 1 { GRID_MAJOR } else { GRID_MINOR });
+            if m == 1 {
+                c.draw_text(&format_eng(f, "Hz"), sx, py + ph + 14.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Center);
+            }
+        }
+    }
+    for dec in (ly_lo as i32)..=(ly_hi as i32) {
+        let v = 10.0_f64.powi(dec);
+        let sy = map_z(v);
+        c.draw_line(px + 1.0, sy, px + pw - 1.0, sy, 1.0, GRID_MAJOR);
+        let lbl = if v >= 1.0 { format!("{v:.0}Ω") } else { format!("{v:.3}Ω") };
+        c.draw_text(&lbl, px - 10.0, sy - 6.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Right);
+    }
+
+    // Target impedance horizontal red dashed reference line
+    let yt = map_z(pdn.z_target_ohm);
+    let red = Color::rgb(248, 81, 73);
+    c.draw_dashed_line(px + 2.0, yt, px + pw - 2.0, yt, 2.0, 10.0, 6.0, red);
+    c.draw_text(
+        &format!("Z_target = {:.3}Ω", pdn.z_target_ohm),
+        px + pw - 12.0,
+        (yt - 16.0).max(py + 12.0),
+        12.0,
+        1.4,
+        red,
+        TextAlign::Right,
+    );
+
+    // Impedance curve with glow
+    let col = CH_COLORS[1];
+    for i in 1..pdn.points.len() {
+        let (x0, y0) = (map_f(pdn.points[i - 1].freq_hz), map_z(pdn.points[i - 1].z_ohm));
+        let (x1, y1) = (map_f(pdn.points[i].freq_hz), map_z(pdn.points[i].z_ohm));
+        c.draw_line(x0, y0, x1, y1, 5.2, col.with_alpha(55));
+        c.draw_line(x0, y0, x1, y1, 2.4, col);
+    }
+
+    // Annotate top anti-resonance peak(s)
+    for &(fa, za) in pdn.anti_resonances.iter().take(2) {
+        let ax = map_f(fa);
+        let ay = map_z(za);
+        c.fill_circle(ax, ay, 5.5, CH_COLORS[0]);
+        c.draw_text(
+            &format!("AR {:.3}Ω @ {}", za, format_eng(fa, "Hz")),
+            ax + 8.0,
+            (ay - 14.0).max(py + 14.0),
+            12.0,
+            1.4,
+            CH_COLORS[0],
+            TextAlign::Left,
+        );
+    }
+
+    c.draw_text("Impedance |Z_PDN| (Ohms, Log)", px + 14.0, py + 12.0, 12.5, 1.4, col, TextAlign::Left);
+    c.draw_text("Frequency (Hz, Log Scale)", px + pw * 0.5, py + ph + 38.0, 13.0, 1.4, TEXT_MUTED, TextAlign::Center);
     c.save_png(path)
 }
 

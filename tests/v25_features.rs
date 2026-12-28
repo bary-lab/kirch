@@ -25,7 +25,10 @@ use kirch::pcb::{CopperLayer, TraceSegment, auto_place_pcb};
 use kirch::pcb_render::{generate_copper_pours, place_silkscreen_labels};
 use kirch::pipeline::{run_full_build, run_full_build_opts, sim_to_json};
 use kirch::router::route_pcb;
-use kirch::si::{ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c, microstrip_crosstalk_kb};
+use kirch::si::{
+    copper_trace_resistance_ohm, ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c,
+    ipc2221b_min_clearance_mm, microstrip_crosstalk_kb,
+};
 use kirch::spice::run_all_simulations;
 use kirch::spice_ac::compute_bode_stability;
 use kirch::wasm_api::{
@@ -2171,4 +2174,230 @@ fn test_v2511_double_sided_pcb_bottom_png_and_panel_paste_gerbers() {
     assert!(cpl.contains("_C1,") && cpl.contains(",bottom"));
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v2512_ir_drop_exact_copper_resistance_si_irdrop_and_pdn_png() {
+    // 1. Exact closed-form 1oz copper trace resistance: L=100mm, w=0.20mm, t=35um at 20°C
+    let r_exact = 1.724e-8_f64 * 0.100 / (0.00020 * 0.000035);
+    let r_calc = copper_trace_resistance_ohm(100.0, 0.20, 1.0, 20.0);
+    assert!(
+        ((r_calc - r_exact) / r_exact).abs() * 100.0 < 1e-6,
+        "R_trace={r_calc:.6} vs exact {r_exact:.6}"
+    );
+
+    // 2. Real board with 5V / 1A load and thin 0.20mm x 100mm power trace -> triggers SI-IRDROP
+    let dsl = r#"
+        board "IR-Drop Test" {
+            size: 120mm x 30mm
+            layers: 2
+            copper_oz: 1.0
+        }
+        parts {
+            R1: res_1206 = 5 @ (10mm, 15mm, 0deg)
+        }
+        nets {
+            VIN { R1.1 } @power(width=0.20mm)
+            GND { R1.2 } @pour
+        }
+        sim {
+            supply VIN = dc(5V)
+            op
+        }
+    "#;
+    let c = parse_kirch(dsl).expect("parse ir-drop board");
+    let mut board = auto_place_pcb(&c, 0);
+    let vin_idx = c.nets.iter().position(|n| n.name == "VIN").expect("VIN");
+    board.traces.push(TraceSegment {
+        net_idx: vin_idx,
+        layer: CopperLayer::FCu,
+        x0: 10.0,
+        y0: 15.0,
+        x1: 110.0,
+        y1: 15.0,
+        width: 0.20,
+    });
+
+    let ev_thin = evaluate_hardware(&c, &mut board, false);
+    let ir = ev_thin
+        .si
+        .ir_drop
+        .iter()
+        .find(|r| r.net_name == "VIN")
+        .expect("VIN IR-Drop report");
+    let dt_c = ipc2221_temp_rise_c(1.0, 0.20, 1.0, false);
+    let expected_r = copper_trace_resistance_ohm(100.0, 0.20, 1.0, 25.0 + dt_c);
+    let expected_dv_mv = 1.0 * expected_r * 1000.0;
+    let expected_ploss_mw = 1.0 * 1.0 * expected_r * 1000.0;
+    assert!(((ir.resistance_ohm - expected_r) / expected_r).abs() * 100.0 < 0.5);
+    assert!(((ir.voltage_drop_mv - expected_dv_mv) / expected_dv_mv).abs() * 100.0 < 0.5);
+    assert!(((ir.joule_loss_mw - expected_ploss_mw) / expected_ploss_mw).abs() * 100.0 < 0.5);
+    assert!(ir.exceeds_limit && ir.drop_pct > 2.0);
+    assert!(
+        ev_thin
+            .si_diags
+            .iter()
+            .any(|d| d.code == "SI-IRDROP" && d.severity == Severity::Warning),
+        "expected SI-IRDROP warning on thin 0.20mm power trace, got: {:?}",
+        ev_thin.si_diags
+    );
+
+    // Widening trace to 3.0mm reduces IR drop well below 2% and clears SI-IRDROP
+    board.traces[0].width = 3.0;
+    let ev_wide = evaluate_hardware(&c, &mut board, false);
+    let ir_w = ev_wide
+        .si
+        .ir_drop
+        .iter()
+        .find(|r| r.net_name == "VIN")
+        .expect("VIN wide IR-Drop report");
+    assert!(!ir_w.exceeds_limit && ir_w.drop_pct < 1.0);
+    assert!(
+        !ev_wide.si_diags.iter().any(|d| d.code == "SI-IRDROP"),
+        "wide 3.0mm trace must clear SI-IRDROP: {:?}",
+        ev_wide.si_diags
+    );
+
+    // 3. `pdn_impedance.png` generated cleanly during full build + `ir_drop` present in WASM JSON
+    let pdn_dsl = r#"
+        board "PDN Plot Board" { size: 40mm x 28mm }
+        parts {
+            C1: cap_0805 = 10uF (esr=0.015, esl=1.2nH)
+            C2: cap_0603 = 100nF (esr=0.015, esl=0.6nH)
+            R1: res_0805 = 100
+        }
+        nets {
+            V3V3 { C1.1, C2.1, R1.1 } @power(width=0.5mm)
+            GND  { C1.2, C2.2, R1.2 } @pour
+        }
+        sim {
+            supply V3V3 = dc(3.3V)
+            op
+            pdn rail(V3V3) z_target=0.25 f_start=100kHz f_stop=30MHz points=80
+        }
+    "#;
+    let tmp = std::env::temp_dir().join("kirch_v2512_pdn_png");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build(pdn_dsl, &tmp, true).expect("build pdn plot board");
+    assert_eq!(out.artifacts.pdn_pngs.len(), 1);
+    let png = fs::read(&out.artifacts.pdn_pngs[0]).expect("read pdn_impedance.png");
+    assert!(png.len() > 10_000 && &png[0..8] == b"\x89PNG\r\n\x1a\n");
+
+    let wasm_ev = evaluate_dsl_json(pdn_dsl, false).expect("wasm evaluate_dsl_json");
+    let wj = Json::parse(&wasm_ev).expect("valid eval JSON");
+    assert!(
+        wj.get("signal_integrity")
+            .and_then(|s| s.get("ir_drop"))
+            .is_some(),
+        "expected signal_integrity.ir_drop in WASM JSON"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v2512_ipc2221b_hv_clearance_drc_hv_and_low_voltage_zero_false_alarms() {
+    // 1. Exact IPC-2221B Table 6-1 verification
+    assert!((ipc2221b_min_clearance_mm(12.0) - 0.10).abs() < 1e-9);
+    assert!((ipc2221b_min_clearance_mm(50.0) - 0.13).abs() < 1e-9);
+    assert!((ipc2221b_min_clearance_mm(150.0) - 0.40).abs() < 1e-9);
+    assert!((ipc2221b_min_clearance_mm(200.0) - 0.80).abs() < 1e-9);
+    assert!((ipc2221b_min_clearance_mm(400.0) - 1.50).abs() < 1e-9);
+    assert!((ipc2221b_min_clearance_mm(600.0) - 1.805).abs() < 1e-6);
+
+    // 2. 200V HV net vs GND trace at 0.25mm gap: passes normal 0.15mm DRC, triggers DRC-HV (requires 0.80mm)!
+    let hv_dsl = r#"
+        board "200V HV Clearance Test" {
+            size: 50mm x 30mm
+            layers: 2
+            rules {
+                trace: 0.25mm
+                clearance: 0.15mm
+            }
+        }
+        parts {
+            R1: res_1206 = 100k @ (10mm, 15mm, 0deg)
+            R2: res_1206 = 100k @ (40mm, 15mm, 0deg)
+        }
+        nets {
+            HV  { R1.1, R2.1 }
+            GND { R1.2, R2.2 }
+        }
+        sim {
+            supply HV = dc(200V)
+            op
+        }
+    "#;
+    let c = parse_kirch(hv_dsl).expect("parse hv board");
+    let mut board = auto_place_pcb(&c, 0);
+    let hv_idx = c.nets.iter().position(|n| n.name == "HV").expect("HV");
+    let gnd_idx = c.nets.iter().position(|n| n.name == "GND").expect("GND");
+
+    // Two parallel F.Cu traces (w=0.25mm, center spacing=0.50mm => edge-to-edge gap = 0.25mm > 0.15mm, < 0.80mm)
+    board.traces.push(TraceSegment {
+        net_idx: hv_idx,
+        layer: CopperLayer::FCu,
+        x0: 16.0,
+        y0: 10.0,
+        x1: 34.0,
+        y1: 10.0,
+        width: 0.25,
+    });
+    board.traces.push(TraceSegment {
+        net_idx: gnd_idx,
+        layer: CopperLayer::FCu,
+        x0: 16.0,
+        y0: 10.50,
+        x1: 34.0,
+        y1: 10.50,
+        width: 0.25,
+    });
+
+    // Normal geometric DRC passes 0.25mm gap (since base clearance rule is 0.15mm)
+    let geom_drc = run_drc(&c, &board);
+    assert!(
+        !geom_drc.iter().any(|d| d.code == "DRC-001"),
+        "0.25mm gap should pass nominal 0.15mm DRC-001: {geom_drc:?}"
+    );
+
+    // Voltage-aware evaluate_hardware MUST flag DRC-HV requiring 0.80mm!
+    let ev_bad = evaluate_hardware(&c, &mut board, false);
+    assert!(
+        ev_bad.drc.iter().any(|d| {
+            d.code == "DRC-HV"
+                && d.severity == Severity::Error
+                && d.message.contains("0.80mm")
+        }),
+        "expected DRC-HV error requiring 0.80mm for 200V, got: {:?}",
+        ev_bad.drc
+    );
+
+    // Increase edge-to-edge gap to 1.00mm (center spacing = 1.25mm) -> DRC-HV clears cleanly!
+    board.traces[1].y0 = 11.25;
+    board.traces[1].y1 = 11.25;
+    let ev_ok = evaluate_hardware(&c, &mut board, false);
+    assert!(
+        !ev_ok.drc.iter().any(|d| d.code == "DRC-HV"),
+        "1.00mm gap must clear DRC-HV: {:?}",
+        ev_ok.drc
+    );
+
+    // 3. All 5 built-in low-voltage example boards must produce 0 DRC-HV false alarms
+    for path in [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ] {
+        let src = fs::read_to_string(path).expect("read example");
+        let ec = parse_kirch(&src).expect("parse example");
+        let mut eb = auto_place_pcb(&ec, 0);
+        route_pcb(&ec, &mut eb, 8);
+        let ev = evaluate_hardware(&ec, &mut eb, false);
+        assert!(
+            !ev.drc.iter().any(|d| d.code == "DRC-HV"),
+            "low-voltage {path} had false DRC-HV: {:?}",
+            ev.drc
+        );
+    }
 }

@@ -9,8 +9,9 @@ use crate::pcb::{CopperLayer, PcbBoard, auto_place_pcb};
 use crate::pcb_render::{generate_copper_pours, place_silkscreen_labels};
 use crate::router::route_pcb;
 use crate::si::{
-    SignalIntegrityReport, TraceAmpacityReport, analyze_signal_integrity, ipc2221_ampacity_a,
-    ipc2221_min_width_mm, ipc2221_temp_rise_c,
+    IrDropReport, SignalIntegrityReport, TraceAmpacityReport, analyze_signal_integrity,
+    copper_trace_resistance_ohm, ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c,
+    ipc2221b_min_clearance_mm, via_resistance_ohm,
 };
 use crate::spice::{OpResult, PartPower, run_dc_op};
 
@@ -796,15 +797,17 @@ pub fn evaluate_hardware(
         }
     }
 
-    // Power & temperature rise audit from real SPICE DC OP + IPC-2221 trace ampacity
+    // Power & temperature rise audit from real SPICE DC OP + IPC-2221 trace ampacity, IR-Drop & HV clearance
     let mut thermal = Vec::new();
     let mut part_powers = Vec::new();
     let mut total_power_w = 0.0;
     let mut net_currents: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut op_voltages: BTreeMap<String, f64> = BTreeMap::new();
     if !circuit.sim.sources.is_empty()
         && let Ok(op) = run_dc_op(circuit)
     {
         net_currents = estimate_net_currents(circuit, &op);
+        op_voltages = op.node_voltages.clone();
         total_power_w = op.total_power_w;
         for pp in &op.part_powers {
             if pp.power_w > pp.max_power_w * 0.85 {
@@ -830,7 +833,12 @@ pub fn evaluate_hardware(
         part_powers = op.part_powers;
     }
 
-    // Signal Integrity impedance, differential skew, and IPC-2221 copper trace ampacity audit
+    // IPC-2221B Voltage-Aware High-Voltage Clearance DRC (`DRC-HV`)
+    if !op_voltages.is_empty() {
+        drc.extend(run_hv_clearance_drc(circuit, board, &op_voltages));
+    }
+
+    // Signal Integrity impedance, differential skew, IPC-2221 ampacity, and DC IR-Drop audit
     let mut si = analyze_signal_integrity(circuit, board);
     let mut si_diags = Vec::new();
 
@@ -841,9 +849,11 @@ pub fn evaluate_hardware(
         let net = &circuit.nets[net_idx];
         let mut min_w = f64::INFINITY;
         let mut has_inner = false;
+        let mut total_len_mm = 0.0_f64;
         for tr in &board.traces {
             if tr.net_idx == net_idx {
                 min_w = min_w.min(tr.width);
+                total_len_mm += tr.length();
                 if matches!(tr.layer, CopperLayer::In1Cu | CopperLayer::In2Cu) {
                     has_inner = true;
                 }
@@ -870,6 +880,53 @@ pub fn evaluate_hardware(
             recommended_width_10c_mm: rec_10c,
             recommended_width_20c_mm: rec_20c,
         });
+
+        // Copper trace + via DC IR-Drop & Joule loss computation
+        if !net.is_ground && total_len_mm > 0.0 {
+            let trace_temp_c = 25.0 + dt_c;
+            let mut r_net = 0.0_f64;
+            for tr in &board.traces {
+                if tr.net_idx == net_idx {
+                    r_net += copper_trace_resistance_ohm(tr.length(), tr.width, cu_oz, trace_temp_c);
+                }
+            }
+            let mut via_cnt = 0usize;
+            for v in &board.vias {
+                if v.net_idx == net_idx {
+                    via_cnt += 1;
+                    r_net += via_resistance_ohm(v.drill, circuit.board.thickness_mm, trace_temp_c);
+                }
+            }
+            let v_drop = current_a * r_net;
+            let v_drop_mv = v_drop * 1000.0;
+            let rail_v = op_voltages.get(&net.name).copied().unwrap_or(0.0).abs();
+            let drop_pct = if rail_v > 0.1 { (v_drop / rail_v) * 100.0 } else { 0.0 };
+            let joule_loss_mw = current_a * current_a * r_net * 1000.0;
+            let exceeds = (rail_v > 0.1 && drop_pct > 2.0) || v_drop_mv > 50.0;
+
+            si.ir_drop.push(IrDropReport {
+                net_name: net.name.clone(),
+                rail_voltage_v: rail_v,
+                current_a,
+                trace_length_mm: total_len_mm,
+                via_count: via_cnt,
+                resistance_ohm: r_net,
+                voltage_drop_mv: v_drop_mv,
+                drop_pct,
+                joule_loss_mw,
+                exceeds_limit: exceeds,
+            });
+            if exceeds {
+                si_diags.push(Diagnostic {
+                    code: "SI-IRDROP".to_string(),
+                    severity: Severity::Warning,
+                    message: format!(
+                        "DC IR-Drop on '{}' ({current_a:.2}A, L={total_len_mm:.1}mm, R={:.3}Ω): ΔV={v_drop_mv:.1}mV ({drop_pct:.2}% of {rail_v:.2}V, Ploss={joule_loss_mw:.1}mW)",
+                        net.name, r_net
+                    ),
+                });
+            }
+        }
 
         let layer_lbl = if has_inner { "inner" } else { "outer" };
         if dt_c > 20.0 {
@@ -1068,6 +1125,116 @@ pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
         }
     }
     diags
+}
+
+/// IPC-2221B Voltage-Aware High-Voltage Clearance DRC (`DRC-HV`):
+/// Checks all same-layer copper pairs whose DC voltage difference requires wider clearance than nominal rules.
+pub fn run_hv_clearance_drc(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    op_voltages: &BTreeMap<String, f64>,
+) -> Vec<Diagnostic> {
+    let base_clr = circuit.board.rules.clearance_mm;
+    let net_v: Vec<f64> = circuit
+        .nets
+        .iter()
+        .map(|n| {
+            if n.is_ground {
+                0.0
+            } else {
+                op_voltages.get(&n.name).copied().unwrap_or(0.0)
+            }
+        })
+        .collect();
+
+    // Fast path: if max pairwise voltage difference requires <= base_clr, skip geometry scan
+    let mut v_min = 0.0_f64;
+    let mut v_max = 0.0_f64;
+    for &v in &net_v {
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+    }
+    if ipc2221b_min_clearance_mm(v_max - v_min) <= base_clr + 1e-4 {
+        return Vec::new();
+    }
+
+    // Track worst clearance violation per ordered net pair `(min_ni, max_ni) -> (dv, actual_mm, req_mm)`
+    let mut worst: BTreeMap<(usize, usize), (f64, f64, f64)> = BTreeMap::new();
+    let mut record = |na: usize, nb: usize, actual_mm: f64| {
+        if na == nb || na >= net_v.len() || nb >= net_v.len() {
+            return;
+        }
+        let dv = (net_v[na] - net_v[nb]).abs();
+        let req = ipc2221b_min_clearance_mm(dv);
+        if req <= base_clr + 1e-4 || actual_mm >= req - 1e-3 {
+            return;
+        }
+        let key = if na < nb { (na, nb) } else { (nb, na) };
+        let entry = worst.entry(key).or_insert((dv, f64::INFINITY, req));
+        if actual_mm < entry.1 {
+            *entry = (dv, actual_mm, req);
+        }
+    };
+
+    // 1. Same-layer trace-to-trace pairs
+    for i in 0..board.traces.len() {
+        let a = &board.traces[i];
+        let a0 = Point::new(a.x0, a.y0);
+        let a1 = Point::new(a.x1, a.y1);
+        for b in board.traces.iter().skip(i + 1) {
+            if a.layer != b.layer || a.net_idx == b.net_idx {
+                continue;
+            }
+            let d = segment_to_segment_dist(a0, a1, Point::new(b.x0, b.y0), Point::new(b.x1, b.y1))
+                - 0.5 * (a.width + b.width);
+            record(a.net_idx, b.net_idx, d.max(0.0));
+        }
+    }
+
+    // 2. Same-layer pad-to-pad pairs
+    for i in 0..board.pads.len() {
+        let pa = &board.pads[i];
+        let Some(na) = pa.net_idx else { continue };
+        let ra = pa.rect();
+        for pb in board.pads.iter().skip(i + 1) {
+            let Some(nb) = pb.net_idx else { continue };
+            if na == nb {
+                continue;
+            }
+            let share_layer = pa.is_through_hole()
+                || pb.is_through_hole()
+                || pa.on_bottom == pb.on_bottom;
+            if share_layer {
+                record(na, nb, ra.dist_to_rect(pb.rect()));
+            }
+        }
+    }
+
+    // 3. Same-layer trace-to-pad pairs
+    for tr in &board.traces {
+        let p0 = Point::new(tr.x0, tr.y0);
+        let p1 = Point::new(tr.x1, tr.y1);
+        for pad in &board.pads {
+            let Some(pn) = pad.net_idx else { continue };
+            if pn == tr.net_idx || !pad.on_layer(tr.layer) {
+                continue;
+            }
+            let d = segment_to_rect_dist(p0, p1, pad.rect()) - 0.5 * tr.width;
+            record(tr.net_idx, pn, d.max(0.0));
+        }
+    }
+
+    worst
+        .into_iter()
+        .map(|((na, nb), (dv, actual, req))| Diagnostic {
+            code: "DRC-HV".to_string(),
+            severity: Severity::Error,
+            message: format!(
+                "IPC-2221B high-voltage clearance violation ({}/{} ΔV={dv:.1}V): copper gap {actual:.3}mm < required {req:.2}mm",
+                circuit.nets[na].name, circuit.nets[nb].name
+            ),
+        })
+        .collect()
 }
 
 #[cfg(test)]
