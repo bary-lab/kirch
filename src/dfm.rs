@@ -73,6 +73,17 @@ pub struct CopperBalanceAudit {
     pub exceeds_limit: bool,
 }
 
+/// Onderdonk copper trace fusing & short-circuit `I²t` withstand entry (`DFM-FUSE`).
+#[derive(Debug, Clone)]
+pub struct TraceFusingEntry {
+    pub net_name: String,
+    pub min_width_mm: f64,
+    pub area_cmil: f64,
+    pub i2t_melt_a2s: f64,
+    pub fuse_i_10ms_a: f64,
+    pub fuse_i_100ms_a: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DfmSummary {
     pub board_area_cm2: f64,
@@ -96,9 +107,62 @@ pub struct DfmSummary {
     pub min_annular_ring_mm: Option<f64>,
     pub min_mask_dam_mm: Option<f64>,
     pub dead_copper_islands_removed: usize,
+    pub fusing: Vec<TraceFusingEntry>,
     pub bom: Vec<BomLineItem>,
     pub requested_quote: QtyQuote,
     pub price_breaks: Vec<QtyQuote>,
+}
+
+/// Onderdonk (1944) copper trace fusing integral `I²t_melt` (`A²s`) at ambient temperature `ambient_c` (°C).
+pub fn onderdonk_i2t_melt(width_mm: f64, thickness_mm: f64, ambient_c: f64) -> f64 {
+    let w_mil = width_mm.max(0.02) / 0.0254;
+    let t_mil = thickness_mm.max(0.008) / 0.0254;
+    let area_cmil = (4.0 / std::f64::consts::PI) * w_mil * t_mil;
+    let ta = ambient_c.clamp(-55.0, 200.0);
+    let log_term = (((1083.0 - ta) / (234.0 + ta)) + 1.0).log10() / 33.0;
+    area_cmil * area_cmil * log_term
+}
+
+/// Onderdonk copper trace fusing current (`A`) for a short-circuit pulse of `duration_s` seconds.
+pub fn onderdonk_fusing_current_a(width_mm: f64, thickness_mm: f64, duration_s: f64, ambient_c: f64) -> f64 {
+    (onderdonk_i2t_melt(width_mm, thickness_mm, ambient_c) / duration_s.max(1e-6)).sqrt()
+}
+
+/// Compute Onderdonk trace fusing entries for all non-ground power and source-connected nets.
+#[inline(never)]
+pub fn compute_trace_fusing(circuit: &Circuit, board: Option<&PcbBoard>) -> Vec<TraceFusingEntry> {
+    let t_mm = circuit.board.copper_thickness_mm();
+    let mut out = Vec::new();
+    for (ni, net) in circuit.nets.iter().enumerate() {
+        if net.is_ground {
+            continue;
+        }
+        let is_pwr = matches!(net.class, crate::circuit::NetClass::Power { .. })
+            || circuit.sim.sources.iter().any(|s| s.pos_net.eq_ignore_ascii_case(&net.name));
+        if !is_pwr {
+            continue;
+        }
+        let min_w = board
+            .and_then(|b| {
+                b.traces
+                    .iter()
+                    .filter(|tr| tr.net_idx == ni)
+                    .map(|tr| tr.width)
+                    .reduce(f64::min)
+            })
+            .unwrap_or_else(|| net.trace_width(&circuit.board.rules));
+        let area_cmil = (4.0 / std::f64::consts::PI) * (min_w / 0.0254) * (t_mm / 0.0254);
+        let i2t = onderdonk_i2t_melt(min_w, t_mm, 25.0);
+        out.push(TraceFusingEntry {
+            net_name: net.name.clone(),
+            min_width_mm: min_w,
+            area_cmil,
+            i2t_melt_a2s: i2t,
+            fuse_i_10ms_a: (i2t / 0.01).sqrt(),
+            fuse_i_100ms_a: (i2t / 0.10).sqrt(),
+        });
+    }
+    out
 }
 
 fn component_mass_g(kind: PartKind, body_w: f64, body_h: f64, pin_count: usize, footprint: &str) -> f64 {
@@ -504,6 +568,7 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
         dead_copper_islands_removed: board
             .map(|b| b.pours.iter().map(|p| p.dead_islands_removed).sum())
             .unwrap_or(0),
+        fusing: compute_trace_fusing(circuit, board),
         bom,
         requested_quote,
         price_breaks,
@@ -832,6 +897,24 @@ pub fn dfm_to_json(dfm: &DfmSummary) -> Json {
                     ])
                 })
                 .unwrap_or(Json::Null),
+        ),
+        (
+            "fusing",
+            Json::Array(
+                dfm.fusing
+                    .iter()
+                    .map(|f| {
+                        Json::obj(vec![
+                            ("net", Json::str_val(&f.net_name)),
+                            ("min_width_mm", Json::Number(r3(f.min_width_mm))),
+                            ("area_cmil", Json::Number(r2(f.area_cmil))),
+                            ("i2t_melt_a2s", Json::Number(r3(f.i2t_melt_a2s))),
+                            ("fuse_i_10ms_a", Json::Number(r2(f.fuse_i_10ms_a))),
+                            ("fuse_i_100ms_a", Json::Number(r2(f.fuse_i_100ms_a))),
+                        ])
+                    })
+                    .collect(),
+            ),
         ),
         ("requested_quote", quote_to_json(&dfm.requested_quote)),
         ("price_breaks", Json::Array(dfm.price_breaks.iter().map(quote_to_json).collect())),

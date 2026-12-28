@@ -373,6 +373,18 @@ pub struct DiffCouplingReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct InsertionLossReport {
+    pub net_name: String,
+    pub topology: String,
+    pub length_mm: f64,
+    pub z0_ohm: f64,
+    pub alpha_1ghz_db_cm: f64,
+    pub il_1ghz_db: f64,
+    pub il_5ghz_db: f64,
+    pub il_10ghz_db: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct SignalIntegrityReport {
     pub stackup: StackupSummary,
     pub nets: Vec<NetImpedanceReport>,
@@ -385,6 +397,36 @@ pub struct SignalIntegrityReport {
     pub stubs: Vec<StubAuditReport>,
     pub return_path: Vec<ReturnPathReport>,
     pub diff_coupling: Vec<DiffCouplingReport>,
+    pub insertion_loss: Vec<InsertionLossReport>,
+}
+
+/// Copper electromagnetic skin depth in micrometers: `delta(f) = sqrt(rho_Cu / (pi * f * mu_0))`.
+pub fn copper_skin_depth_um(freq_hz: f64) -> f64 {
+    const RHO_CU: f64 = 1.724e-8;
+    const MU_0: f64 = 4.0e-7 * std::f64::consts::PI;
+    (RHO_CU / (std::f64::consts::PI * freq_hz.max(1.0) * MU_0)).sqrt() * 1e6
+}
+
+/// Conductor skin-effect attenuation in dB/cm (`alpha_c(f) ∝ sqrt(f)` with optional surface roughness factor >= 1.0).
+pub fn conductor_loss_db_per_cm(freq_hz: f64, width_mm: f64, z0_ohm: f64, roughness: f64) -> f64 {
+    const RHO_CU: f64 = 1.724e-8;
+    const MU_0: f64 = 4.0e-7 * std::f64::consts::PI;
+    const NP_TO_DB: f64 = 8.685_889_638;
+    let rs = (std::f64::consts::PI * freq_hz.max(1.0) * MU_0 * RHO_CU).sqrt() * roughness.max(1.0);
+    let w_m = (width_mm.max(0.02)) * 1e-3;
+    (NP_TO_DB * rs) / (z0_ohm.max(1.0) * w_m * 100.0)
+}
+
+/// Dielectric polarization attenuation in dB/cm (`alpha_d(f) ∝ f * tan(delta)`).
+pub fn dielectric_loss_db_per_cm(freq_hz: f64, er: f64, er_eff: f64, tan_delta: f64) -> f64 {
+    const C0: f64 = 299_792_458.0;
+    const NP_TO_DB: f64 = 8.685_889_638;
+    let fill = if (er - 1.0).abs() > 1e-6 {
+        (er * (er_eff - 1.0).max(0.0)) / (er_eff.max(1.0).sqrt() * (er - 1.0))
+    } else {
+        er_eff.max(1.0).sqrt()
+    };
+    NP_TO_DB * (std::f64::consts::PI * freq_hz.max(1.0) / C0) * fill * tan_delta.max(0.0) * 0.01
 }
 
 /// Quarter-wave stub resonance notch frequency in GHz: `f_null = c / (4 * L_mm * sqrt(eps_eff))`.
@@ -672,6 +714,7 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
     let stubs = analyze_stubs(circuit, board, h, t, er);
     let return_path = analyze_return_path(circuit, board, h);
     let diff_coupling = analyze_diff_coupling(circuit, board);
+    let insertion_loss = analyze_insertion_loss(circuit, &net_len, &net_inner_len, h, b, t, er);
 
     SignalIntegrityReport {
         stackup,
@@ -685,7 +728,53 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
         stubs,
         return_path,
         diff_coupling,
+        insertion_loss,
     }
+}
+
+/// High-frequency insertion loss budget (1 GHz / 5 GHz / 10 GHz) for high-speed nets.
+#[inline(never)]
+fn analyze_insertion_loss(
+    circuit: &Circuit,
+    net_len: &[f64],
+    net_inner_len: &[f64],
+    h: f64,
+    b: f64,
+    t: f64,
+    er: f64,
+) -> Vec<InsertionLossReport> {
+    let bspec = &circuit.board;
+    let is_hs = high_speed_net_mask(circuit);
+    let mut out = Vec::new();
+    for (ni, net) in circuit.nets.iter().enumerate() {
+        if net.is_ground || !is_hs[ni] {
+            continue;
+        }
+        let len_mm = net_len[ni];
+        if len_mm < 0.1 {
+            continue;
+        }
+        let mostly_inner = bspec.layers >= 4 && (net_inner_len[ni] / len_mm) > 0.5;
+        let w = net.trace_width(&bspec.rules);
+        let imp = if mostly_inner { stripline_z0(w, b, t, er) } else { microstrip_z0(w, h, t, er) };
+        let len_cm = len_mm * 0.1;
+        let alpha_at = |f: f64| {
+            conductor_loss_db_per_cm(f, w, imp.z0_ohm, 1.0)
+                + dielectric_loss_db_per_cm(f, er, imp.er_eff, bspec.tan_delta)
+        };
+        let a1 = alpha_at(1e9);
+        out.push(InsertionLossReport {
+            net_name: net.name.clone(),
+            topology: if mostly_inner { "stripline" } else { "microstrip" }.to_string(),
+            length_mm: len_mm,
+            z0_ohm: imp.z0_ohm,
+            alpha_1ghz_db_cm: a1,
+            il_1ghz_db: a1 * len_cm,
+            il_5ghz_db: alpha_at(5e9) * len_cm,
+            il_10ghz_db: alpha_at(10e9) * len_cm,
+        });
+    }
+    out
 }
 
 /// Audit tight-coupling coverage (`coupled_pct`) and maximum continuous uncoupled separation (`max_uncoupled_mm`)

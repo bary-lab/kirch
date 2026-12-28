@@ -548,3 +548,15 @@
 - **高速差分对紧耦合度与非耦合段审计 (`src/si.rs`, `src/check.rs`, `src/pipeline.rs`)**：
   - `analyze_diff_coupling` 沿每个 `@diff_pair` 正负同层走线以 `0.25 mm` 细步长采样边缘间距，统计紧耦合占比 `coupled_pct`、平均耦合间距与最大连续非耦合分离段长度 `max_uncoupled_mm`，输出 `signal_integrity.diff_coupling` JSON，在 `coupled_pct < 70%` 或 `max_uncoupled_mm > 5.0 mm` 时触发 **`SI-DIFF`**（紧耦合平行对 `> 95%` 零误报，14 mm 分离绕道精准拦截）。
 - **验证状态**：**122/122** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,232 B (962.1 KB, 仅增 +48 B)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.29` — 高频趋肤/介质插入损耗预算与有损 AC `tline` + Onderdonk 铜走线熔断 $I^2 t_{\text{melt}}$ 审计 (`DFM-FUSE`)
+- **高频有损微带/带状线插入损耗预算与有损 AC `tline` (`src/circuit.rs`, `src/dsl.rs`, `src/si.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/pipeline.rs`)**：
+  - `board { ... }` 新增 `tan_delta`（FR-4 默认 `0.02`）；`src/si.rs` 实现 `copper_skin_depth_um`、`conductor_loss_db_per_cm`（$\alpha_c \propto \sqrt{f}$）与 `dielectric_loss_db_per_cm`（$\alpha_d \propto f\tan\delta$），自动输出高速网 `1/5/10 GHz` 插入损耗至 `signal_integrity.insertion_loss` JSON。
+  - `tline` 新增可选 `loss_db=`（1 GHz 插入损耗 dB），在 `src/spice_ac.rs` 引入频变有损传播常数 $\gamma = \alpha(f) + j\omega T_d$。
+  - **闭式验证**：1 GHz 铜趋肤深度误差 `< 0.5%`、$\alpha_c(4f)/\alpha_c(f)=2.000$ 与 $\alpha_d(10f)/\alpha_d(f)=10.000$ 误差 `< 0.1%`、匹配端接有损 `tline` 在 1 GHz（`-3.0 dB`）与 4 GHz（`-6.0 dB`）处相对 $e^{-\alpha l}$ 误差 `< 0.5%`。
+- **Onderdonk (1944) 铜走线熔断电流与 $I^2 t_{\text{melt}}$ 短路安全审计 (`src/dfm.rs`, `src/check.rs`, `src/pipeline.rs`, `src/main.rs`)**：
+  - 实现 `onderdonk_i2t_melt` / `onderdonk_fusing_current_a` 并在 `dfm_summary.fusing` JSON 输出每条供电网的 $A_{\text{cmil}}$、$I^2 t_{\text{melt}}$ 与 10 ms / 100 ms 熔断电流；`audit_trace_fusing` 自动交叉核对 `sim.inrush`，若 $I^2 t_{\text{melt}} < 2\cdot I^2 t_{\text{inrush}}$ 精准触发 **`DFM-FUSE`** Error。
+  - **闭式验证**：1 oz `0.25 mm` 走线 `25°C` 熔断积分与 10 ms 熔断电流误差 `< 0.5%`；0.5 oz `0.15 mm` 细电源线配 10 mF 容性浪涌精准触发 `DFM-FUSE`，加宽至 `2.0 mm` 后清零，且全部 5 套内置示例板 0 误报。
+- **验证状态**：**124/124** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,001,776 B (978.3 KB <= 985 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

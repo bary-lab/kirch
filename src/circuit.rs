@@ -109,6 +109,8 @@ pub struct BoardSpec {
     pub thickness_mm: f64,
     /// Substrate relative dielectric constant ε_r (FR-4 default 4.4).
     pub substrate_er: f64,
+    /// Substrate dielectric loss tangent tan(δ) (FR-4 default 0.02).
+    pub tan_delta: f64,
     /// Outer copper weight in oz/ft² (1.0 oz ≈ 0.035 mm).
     pub copper_oz: f64,
     /// Outer-to-inner prepreg height in mm for 4-layer stackups (default 0.20 mm).
@@ -158,6 +160,7 @@ impl Default for BoardSpec {
             mask: MaskColor::Green,
             thickness_mm: 1.6,
             substrate_er: 4.4,
+            tan_delta: 0.02,
             copper_oz: 1.0,
             prepreg_mm: None,
             stitch_gnd_mm: None,
@@ -601,6 +604,8 @@ pub struct TLineSpec {
     pub port2_neg: String,
     pub z0_ohm: f64,
     pub td_s: f64,
+    /// Optional total insertion loss in dB at 1 GHz (scales as sqrt(f / 1GHz) in AC MNA; `0.0` = lossless).
+    pub loss_db: f64,
 }
 
 /// Linear dependent controlled source (`vcvs E1 (OUT, GND, INP, INN) gain=100` or `vccs G1 ... gm=10m`).

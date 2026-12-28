@@ -1644,6 +1644,51 @@ pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
     diags
 }
 
+/// Cross-audit Onderdonk copper trace fusing `I²t_melt` against simulated `inrush` energy (`DFM-FUSE`).
+#[inline(never)]
+pub fn audit_trace_fusing(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    sim: &crate::spice::SimReport,
+) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    if sim.inrush.is_empty() {
+        return diags;
+    }
+    let t_mm = circuit.board.copper_thickness_mm();
+    for inr in &sim.inrush {
+        let Some(src) = circuit.sim.sources.iter().find(|s| {
+            s.name.eq_ignore_ascii_case(&inr.source_name)
+                || format!("V_{}", s.pos_net).eq_ignore_ascii_case(&inr.source_name)
+        }) else {
+            continue;
+        };
+        let Some((ni, net)) = circuit.find_net(&src.pos_net) else {
+            continue;
+        };
+        if net.is_ground {
+            continue;
+        }
+        let min_w = board
+            .traces
+            .iter()
+            .filter(|tr| tr.net_idx == ni)
+            .map(|tr| tr.width)
+            .reduce(f64::min)
+            .unwrap_or_else(|| net.trace_width(&circuit.board.rules));
+        let i2t_melt = crate::dfm::onderdonk_i2t_melt(min_w, t_mm, 25.0);
+        if i2t_melt < 2.0 * inr.i2t_a2s {
+            push_diag(&mut diags, "DFM-FUSE", Severity::Error, format!(
+                "Copper trace fusing risk on '{}' (w={min_w:.2}mm): Onderdonk I²t_melt={i2t_melt:.4}A²s < 2×inrush {:.4}A²s (10ms fuse={:.1}A) — widen power trace or add soft-start",
+                net.name,
+                inr.i2t_a2s,
+                (i2t_melt / 0.01).sqrt()
+            ));
+        }
+    }
+    diags
+}
+
 /// Audit Monte Carlo manufacturing yield and Six-Sigma process capability (`SIM-YIELD` when Yield < 99% or Cpk < 1.33).
 pub fn audit_mc_yield(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
     let mut diags = Vec::new();

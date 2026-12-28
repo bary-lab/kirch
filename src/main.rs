@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use kirch::check::{
-    audit_ac_stability, audit_pdn_impedance, autofix_high_current_net_widths, evaluate_hardware,
-    run_erc,
+    audit_ac_stability, audit_pdn_impedance, audit_trace_fusing, autofix_high_current_net_widths,
+    evaluate_hardware, run_erc,
 };
 use kirch::dfm::{analyze_dfm, dfm_to_json, format_bom_table};
 use kirch::diff::{diff_circuits, diff_to_json, format_diff_text};
@@ -434,6 +434,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     {
         ev.si_diags.extend(audit_ac_stability(&circuit, &sim_r));
         ev.si_diags.extend(audit_pdn_impedance(&sim_r));
+        ev.drc.extend(audit_trace_fusing(&circuit, &board, &sim_r));
     }
     ev.autofix_attempts += notes.len();
     ev.autofix_applied.extend(notes);

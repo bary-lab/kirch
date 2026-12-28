@@ -575,6 +575,14 @@ impl Parser {
                     }
                     board.substrate_er = v;
                 }
+                "tan_delta" | "df" | "loss_tangent" => {
+                    self.expect_tok(&TokKind::Colon)?;
+                    let v = self.expect_eng()?;
+                    if !(0.0..=0.5).contains(&v) {
+                        return Err(format!("line {line}:{col}: tan_delta {v} out of range (0.0..0.5)"));
+                    }
+                    board.tan_delta = v;
+                }
                 "copper_oz" | "copper" => {
                     self.expect_tok(&TokKind::Colon)?;
                     let v = self.expect_eng()?;
@@ -1245,10 +1253,12 @@ impl Parser {
         };
         let mut z0_ohm = 50.0_f64;
         let mut td_s = 1e-9_f64;
+        let mut loss_db = 0.0_f64;
         while let Some((k, v)) = self.try_kv_eng()? {
             match k.as_str() {
                 "z0" | "z" => z0_ohm = v.max(1.0),
                 "td" | "delay" => td_s = v.max(1e-12),
+                "loss_db" | "loss" | "atten" => loss_db = v.max(0.0),
                 _ => {}
             }
             if matches!(self.peek().kind, TokKind::Comma) {
@@ -1263,6 +1273,7 @@ impl Parser {
             port2_neg: p2n,
             z0_ohm,
             td_s,
+            loss_db,
         })
     }
 

@@ -992,7 +992,7 @@ pub(crate) fn simulate_tline_step_overshoot(
                 branch: 0,
             },
             SpiceElem::Resistor { name: "RS".into(), part_idx: None, n1: 1, n2: 2, r: r_source_ohm.max(0.1) },
-            SpiceElem::TLine { name: "T_POST".into(), n1p: 2, n1n: 0, n2p: 3, n2n: 0, z0: z0_ohm, td: td_s },
+            SpiceElem::TLine { name: "T_POST".into(), n1p: 2, n1n: 0, n2p: 3, n2n: 0, z0: z0_ohm, td: td_s, loss_db: 0.0 },
             SpiceElem::Resistor { name: "RL".into(), part_idx: None, n1: 3, n2: 0, r: r_load_ohm.max(1.0) },
         ],
     };

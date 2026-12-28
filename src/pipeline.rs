@@ -30,7 +30,8 @@ impl Timer {
 
 use crate::check::{
     DeratingSummary, Diagnostic, EvalReport, audit_ac_stability, audit_pdn_impedance,
-    autofix_high_current_net_widths, evaluate_hardware, refresh_derating_with_sim,
+    audit_trace_fusing, autofix_high_current_net_widths, evaluate_hardware,
+    refresh_derating_with_sim,
 };
 use crate::circuit::Circuit;
 use crate::dfm::{analyze_dfm, dfm_to_json};
@@ -271,6 +272,7 @@ pub fn run_full_build_opts(
     refresh_derating_with_sim(&circuit, &sim, &mut eval);
     eval.si_diags.extend(audit_ac_stability(&circuit, &sim));
     eval.si_diags.extend(audit_pdn_impedance(&sim));
+    eval.drc.extend(audit_trace_fusing(&circuit, &board, &sim));
     if !ampacity_notes.is_empty() {
         eval.autofix_attempts += ampacity_notes.len();
         eval.autofix_applied.extend(ampacity_notes);
@@ -575,6 +577,23 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         })
         .collect();
 
+    let insertion_loss: Vec<Json> = si
+        .insertion_loss
+        .iter()
+        .map(|il| {
+            Json::obj(vec![
+                ("net", Json::str_val(&il.net_name)),
+                ("topology", Json::str_val(&il.topology)),
+                ("length_mm", j_r2(il.length_mm)),
+                ("z0_ohm", j_r2(il.z0_ohm)),
+                ("alpha_1ghz_db_cm", j_r4(il.alpha_1ghz_db_cm)),
+                ("il_1ghz_db", j_r3(il.il_1ghz_db)),
+                ("il_5ghz_db", j_r3(il.il_5ghz_db)),
+                ("il_10ghz_db", j_r3(il.il_10ghz_db)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("stackup", stackup),
         ("controlled_nets", Json::Array(nets)),
@@ -587,6 +606,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         ("stubs", Json::Array(stubs)),
         ("return_path", Json::Array(return_path)),
         ("diff_coupling", Json::Array(diff_coupling)),
+        ("insertion_loss", Json::Array(insertion_loss)),
     ])
 }
 

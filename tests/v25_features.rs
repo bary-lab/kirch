@@ -5315,3 +5315,142 @@ fn test_v2528_diff_pair_tight_coupling_and_uncoupled_detour_si_diff() {
     let si_j = kirch::pipeline::si_to_json(&ev_sep.si);
     assert!(matches!(si_j.get("diff_coupling"), Some(Json::Array(a)) if a.len() == 1));
 }
+
+#[test]
+fn test_v2529_skin_effect_dielectric_insertion_loss_and_lossy_ac_tline() {
+    // 1. Exact analytical copper skin depth at 1 GHz (2.090 um, < 0.5% err) & scaling laws (< 0.1% err)
+    let d1 = kirch::si::copper_skin_depth_um(1e9);
+    assert!(((d1 - 2.090) / 2.090).abs() < 0.005, "skin depth @ 1GHz = {d1:.4}um vs 2.090um");
+    let ac1 = kirch::si::conductor_loss_db_per_cm(1e9, 0.35, 50.0, 1.0);
+    let ac4 = kirch::si::conductor_loss_db_per_cm(4e9, 0.35, 50.0, 1.0);
+    assert!(((ac4 / ac1) - 2.0).abs() < 1e-3, "alpha_c(4f)/alpha_c(f) = {:.6}", ac4 / ac1);
+    let ad1 = kirch::si::dielectric_loss_db_per_cm(1e9, 4.4, 3.3, 0.02);
+    let ad10 = kirch::si::dielectric_loss_db_per_cm(10e9, 4.4, 3.3, 0.02);
+    assert!(((ad10 / ad1) - 10.0).abs() < 1e-3, "alpha_d(10f)/alpha_d(f) = {:.6}", ad10 / ad1);
+
+    // 2. Lossy AC `tline` matched termination: RS=50, Z0=50, RL=50, loss_db=3.0 @ 1GHz
+    //    At f=1GHz: |V(OUT)/V(VS)| = 0.5 * 10^(-3/20) => -9.0206 dB (exact exp(-alpha*l) attenuation < 0.5% err)
+    //    At f=4GHz: skin-effect loss doubles to 6.0 dB => |V(OUT)/V(VS)| = -12.0206 dB
+    let tl_dsl = r#"
+        board "Lossy TLine AC" {
+            size: 50mm x 30mm
+            er: 4.4
+            tan_delta: 0.02
+        }
+        parts {
+            RS: res_0603 = 50
+            RL: res_0603 = 50
+        }
+        nets {
+            VS   { RS.1 }
+            IN   { RS.2 }
+            OUT  { RL.1 } @impedance(50ohm)
+            GND  { RL.2 } @pour
+        }
+        sim {
+            tline T1 (IN, OUT) z0=50 td=0.5ns loss_db=3.0
+            supply VS = ac(1V)
+            op
+            ac 1GHz..4GHz pts 5 input(V_VS) output(OUT)
+        }
+    "#;
+    let c_tl = parse_kirch(tl_dsl).expect("parse lossy tline");
+    let sim_tl = run_all_simulations(&c_tl).expect("sim lossy tline");
+    let ac = &sim_tl.ac[0];
+    let mag_1g = 10.0_f64.powf(ac.mag_db[0] / 20.0);
+    let exact_1g = 0.5 * (-3.0 / 8.685_889_638_f64).exp();
+    assert!(
+        ((mag_1g - exact_1g) / exact_1g).abs() < 0.005,
+        "|H(1GHz)|={mag_1g:.5} vs exact {exact_1g:.5} ({:.3}dB)",
+        ac.mag_db[0]
+    );
+    let mag_4g = 10.0_f64.powf(ac.mag_db[ac.mag_db.len() - 1] / 20.0);
+    let exact_4g = 0.5 * (-6.0 / 8.685_889_638_f64).exp();
+    assert!(
+        ((mag_4g - exact_4g) / exact_4g).abs() < 0.005,
+        "|H(4GHz)|={mag_4g:.5} vs exact {exact_4g:.5}"
+    );
+
+    // 3. Board high-speed insertion loss budget serialized in `signal_integrity.insertion_loss`
+    let mut b_tl = auto_place_pcb(&c_tl, 0);
+    let out_idx = c_tl.nets.iter().position(|n| n.name == "OUT").expect("OUT");
+    b_tl.traces.push(TraceSegment { net_idx: out_idx, layer: CopperLayer::FCu, x0: 10.0, y0: 15.0, x1: 40.0, y1: 15.0, width: 0.35 });
+    let ev = evaluate_hardware(&c_tl, &mut b_tl, false);
+    let il = ev.si.insertion_loss.iter().find(|r| r.net_name == "OUT").expect("OUT insertion_loss");
+    assert!(il.il_1ghz_db > 0.05 && il.il_5ghz_db > il.il_1ghz_db && il.il_10ghz_db > il.il_5ghz_db);
+    let si_j = kirch::pipeline::si_to_json(&ev.si);
+    assert!(matches!(si_j.get("insertion_loss"), Some(Json::Array(a)) if a.len() == 1));
+}
+
+#[test]
+fn test_v2529_onderdonk_copper_fusing_i2t_dfm_fuse_and_examples_clean() {
+    // 1. Exact closed-form Onderdonk (1944) for 1oz (0.035mm) x 0.25mm trace @ 25°C (< 0.5% error)
+    let w_mil = 0.25 / 0.0254;
+    let t_mil = 0.035 / 0.0254;
+    let a_cmil = (4.0 / std::f64::consts::PI) * w_mil * t_mil;
+    let exact_i2t = a_cmil * a_cmil * (((1083.0 - 25.0) / (234.0 + 25.0) + 1.0_f64).log10() / 33.0);
+    let calc_i2t = kirch::dfm::onderdonk_i2t_melt(0.25, 0.035, 25.0);
+    let calc_i10ms = kirch::dfm::onderdonk_fusing_current_a(0.25, 0.035, 0.010, 25.0);
+    assert!(((calc_i2t - exact_i2t) / exact_i2t).abs() < 0.005, "I²t={calc_i2t:.4} vs exact {exact_i2t:.4}");
+    assert!(((calc_i10ms - (exact_i2t / 0.01).sqrt()) / (exact_i2t / 0.01).sqrt()).abs() < 0.005);
+
+    // 2. Thin 0.15mm 0.5oz power trace with heavy capacitive inrush -> triggers DFM-FUSE; widening to 2.0mm clears it!
+    let make_dsl = |w_mm: f64| {
+        format!(
+            r#"
+            board "Fuse Audit" {{
+                size: 46mm x 30mm
+                copper_oz: 0.5
+            }}
+            parts {{
+                R1: res_1206 = 0.2
+                C1: cap_0805 = 10mF
+            }}
+            nets {{
+                VIN  {{ R1.1 }} @power(width={w_mm:.2}mm)
+                VOUT {{ R1.2, C1.1 }}
+                GND  {{ C1.2 }} @pour
+            }}
+            sim {{
+                supply VIN = step(v1=0V, v2=12V, at=10us, rise=1us)
+                op
+                tran 0s..15ms step 20us uic probe(VOUT)
+                inrush source(V_VIN) max_i=100
+            }}
+        "#
+        )
+    };
+    let c_thin = parse_kirch(&make_dsl(0.15)).expect("parse thin fuse");
+    let sim_thin = run_all_simulations(&c_thin).expect("sim thin fuse");
+    let b_thin = auto_place_pcb(&c_thin, 0);
+    let d_thin = kirch::check::audit_trace_fusing(&c_thin, &b_thin, &sim_thin);
+    assert!(
+        d_thin.iter().any(|d| d.code == "DFM-FUSE" && d.severity == Severity::Error),
+        "expected DFM-FUSE error on 0.15mm 0.5oz trace under 3.6 A²s inrush, got {d_thin:?}"
+    );
+
+    let c_wide = parse_kirch(&make_dsl(2.00)).expect("parse wide fuse");
+    let sim_wide = run_all_simulations(&c_wide).expect("sim wide fuse");
+    let b_wide = auto_place_pcb(&c_wide, 0);
+    let d_wide = kirch::check::audit_trace_fusing(&c_wide, &b_wide, &sim_wide);
+    assert!(d_wide.is_empty(), "widened 2.0mm trace must clear DFM-FUSE, got {d_wide:?}");
+
+    // 3. `dfm_summary.fusing` JSON field populated & all 5 built-in examples produce 0 DFM-FUSE alerts
+    let dfm = kirch::dfm::analyze_dfm(&c_wide, Some(&b_wide), 10);
+    let dj = kirch::dfm::dfm_to_json(&dfm);
+    assert!(matches!(dj.get("fusing"), Some(Json::Array(a)) if !a.is_empty()));
+
+    for ex in [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ] {
+        let src = fs::read_to_string(ex).expect("read example");
+        let ce = parse_kirch(&src).expect("parse example");
+        let se = run_all_simulations(&ce).expect("sim example");
+        let be = auto_place_pcb(&ce, 0);
+        assert!(kirch::check::audit_trace_fusing(&ce, &be, &se).is_empty(), "unexpected DFM-FUSE on {ex}");
+    }
+}

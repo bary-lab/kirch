@@ -211,6 +211,7 @@ pub(crate) enum SpiceElem {
         n2n: usize,
         z0: f64,
         td: f64,
+        loss_db: f64,
     },
     /// Linear Voltage-Controlled Voltage Source (`V(n_op) - V(n_on) = gain * (V(n_cp) - V(n_cn))`).
     Vcvs {
@@ -1117,6 +1118,7 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
             n2n: lookup(&tl.port2_neg)?,
             z0: tl.z0_ohm.max(1.0),
             td: tl.td_s.max(1e-12),
+            loss_db: tl.loss_db.max(0.0),
         });
     }
 

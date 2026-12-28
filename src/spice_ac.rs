@@ -248,10 +248,14 @@ fn assemble_ac_system(
                 c_stamp_y(&mut a, dim, *n1, *n2, Complex64::new(g, 0.0));
                 c_stamp_vccs(&mut a, dim, *n1, *n2, *n_cp, *n_cn, Complex64::new(dg_dvc * v_s, 0.0));
             }
-            SpiceElem::TLine { n1p, n1n, n2p, n2n, z0, td, .. } => {
-                // Exact hyperbolic 2-port admittance matrix with tiny alpha=1e-6 damping to avoid half-wave singularities:
-                // Y11 = Y22 = cosh(gamma*l) / (Z0 * sinh(gamma*l)),  Y12 = Y21 = -1 / (Z0 * sinh(gamma*l))
-                let alpha = 1e-6_f64;
+            SpiceElem::TLine { n1p, n1n, n2p, n2n, z0, td, loss_db, .. } => {
+                // Exact hyperbolic 2-port admittance matrix with skin-effect loss `alpha(f) = (loss_db / 8.685889638) * sqrt(f / 1GHz)`
+                let freq_hz = omega / (2.0 * std::f64::consts::PI);
+                let alpha = if *loss_db > 0.0 {
+                    ((*loss_db / 8.685_889_638) * (freq_hz.max(1.0) / 1e9).sqrt()).max(1e-6)
+                } else {
+                    1e-6_f64
+                };
                 let theta = omega * *td;
                 let (sa, ca) = (alpha.sinh(), alpha.cosh());
                 let (st, ct) = (theta.sin(), theta.cos());
