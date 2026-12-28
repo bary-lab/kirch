@@ -5454,3 +5454,149 @@ fn test_v2529_onderdonk_copper_fusing_i2t_dfm_fuse_and_examples_clean() {
         assert!(kirch::check::audit_trace_fusing(&ce, &be, &se).is_empty(), "unexpected DFM-FUSE on {ex}");
     }
 }
+
+#[test]
+fn test_v2530_ac_resonance_q_factor_exact_and_sim_peak_damping() {
+    // 1. Series RLC bandpass filter: R=10, L=100uH, C=10nF -> exact f0=159.155kHz, Q=10.000, BW=15.915kHz (< 1.0% err)
+    let rlc_dsl = r#"
+        board "RLC Bandpass Q" { size: 42mm x 28mm }
+        parts {
+            L1: ind_0805 = 100uH
+            C1: cap_0603 = 10nF
+            R1: res_0603 = 10
+        }
+        nets {
+            VIN  { L1.1 }
+            N1   { L1.2, C1.1 }
+            VOUT { C1.2, R1.1 }
+            GND  { R1.2 } @pour
+        }
+        sim {
+            supply VIN = ac(1V)
+            op
+            ac 20kHz..1MHz pts 300 input(V_VIN) output(VOUT)
+        }
+    "#;
+    let c_rlc = parse_kirch(rlc_dsl).expect("parse rlc bp");
+    let sim_rlc = run_all_simulations(&c_rlc).expect("sim rlc bp");
+    let ac = &sim_rlc.ac[0];
+    let exact_f0 = 1.0 / (2.0 * std::f64::consts::PI * (100e-6_f64 * 10e-9_f64).sqrt());
+    let exact_q = (100e-6_f64 / 10e-9_f64).sqrt() / 10.0;
+    let q = ac.q_factor.expect("measured Q factor");
+    let bw = ac.bw_3db_hz.expect("measured -3dB BW");
+    assert!(((ac.peak_freq_hz - exact_f0) / exact_f0).abs() < 0.01, "f0={:.1}Hz vs exact {exact_f0:.1}Hz", ac.peak_freq_hz);
+    assert!(((q - exact_q) / exact_q).abs() < 0.01, "Q={q:.4} vs exact {exact_q:.4} (BW={bw:.1}Hz)");
+
+    // Verify JSON exposes peak_freq_hz, peaking_db, bw_3db_hz, q_factor
+    let wj = Json::parse(&compile_and_simulate_json(rlc_dsl).expect("wasm ac json")).expect("parse json");
+    let ac0 = match wj.get("simulation").and_then(|s| s.get("ac")) {
+        Some(Json::Array(a)) => &a[0],
+        other => panic!("expected ac array, got {other:?}"),
+    };
+    assert!(ac0.get("q_factor").and_then(Json::as_f64).is_some_and(|v| (v - 10.0).abs() < 0.15));
+
+    // 2. Underdamped LC power filter triggers SIM-PEAK; adding series damping clears it!
+    let make_lc = |r_damp: f64| {
+        format!(
+            r#"
+            board "LC Filter Peaking" {{ size: 42mm x 28mm }}
+            parts {{
+                RD: res_0805 = {r_damp}
+                L1: ind_1210 = 100uH
+                C1: cap_0805 = 10uF
+                RL: res_0805 = 100
+            }}
+            nets {{
+                VIN  {{ RD.1 }}
+                N1   {{ RD.2, L1.1 }}
+                VOUT {{ L1.2, C1.1, RL.1 }}
+                GND  {{ C1.2, RL.2 }} @pour
+            }}
+            sim {{
+                supply VIN = ac(1V)
+                op
+                ac 100Hz..100kHz pts 200 input(V_VIN) output(VOUT) max_peak=3
+            }}
+        "#
+        )
+    };
+    let c_und = parse_kirch(&make_lc(0.2)).expect("parse underdamped lc");
+    let sim_und = run_all_simulations(&c_und).expect("sim underdamped lc");
+    assert!(sim_und.ac[0].peaking_db > 10.0, "expected strong LC peaking, got {:.2}dB", sim_und.ac[0].peaking_db);
+    assert!(
+        kirch::check::audit_ac_stability(&c_und, &sim_und).iter().any(|d| d.code == "SIM-PEAK"),
+        "expected SIM-PEAK warning on underdamped LC filter"
+    );
+
+    let c_dmp = parse_kirch(&make_lc(6.0)).expect("parse damped lc");
+    let sim_dmp = run_all_simulations(&c_dmp).expect("sim damped lc");
+    assert!(sim_dmp.ac[0].peaking_db < 1.0);
+    assert!(!kirch::check::audit_ac_stability(&c_dmp, &sim_dmp).iter().any(|d| d.code == "SIM-PEAK"));
+}
+
+#[test]
+fn test_v2530_trace_joule_heating_coupled_to_2d_thermal_pde_and_energy_balance() {
+    // 2.0A flowing through a thin 100mm x 0.20mm 1oz copper trace -> ~1.0W copper Joule self-heating
+    let dsl = r#"
+        board "Trace Joule Thermal" {
+            size: 120mm x 40mm
+            layers: 2
+            copper_oz: 1.0
+        }
+        parts {
+            R1: res_1206 = 0.5 @ (110mm, 20mm, 0deg)
+        }
+        nets {
+            VIN { R1.1 } @power(width=0.20mm)
+            GND { R1.2 } @pour
+        }
+        sim {
+            supply VIN = dc(1V)
+            op
+        }
+    "#;
+    let c = parse_kirch(dsl).expect("parse joule board");
+    let mut b = auto_place_pcb(&c, 0);
+    let vin_idx = c.nets.iter().position(|n| n.name == "VIN").expect("VIN");
+    b.traces.push(TraceSegment {
+        net_idx: vin_idx,
+        layer: CopperLayer::FCu,
+        x0: 10.0,
+        y0: 20.0,
+        x1: 110.0,
+        y1: 20.0,
+        width: 0.20,
+    });
+
+    let ev = evaluate_hardware(&c, &mut b, false);
+    let tm_parts_only = kirch::pcb_render::solve_board_thermal_map(&c, &b, &ev.part_powers);
+    assert!(
+        ev.thermal_map.trace_joule_w > 0.8,
+        "expected >0.8W copper trace Joule power deposited, got {:.4}W",
+        ev.thermal_map.trace_joule_w
+    );
+    assert!(
+        ev.thermal_map.t_max_c > tm_parts_only.t_max_c + 3.0,
+        "trace self-heating must raise board peak temperature (with_trace={:.2}°C vs parts_only={:.2}°C)",
+        ev.thermal_map.t_max_c,
+        tm_parts_only.t_max_c
+    );
+
+    // Exact global energy balance: T_avg - T_amb == (P_parts + P_traces) / (2 * h_conv * A_board) (< 1% error)
+    let area_m2 = 0.120 * 0.040;
+    let expected_rise = ev.thermal_map.total_power_w / (24.0 * area_m2);
+    let actual_rise = ev.thermal_map.t_avg_c - ev.thermal_map.t_amb_c;
+    assert!(
+        ((actual_rise - expected_rise) / expected_rise).abs() < 0.01,
+        "global energy conservation rise={actual_rise:.3}°C vs exact {expected_rise:.3}°C"
+    );
+
+    // Verify `trace_joule_w` is exposed in eval JSON
+    let ej = kirch::pipeline::eval_summary_json(&c, &b, &ev);
+    assert!(
+        ej.get("thermal_map")
+            .and_then(|t| t.get("trace_joule_w"))
+            .and_then(Json::as_f64)
+            .is_some_and(|w| w > 0.8)
+    );
+}

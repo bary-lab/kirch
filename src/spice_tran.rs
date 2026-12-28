@@ -14,26 +14,29 @@ use crate::spice::{
 const VT: f64 = 0.025_851_99;
 const GMIN: f64 = 1e-12;
 
-#[inline]
+#[inline(never)]
+fn add_at(a: &mut [f64], idx: usize, v: f64) {
+    if let Some(cell) = a.get_mut(idx) {
+        *cell += v;
+    }
+}
+
+#[inline(never)]
 fn node_v(x: &[f64], node: usize) -> f64 {
-    if node == 0 { 0.0 } else { x[node - 1] }
+    if node == 0 { 0.0 } else { x.get(node - 1).copied().unwrap_or(0.0) }
 }
 
-#[inline]
+#[inline(never)]
 fn stamp_g(a: &mut [f64], dim: usize, n1: usize, n2: usize, g: f64) {
-    if n1 > 0 {
-        a[(n1 - 1) * dim + (n1 - 1)] += g;
-    }
-    if n2 > 0 {
-        a[(n2 - 1) * dim + (n2 - 1)] += g;
-    }
+    if n1 > 0 { add_at(a, (n1 - 1) * dim + (n1 - 1), g); }
+    if n2 > 0 { add_at(a, (n2 - 1) * dim + (n2 - 1), g); }
     if n1 > 0 && n2 > 0 {
-        a[(n1 - 1) * dim + (n2 - 1)] -= g;
-        a[(n2 - 1) * dim + (n1 - 1)] -= g;
+        add_at(a, (n1 - 1) * dim + (n2 - 1), -g);
+        add_at(a, (n2 - 1) * dim + (n1 - 1), -g);
     }
 }
 
-#[inline]
+#[inline(never)]
 fn stamp_vccs(
     a: &mut [f64],
     dim: usize,
@@ -44,31 +47,19 @@ fn stamp_vccs(
     gm: f64,
 ) {
     if out_p > 0 {
-        if ctrl_p > 0 {
-            a[(out_p - 1) * dim + (ctrl_p - 1)] += gm;
-        }
-        if ctrl_n > 0 {
-            a[(out_p - 1) * dim + (ctrl_n - 1)] -= gm;
-        }
+        if ctrl_p > 0 { add_at(a, (out_p - 1) * dim + (ctrl_p - 1), gm); }
+        if ctrl_n > 0 { add_at(a, (out_p - 1) * dim + (ctrl_n - 1), -gm); }
     }
     if out_n > 0 {
-        if ctrl_p > 0 {
-            a[(out_n - 1) * dim + (ctrl_p - 1)] -= gm;
-        }
-        if ctrl_n > 0 {
-            a[(out_n - 1) * dim + (ctrl_n - 1)] += gm;
-        }
+        if ctrl_p > 0 { add_at(a, (out_n - 1) * dim + (ctrl_p - 1), -gm); }
+        if ctrl_n > 0 { add_at(a, (out_n - 1) * dim + (ctrl_n - 1), gm); }
     }
 }
 
-#[inline]
+#[inline(never)]
 fn stamp_rhs(b: &mut [f64], n_pos: usize, n_neg: usize, i_from_pos_to_neg: f64) {
-    if n_pos > 0 {
-        b[n_pos - 1] -= i_from_pos_to_neg;
-    }
-    if n_neg > 0 {
-        b[n_neg - 1] += i_from_pos_to_neg;
-    }
+    if n_pos > 0 { add_at(b, n_pos - 1, -i_from_pos_to_neg); }
+    if n_neg > 0 { add_at(b, n_neg - 1, i_from_pos_to_neg); }
 }
 
 /// Dynamic memory state carried across transient timesteps for energy-storage and latch elements.

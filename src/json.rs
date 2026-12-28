@@ -18,6 +18,18 @@ impl Json {
         Self::Object(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
     }
 
+    /// Ultra-compact object constructor taking pipe-delimited keys and a flat value vector
+    /// (eliminates per-key `&str` pointer tables & `(&str, Json)` tuple bloat in `__TEXT`/`__DATA_CONST`).
+    #[inline(never)]
+    pub fn kv(keys: &str, vals: Vec<Json>) -> Self {
+        Self::Object(
+            keys.split('|')
+                .zip(vals)
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
+    }
+
     pub fn str_val(s: impl Into<String>) -> Self {
         Self::Str(s.into())
     }

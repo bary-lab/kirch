@@ -31,15 +31,7 @@ pub fn compile_and_simulate_json(dsl: &str) -> Result<String, String> {
     let circuit = parse_kirch(dsl)?;
     let sim = run_all_simulations(&circuit)?;
 
-    let out = Json::obj(vec![
-        ("board", Json::str_val(&circuit.board.name)),
-        ("width_mm", Json::Number(circuit.board.width_mm)),
-        ("height_mm", Json::Number(circuit.board.height_mm)),
-        ("layers", Json::Number(circuit.board.layers as f64)),
-        ("parts", Json::Number(circuit.parts.len() as f64)),
-        ("nets", Json::Number(circuit.nets.len() as f64)),
-        ("simulation", sim_to_json(&sim)),
-    ]);
+    let out = Json::kv("board|width_mm|height_mm|layers|parts|nets|simulation", vec![Json::str_val(&circuit.board.name), Json::Number(circuit.board.width_mm), Json::Number(circuit.board.height_mm), Json::Number(circuit.board.layers as f64), Json::Number(circuit.parts.len() as f64), Json::Number(circuit.nets.len() as f64), sim_to_json(&sim)]);
     Ok(out.to_pretty_string())
 }
 
@@ -75,36 +67,7 @@ pub fn evaluate_dsl_json(dsl: &str, autofix: bool) -> Result<String, String> {
         && eval.erc_errors() == 0
         && sim.assertions.iter().all(|a| a.passed);
 
-    let out = Json::obj(vec![
-        ("board", Json::str_val(&circuit.board.name)),
-        ("passed", Json::Bool(passed)),
-        ("width_mm", Json::Number(board.width_mm)),
-        ("height_mm", Json::Number(board.height_mm)),
-        ("layers", Json::Number(board.layers as f64)),
-        ("parts", Json::Number(circuit.parts.len() as f64)),
-        ("nets", Json::Number(circuit.nets.len() as f64)),
-        (
-            "routing",
-            Json::obj(vec![
-                ("completion_pct", Json::Number(r2(board.routing_completion_pct(&circuit)))),
-                ("total_trace_mm", Json::Number(r2(board.total_trace_length_mm()))),
-                ("vias", Json::Number(board.vias.len() as f64)),
-                ("teardrops", Json::Number(board.teardrops.len() as f64)),
-                ("airwires", Json::Number(board.airwires.len() as f64)),
-            ]),
-        ),
-        ("simulation", sim_to_json(&sim)),
-        ("signal_integrity", si_to_json(&eval.si)),
-        ("erc_errors", Json::Number(eval.erc_errors() as f64)),
-        ("drc_errors", Json::Number(eval.drc_errors() as f64)),
-        ("erc", Json::Array(eval.erc.iter().map(diag_to_json).collect())),
-        ("drc", Json::Array(eval.drc.iter().map(diag_to_json).collect())),
-        ("thermal", Json::Array(eval.thermal.iter().map(diag_to_json).collect())),
-        ("thermal_map", thermal_map_to_json(&eval.thermal_map)),
-        ("derating", derating_to_json(&eval.derating)),
-        ("si_diagnostics", Json::Array(eval.si_diags.iter().map(diag_to_json).collect())),
-        ("dfm_summary", dfm_to_json(&analyze_dfm(&circuit, Some(&board), 10))),
-    ]);
+    let out = Json::kv("board|passed|width_mm|height_mm|layers|parts|nets|routing|simulation|signal_integrity|erc_errors|drc_errors|erc|drc|thermal|thermal_map|derating|si_diagnostics|dfm_summary", vec![Json::str_val(&circuit.board.name), Json::Bool(passed), Json::Number(board.width_mm), Json::Number(board.height_mm), Json::Number(board.layers as f64), Json::Number(circuit.parts.len() as f64), Json::Number(circuit.nets.len() as f64), Json::kv("completion_pct|total_trace_mm|vias|teardrops|airwires", vec![Json::Number(r2(board.routing_completion_pct(&circuit))), Json::Number(r2(board.total_trace_length_mm())), Json::Number(board.vias.len() as f64), Json::Number(board.teardrops.len() as f64), Json::Number(board.airwires.len() as f64)]), sim_to_json(&sim), si_to_json(&eval.si), Json::Number(eval.erc_errors() as f64), Json::Number(eval.drc_errors() as f64), Json::Array(eval.erc.iter().map(diag_to_json).collect()), Json::Array(eval.drc.iter().map(diag_to_json).collect()), Json::Array(eval.thermal.iter().map(diag_to_json).collect()), thermal_map_to_json(&eval.thermal_map), derating_to_json(&eval.derating), Json::Array(eval.si_diags.iter().map(diag_to_json).collect()), dfm_to_json(&analyze_dfm(&circuit, Some(&board), 10))]);
     Ok(out.to_pretty_string())
 }
 
@@ -257,76 +220,7 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
 
     let est_tokens = (src.len() / 4).max(1);
 
-    Json::obj(vec![
-        ("board", Json::str_val(&circuit.board.name)),
-        ("width_mm", Json::Number(circuit.board.width_mm)),
-        ("height_mm", Json::Number(circuit.board.height_mm)),
-        ("layers", Json::Number(circuit.board.layers as f64)),
-        ("mask", Json::str_val(circuit.board.mask.as_str())),
-        ("thickness_mm", Json::Number(circuit.board.thickness_mm)),
-        ("substrate_er", Json::Number(circuit.board.substrate_er)),
-        ("copper_oz", Json::Number(circuit.board.copper_oz)),
-        (
-            "stitch_gnd_mm",
-            circuit.board.stitch_gnd_mm.map(Json::Number).unwrap_or(Json::Null),
-        ),
-        ("keepouts", Json::Number(circuit.board.keepouts.len() as f64)),
-        ("cutouts", Json::Number(circuit.board.cutouts.len() as f64)),
-        (
-            "stackup_si",
-            Json::obj(vec![
-                ("default_microstrip_z0_ohm", Json::Number(r2(st.default_microstrip_z0_ohm))),
-                ("default_diff_z_ohm", Json::Number(r2(st.default_diff_z_ohm))),
-                ("recommended_50ohm_width_mm", Json::Number(r3(st.recommended_50ohm_width_mm))),
-            ]),
-        ),
-        ("part_count", Json::Number(circuit.parts.len() as f64)),
-        ("hierarchical_parts", Json::Number(expanded_subckt_parts as f64)),
-        (
-            "bom_categories",
-            Json::obj(vec![
-                ("resistors", Json::Number(n_res as f64)),
-                ("capacitors", Json::Number(n_cap as f64)),
-                ("inductors", Json::Number(n_ind as f64)),
-                ("diodes_leds", Json::Number(n_diode as f64)),
-                ("active_ics", Json::Number(n_active as f64)),
-                ("connectors", Json::Number(n_conn as f64)),
-                ("other", Json::Number(n_other as f64)),
-            ]),
-        ),
-        ("net_count", Json::Number(circuit.nets.len() as f64)),
-        (
-            "net_classes",
-            Json::obj(vec![
-                ("signal", Json::Number(nets_signal as f64)),
-                ("power", Json::Number(nets_power as f64)),
-                ("diff_pair", Json::Number(nets_diff as f64)),
-                ("pour", Json::Number(nets_pour as f64)),
-                ("impedance_controlled", Json::Number(nets_impedance as f64)),
-            ]),
-        ),
-        (
-            "sim",
-            Json::obj(vec![
-                ("sources", Json::Number(circuit.sim.sources.len() as f64)),
-                ("couplings", Json::Number(circuit.sim.couplings.len() as f64)),
-                ("analyses", Json::Array(analyses)),
-                ("assertions", Json::Number(circuit.sim.assertions.len() as f64)),
-            ]),
-        ),
-        (
-            "source",
-            Json::obj(vec![
-                ("lines", Json::Number(src.lines().count() as f64)),
-                ("bytes", Json::Number(src.len() as f64)),
-                ("estimated_tokens", Json::Number(est_tokens as f64)),
-            ]),
-        ),
-        ("erc_errors", Json::Number(erc_errors as f64)),
-        ("erc_warnings", Json::Number(erc_warnings as f64)),
-        ("erc", Json::Array(erc.iter().map(diag_to_json).collect())),
-        ("dfm_summary", dfm_to_json(&analyze_dfm(circuit, None, 10))),
-    ])
+    Json::kv("board|width_mm|height_mm|layers|mask|thickness_mm|substrate_er|copper_oz|stitch_gnd_mm|keepouts|cutouts|stackup_si|part_count|hierarchical_parts|bom_categories|net_count|net_classes|sim|source|erc_errors|erc_warnings|erc|dfm_summary", vec![Json::str_val(&circuit.board.name), Json::Number(circuit.board.width_mm), Json::Number(circuit.board.height_mm), Json::Number(circuit.board.layers as f64), Json::str_val(circuit.board.mask.as_str()), Json::Number(circuit.board.thickness_mm), Json::Number(circuit.board.substrate_er), Json::Number(circuit.board.copper_oz), circuit.board.stitch_gnd_mm.map(Json::Number).unwrap_or(Json::Null), Json::Number(circuit.board.keepouts.len() as f64), Json::Number(circuit.board.cutouts.len() as f64), Json::kv("default_microstrip_z0_ohm|default_diff_z_ohm|recommended_50ohm_width_mm", vec![Json::Number(r2(st.default_microstrip_z0_ohm)), Json::Number(r2(st.default_diff_z_ohm)), Json::Number(r3(st.recommended_50ohm_width_mm))]), Json::Number(circuit.parts.len() as f64), Json::Number(expanded_subckt_parts as f64), Json::kv("resistors|capacitors|inductors|diodes_leds|active_ics|connectors|other", vec![Json::Number(n_res as f64), Json::Number(n_cap as f64), Json::Number(n_ind as f64), Json::Number(n_diode as f64), Json::Number(n_active as f64), Json::Number(n_conn as f64), Json::Number(n_other as f64)]), Json::Number(circuit.nets.len() as f64), Json::kv("signal|power|diff_pair|pour|impedance_controlled", vec![Json::Number(nets_signal as f64), Json::Number(nets_power as f64), Json::Number(nets_diff as f64), Json::Number(nets_pour as f64), Json::Number(nets_impedance as f64)]), Json::kv("sources|couplings|analyses|assertions", vec![Json::Number(circuit.sim.sources.len() as f64), Json::Number(circuit.sim.couplings.len() as f64), Json::Array(analyses), Json::Number(circuit.sim.assertions.len() as f64)]), Json::kv("lines|bytes|estimated_tokens", vec![Json::Number(src.lines().count() as f64), Json::Number(src.len() as f64), Json::Number(est_tokens as f64)]), Json::Number(erc_errors as f64), Json::Number(erc_warnings as f64), Json::Array(erc.iter().map(diag_to_json).collect()), dfm_to_json(&analyze_dfm(circuit, None, 10))])
 }
 
 /// Compute consolidated BOM & DFM manufacturing cost summary as JSON for quantity `qty` (WASM-safe).

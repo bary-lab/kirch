@@ -364,44 +364,18 @@ pub fn run_full_build_opts(
 }
 
 pub fn diag_to_json(d: &Diagnostic) -> Json {
-    Json::obj(vec![
-        ("code", Json::str_val(&d.code)),
-        ("severity", Json::str_val(d.severity.as_str())),
-        ("message", Json::str_val(&d.message)),
-    ])
+    Json::kv("code|severity|message", vec![Json::str_val(&d.code), Json::str_val(d.severity.as_str()), Json::str_val(&d.message)])
 }
 
 pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
     let st = &si.stackup;
-    let stackup = Json::obj(vec![
-        ("layers", Json::Number(st.layers as f64)),
-        ("thickness_mm", j_r2(st.thickness_mm)),
-        ("substrate_er", j_r2(st.substrate_er)),
-        ("copper_oz", j_r2(st.copper_oz)),
-        ("outer_h_mm", j_r3(st.outer_h_mm)),
-        ("default_microstrip_z0_ohm", j_r2(st.default_microstrip_z0_ohm)),
-        ("default_diff_z_ohm", j_r2(st.default_diff_z_ohm)),
-        ("inner_stripline_z0_ohm", j_opt_r2(st.inner_stripline_z0_ohm)),
-        ("recommended_50ohm_width_mm", j_r3(st.recommended_50ohm_width_mm)),
-        ("recommended_90ohm_diff_width_mm", j_r3(st.recommended_90ohm_diff_width_mm)),
-    ]);
+    let stackup = Json::kv("layers|thickness_mm|substrate_er|copper_oz|outer_h_mm|default_microstrip_z0_ohm|default_diff_z_ohm|inner_stripline_z0_ohm|recommended_50ohm_width_mm|recommended_90ohm_diff_width_mm", vec![Json::Number(st.layers as f64), j_r2(st.thickness_mm), j_r2(st.substrate_er), j_r2(st.copper_oz), j_r3(st.outer_h_mm), j_r2(st.default_microstrip_z0_ohm), j_r2(st.default_diff_z_ohm), j_opt_r2(st.inner_stripline_z0_ohm), j_r3(st.recommended_50ohm_width_mm), j_r3(st.recommended_90ohm_diff_width_mm)]);
 
     let nets: Vec<Json> = si
         .nets
         .iter()
         .map(|n| {
-            Json::obj(vec![
-                ("net", Json::str_val(&n.net_name)),
-                ("topology", Json::str_val(&n.topology)),
-                ("width_mm", j_r3(n.trace_width_mm)),
-                ("gap_mm", j_opt_r3(n.diff_gap_mm)),
-                ("computed_z_ohm", j_r2(n.computed_z_ohm)),
-                ("target_z_ohm", j_opt_r2(n.target_z_ohm)),
-                ("deviation_pct", j_opt_r2(n.deviation_pct)),
-                ("recommended_width_mm", j_opt_r3(n.recommended_width_mm)),
-                ("routed_length_mm", j_r2(n.routed_length_mm)),
-                ("prop_delay_ps", j_r2(n.prop_delay_ps)),
-            ])
+            Json::kv("net|topology|width_mm|gap_mm|computed_z_ohm|target_z_ohm|deviation_pct|recommended_width_mm|routed_length_mm|prop_delay_ps", vec![Json::str_val(&n.net_name), Json::str_val(&n.topology), j_r3(n.trace_width_mm), j_opt_r3(n.diff_gap_mm), j_r2(n.computed_z_ohm), j_opt_r2(n.target_z_ohm), j_opt_r2(n.deviation_pct), j_opt_r3(n.recommended_width_mm), j_r2(n.routed_length_mm), j_r2(n.prop_delay_ps)])
         })
         .collect();
 
@@ -409,16 +383,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         .diff_pairs
         .iter()
         .map(|dp| {
-            Json::obj(vec![
-                ("pair", Json::str_val(&dp.pair_name)),
-                ("net_p", Json::str_val(&dp.net_p)),
-                ("net_n", Json::str_val(&dp.net_n)),
-                ("length_p_mm", j_r2(dp.length_p_mm)),
-                ("length_n_mm", j_r2(dp.length_n_mm)),
-                ("skew_mm", j_r2(dp.skew_mm)),
-                ("skew_ps", j_r2(dp.skew_ps)),
-                ("z_diff_ohm", j_r2(dp.z_diff_ohm)),
-            ])
+            Json::kv("pair|net_p|net_n|length_p_mm|length_n_mm|skew_mm|skew_ps|z_diff_ohm", vec![Json::str_val(&dp.pair_name), Json::str_val(&dp.net_p), Json::str_val(&dp.net_n), j_r2(dp.length_p_mm), j_r2(dp.length_n_mm), j_r2(dp.skew_mm), j_r2(dp.skew_ps), j_r2(dp.z_diff_ohm)])
         })
         .collect();
 
@@ -426,16 +391,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         .ampacity
         .iter()
         .map(|a| {
-            Json::obj(vec![
-                ("net", Json::str_val(&a.net_name)),
-                ("current_a", j_r3(a.current_a)),
-                ("trace_width_mm", j_r3(a.trace_width_mm)),
-                ("is_inner", Json::Bool(a.is_inner)),
-                ("delta_t_c", j_r2(a.delta_t_c)),
-                ("ampacity_10c_a", j_r3(a.ampacity_10c_a)),
-                ("recommended_width_10c_mm", j_r3(a.recommended_width_10c_mm)),
-                ("recommended_width_20c_mm", j_r3(a.recommended_width_20c_mm)),
-            ])
+            Json::kv("net|current_a|trace_width_mm|is_inner|delta_t_c|ampacity_10c_a|recommended_width_10c_mm|recommended_width_20c_mm", vec![Json::str_val(&a.net_name), j_r3(a.current_a), j_r3(a.trace_width_mm), Json::Bool(a.is_inner), j_r2(a.delta_t_c), j_r3(a.ampacity_10c_a), j_r3(a.recommended_width_10c_mm), j_r3(a.recommended_width_20c_mm)])
         })
         .collect();
 
@@ -443,17 +399,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         .crosstalk
         .iter()
         .map(|ct| {
-            Json::obj(vec![
-                ("net_a", Json::str_val(&ct.net_a)),
-                ("net_b", Json::str_val(&ct.net_b)),
-                ("layer", Json::str_val(&ct.layer)),
-                ("parallel_length_mm", j_r2(ct.parallel_length_mm)),
-                ("spacing_mm", j_r3(ct.spacing_mm)),
-                ("min_3w_spacing_mm", j_r3(ct.min_3w_spacing_mm)),
-                ("kb_ratio", j_r3(ct.kb_ratio)),
-                ("crosstalk_pct", j_r2(ct.crosstalk_pct)),
-                ("violates_3w", Json::Bool(ct.violates_3w)),
-            ])
+            Json::kv("net_a|net_b|layer|parallel_length_mm|spacing_mm|min_3w_spacing_mm|kb_ratio|crosstalk_pct|violates_3w", vec![Json::str_val(&ct.net_a), Json::str_val(&ct.net_b), Json::str_val(&ct.layer), j_r2(ct.parallel_length_mm), j_r3(ct.spacing_mm), j_r3(ct.min_3w_spacing_mm), j_r3(ct.kb_ratio), j_r2(ct.crosstalk_pct), Json::Bool(ct.violates_3w)])
         })
         .collect();
 
@@ -461,18 +407,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         .ir_drop
         .iter()
         .map(|ir| {
-            Json::obj(vec![
-                ("net", Json::str_val(&ir.net_name)),
-                ("rail_voltage_v", j_r3(ir.rail_voltage_v)),
-                ("current_a", j_r3(ir.current_a)),
-                ("trace_length_mm", j_r2(ir.trace_length_mm)),
-                ("via_count", Json::Number(ir.via_count as f64)),
-                ("resistance_ohm", j_r4(ir.resistance_ohm)),
-                ("voltage_drop_mv", j_r2(ir.voltage_drop_mv)),
-                ("drop_pct", j_r2(ir.drop_pct)),
-                ("joule_loss_mw", j_r2(ir.joule_loss_mw)),
-                ("exceeds_limit", Json::Bool(ir.exceeds_limit)),
-            ])
+            Json::kv("net|rail_voltage_v|current_a|trace_length_mm|via_count|resistance_ohm|voltage_drop_mv|drop_pct|joule_loss_mw|exceeds_limit", vec![Json::str_val(&ir.net_name), j_r3(ir.rail_voltage_v), j_r3(ir.current_a), j_r2(ir.trace_length_mm), Json::Number(ir.via_count as f64), j_r4(ir.resistance_ohm), j_r2(ir.voltage_drop_mv), j_r2(ir.drop_pct), j_r2(ir.joule_loss_mw), Json::Bool(ir.exceeds_limit)])
         })
         .collect();
 
@@ -480,17 +415,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         .post_route_si
         .iter()
         .map(|pr| {
-            Json::obj(vec![
-                ("net", Json::str_val(&pr.net_name)),
-                ("length_mm", j_r2(pr.length_mm)),
-                ("z0_ohm", j_r2(pr.z0_ohm)),
-                ("td_ps", j_r2(pr.td_ps)),
-                ("r_source_ohm", j_r2(pr.r_source_ohm)),
-                ("overshoot_pct", j_r2(pr.overshoot_pct)),
-                ("max_overshoot_pct", j_r2(pr.max_overshoot_pct)),
-                ("recommended_series_r_ohm", j_r2(pr.recommended_series_r_ohm)),
-                ("exceeds_limit", Json::Bool(pr.exceeds_limit)),
-            ])
+            Json::kv("net|length_mm|z0_ohm|td_ps|r_source_ohm|overshoot_pct|max_overshoot_pct|recommended_series_r_ohm|exceeds_limit", vec![Json::str_val(&pr.net_name), j_r2(pr.length_mm), j_r2(pr.z0_ohm), j_r2(pr.td_ps), j_r2(pr.r_source_ohm), j_r2(pr.overshoot_pct), j_r2(pr.max_overshoot_pct), j_r2(pr.recommended_series_r_ohm), Json::Bool(pr.exceeds_limit)])
         })
         .collect();
 
@@ -502,23 +427,10 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
                 .members
                 .iter()
                 .map(|m| {
-                    Json::obj(vec![
-                        ("net", Json::str_val(&m.net_name)),
-                        ("length_mm", j_r2(m.length_mm)),
-                        ("add_length_mm", j_r2(m.add_length_mm)),
-                    ])
+                    Json::kv("net|length_mm|add_length_mm", vec![Json::str_val(&m.net_name), j_r2(m.length_mm), j_r2(m.add_length_mm)])
                 })
                 .collect();
-            Json::obj(vec![
-                ("group", Json::str_val(&bs.group_name)),
-                ("tol_mm", j_r2(bs.tol_mm)),
-                ("min_length_mm", j_r2(bs.min_length_mm)),
-                ("max_length_mm", j_r2(bs.max_length_mm)),
-                ("skew_mm", j_r2(bs.skew_mm)),
-                ("skew_ps", j_r2(bs.skew_ps)),
-                ("exceeds_tol", Json::Bool(bs.exceeds_tol)),
-                ("members", Json::Array(mems)),
-            ])
+            Json::kv("group|tol_mm|min_length_mm|max_length_mm|skew_mm|skew_ps|exceeds_tol|members", vec![Json::str_val(&bs.group_name), j_r2(bs.tol_mm), j_r2(bs.min_length_mm), j_r2(bs.max_length_mm), j_r2(bs.skew_mm), j_r2(bs.skew_ps), Json::Bool(bs.exceeds_tol), Json::Array(mems)])
         })
         .collect();
 
@@ -526,17 +438,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         .stubs
         .iter()
         .map(|s| {
-            Json::obj(vec![
-                ("net", Json::str_val(&s.net_name)),
-                ("kind", Json::str_val(&s.kind)),
-                ("layer", Json::str_val(&s.layer)),
-                ("length_mm", j_r3(s.length_mm)),
-                ("eps_eff", j_r3(s.eps_eff)),
-                ("f_null_ghz", j_r3(s.f_null_ghz)),
-                ("x_mm", j_r2(s.x_mm)),
-                ("y_mm", j_r2(s.y_mm)),
-                ("exceeds_limit", Json::Bool(s.exceeds_limit)),
-            ])
+            Json::kv("net|kind|layer|length_mm|eps_eff|f_null_ghz|x_mm|y_mm|exceeds_limit", vec![Json::str_val(&s.net_name), Json::str_val(&s.kind), Json::str_val(&s.layer), j_r3(s.length_mm), j_r3(s.eps_eff), j_r3(s.f_null_ghz), j_r2(s.x_mm), j_r2(s.y_mm), Json::Bool(s.exceeds_limit)])
         })
         .collect();
 
@@ -544,17 +446,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         .return_path
         .iter()
         .map(|r| {
-            Json::obj(vec![
-                ("net", Json::str_val(&r.net_name)),
-                ("layer", Json::str_val(&r.layer)),
-                ("cause", Json::str_val(&r.cause)),
-                ("cross_mm", j_r3(r.cross_mm)),
-                ("detour_mm", j_r3(r.detour_mm)),
-                ("delta_l_nh", j_r3(r.delta_l_nh)),
-                ("x_mm", j_r2(r.x_mm)),
-                ("y_mm", j_r2(r.y_mm)),
-                ("exceeds_limit", Json::Bool(r.exceeds_limit)),
-            ])
+            Json::kv("net|layer|cause|cross_mm|detour_mm|delta_l_nh|x_mm|y_mm|exceeds_limit", vec![Json::str_val(&r.net_name), Json::str_val(&r.layer), Json::str_val(&r.cause), j_r3(r.cross_mm), j_r3(r.detour_mm), j_r3(r.delta_l_nh), j_r2(r.x_mm), j_r2(r.y_mm), Json::Bool(r.exceeds_limit)])
         })
         .collect();
 
@@ -562,18 +454,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         .diff_coupling
         .iter()
         .map(|d| {
-            Json::obj(vec![
-                ("pair", Json::str_val(&d.pair_name)),
-                ("net_p", Json::str_val(&d.net_p)),
-                ("net_n", Json::str_val(&d.net_n)),
-                ("target_gap_mm", j_r3(d.target_gap_mm)),
-                ("coupled_length_mm", j_r2(d.coupled_length_mm)),
-                ("total_length_mm", j_r2(d.total_length_mm)),
-                ("coupled_pct", j_r2(d.coupled_pct)),
-                ("max_uncoupled_mm", j_r2(d.max_uncoupled_mm)),
-                ("avg_gap_mm", j_r3(d.avg_gap_mm)),
-                ("exceeds_limit", Json::Bool(d.exceeds_limit)),
-            ])
+            Json::kv("pair|net_p|net_n|target_gap_mm|coupled_length_mm|total_length_mm|coupled_pct|max_uncoupled_mm|avg_gap_mm|exceeds_limit", vec![Json::str_val(&d.pair_name), Json::str_val(&d.net_p), Json::str_val(&d.net_n), j_r3(d.target_gap_mm), j_r2(d.coupled_length_mm), j_r2(d.total_length_mm), j_r2(d.coupled_pct), j_r2(d.max_uncoupled_mm), j_r3(d.avg_gap_mm), Json::Bool(d.exceeds_limit)])
         })
         .collect();
 
@@ -581,43 +462,15 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         .insertion_loss
         .iter()
         .map(|il| {
-            Json::obj(vec![
-                ("net", Json::str_val(&il.net_name)),
-                ("topology", Json::str_val(&il.topology)),
-                ("length_mm", j_r2(il.length_mm)),
-                ("z0_ohm", j_r2(il.z0_ohm)),
-                ("alpha_1ghz_db_cm", j_r4(il.alpha_1ghz_db_cm)),
-                ("il_1ghz_db", j_r3(il.il_1ghz_db)),
-                ("il_5ghz_db", j_r3(il.il_5ghz_db)),
-                ("il_10ghz_db", j_r3(il.il_10ghz_db)),
-            ])
+            Json::kv("net|topology|length_mm|z0_ohm|alpha_1ghz_db_cm|il_1ghz_db|il_5ghz_db|il_10ghz_db", vec![Json::str_val(&il.net_name), Json::str_val(&il.topology), j_r2(il.length_mm), j_r2(il.z0_ohm), j_r4(il.alpha_1ghz_db_cm), j_r3(il.il_1ghz_db), j_r3(il.il_5ghz_db), j_r3(il.il_10ghz_db)])
         })
         .collect();
 
-    Json::obj(vec![
-        ("stackup", stackup),
-        ("controlled_nets", Json::Array(nets)),
-        ("diff_pairs", Json::Array(diff_pairs)),
-        ("ampacity", Json::Array(ampacity)),
-        ("crosstalk", Json::Array(crosstalk)),
-        ("ir_drop", Json::Array(ir_drop)),
-        ("post_route_si", Json::Array(post_route_si)),
-        ("bus_skew", Json::Array(bus_skew)),
-        ("stubs", Json::Array(stubs)),
-        ("return_path", Json::Array(return_path)),
-        ("diff_coupling", Json::Array(diff_coupling)),
-        ("insertion_loss", Json::Array(insertion_loss)),
-    ])
+    Json::kv("stackup|controlled_nets|diff_pairs|ampacity|crosstalk|ir_drop|post_route_si|bus_skew|stubs|return_path|diff_coupling|insertion_loss", vec![stackup, Json::Array(nets), Json::Array(diff_pairs), Json::Array(ampacity), Json::Array(crosstalk), Json::Array(ir_drop), Json::Array(post_route_si), Json::Array(bus_skew), Json::Array(stubs), Json::Array(return_path), Json::Array(diff_coupling), Json::Array(insertion_loss)])
 }
 
 fn mc_stats_to_json(st: &McChannelStats) -> Json {
-    Json::obj(vec![
-        ("nominal", j_r4(st.nominal)),
-        ("min", j_r4(st.min)),
-        ("max", j_r4(st.max)),
-        ("mean", j_r4(st.mean)),
-        ("std_dev", j_r4(st.std_dev)),
-    ])
+    Json::kv("nominal|min|max|mean|std_dev", vec![j_r4(st.nominal), j_r4(st.min), j_r4(st.max), j_r4(st.mean), j_r4(st.std_dev)])
 }
 
 pub fn sim_to_json(sim: &SimReport) -> Json {
@@ -632,20 +485,10 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                 .part_powers
                 .iter()
                 .map(|pp| {
-                    Json::obj(vec![
-                        ("designator", Json::str_val(&pp.designator)),
-                        ("power_mw", Json::Number((pp.power_w * 1000.0 * 1000.0).round() / 1000.0)),
-                        ("current_ma", Json::Number((pp.current_a * 1000.0 * 1000.0).round() / 1000.0)),
-                        ("temp_rise_c", Json::Number((pp.temp_rise_c * 100.0).round() / 100.0)),
-                    ])
+                    Json::kv("designator|power_mw|current_ma|temp_rise_c", vec![Json::str_val(&pp.designator), Json::Number((pp.power_w * 1000.0 * 1000.0).round() / 1000.0), Json::Number((pp.current_a * 1000.0 * 1000.0).round() / 1000.0), Json::Number((pp.temp_rise_c * 100.0).round() / 100.0)])
                 })
                 .collect();
-            Json::obj(vec![
-                ("iterations", Json::Number(op.iterations as f64)),
-                ("total_power_mw", Json::Number((op.total_power_w * 1000.0 * 1000.0).round() / 1000.0)),
-                ("node_voltages_v", Json::Object(nodes)),
-                ("part_powers", Json::Array(powers)),
-            ])
+            Json::kv("iterations|total_power_mw|node_voltages_v|part_powers", vec![Json::Number(op.iterations as f64), Json::Number((op.total_power_w * 1000.0 * 1000.0).round() / 1000.0), Json::Object(nodes), Json::Array(powers)])
         }
         None => Json::Null,
     };
@@ -654,28 +497,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .ac
         .iter()
         .map(|a| {
-            Json::obj(vec![
-                ("output_net", Json::str_val(&a.output_net)),
-                ("passband_db", j_r2(a.passband_db)),
-                ("cutoff_3db_hz", j_opt_r2(a.cutoff_3db_hz)),
-                ("phase_at_cutoff_deg", j_opt_r2(a.phase_at_cutoff_deg)),
-                (
-                    "stability",
-                    Json::obj(vec![
-                        ("unity_gain_hz", j_opt_r2(a.stability.unity_gain_hz)),
-                        ("phase_margin_deg", j_opt_r2(a.stability.phase_margin_deg)),
-                        ("phase_180_hz", j_opt_r2(a.stability.phase_180_hz)),
-                        ("gain_margin_db", j_opt_r2(a.stability.gain_margin_db)),
-                        ("resonant_peaking_db", j_r2(a.stability.resonant_peaking_db)),
-                    ]),
-                ),
-                ("group_delay_low_s", Json::Number(a.group_delay_low_s)),
-                ("group_delay_max_s", Json::Number(a.group_delay_max_s)),
-                (
-                    "group_delay_at_cutoff_s",
-                    a.group_delay_at_cutoff_s.map(Json::Number).unwrap_or(Json::Null),
-                ),
-            ])
+            Json::kv("output_net|passband_db|cutoff_3db_hz|phase_at_cutoff_deg|stability|group_delay_low_s|group_delay_max_s|group_delay_at_cutoff_s|peak_freq_hz|peak_db|peaking_db|bw_3db_hz|q_factor", vec![Json::str_val(&a.output_net), j_r2(a.passband_db), j_opt_r2(a.cutoff_3db_hz), j_opt_r2(a.phase_at_cutoff_deg), Json::kv("unity_gain_hz|phase_margin_deg|phase_180_hz|gain_margin_db|resonant_peaking_db", vec![j_opt_r2(a.stability.unity_gain_hz), j_opt_r2(a.stability.phase_margin_deg), j_opt_r2(a.stability.phase_180_hz), j_opt_r2(a.stability.gain_margin_db), j_r2(a.stability.resonant_peaking_db)]), Json::Number(a.group_delay_low_s), Json::Number(a.group_delay_max_s), a.group_delay_at_cutoff_s.map(Json::Number).unwrap_or(Json::Null), j_r2(a.peak_freq_hz), j_r2(a.peak_db), j_r2(a.peaking_db), j_opt_r2(a.bw_3db_hz), j_opt_r2(a.q_factor)])
         })
         .collect();
 
@@ -689,24 +511,11 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                 .map(|(ch, st)| {
                     (
                         ch.clone(),
-                        Json::obj(vec![
-                            ("min_v", j_r4(st.min)),
-                            ("max_v", j_r4(st.max)),
-                            ("avg_v", j_r4(st.avg)),
-                            ("vpp_v", j_r4(st.vpp)),
-                            ("rms_v", j_r4(st.rms)),
-                            ("ripple_vpp_v", j_r4(st.ripple_vpp)),
-                            ("rise_time_s", st.rise_time_s.map(Json::Number).unwrap_or(Json::Null)),
-                            ("overshoot_pct", j_opt_r2(st.overshoot_pct)),
-                            ("settling_time_s", st.settling_time_s.map(Json::Number).unwrap_or(Json::Null)),
-                        ]),
+                        Json::kv("min_v|max_v|avg_v|vpp_v|rms_v|ripple_vpp_v|rise_time_s|overshoot_pct|settling_time_s", vec![j_r4(st.min), j_r4(st.max), j_r4(st.avg), j_r4(st.vpp), j_r4(st.rms), j_r4(st.ripple_vpp), st.rise_time_s.map(Json::Number).unwrap_or(Json::Null), j_opt_r2(st.overshoot_pct), st.settling_time_s.map(Json::Number).unwrap_or(Json::Null)]),
                     )
                 })
                 .collect();
-            Json::obj(vec![
-                ("samples", Json::Number(t.time_s.len() as f64)),
-                ("channels", Json::Object(stats)),
-            ])
+            Json::kv("samples|channels", vec![Json::Number(t.time_s.len() as f64), Json::Object(stats)])
         })
         .collect();
 
@@ -714,11 +523,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .assertions
         .iter()
         .map(|a| {
-            Json::obj(vec![
-                ("description", Json::str_val(&a.description)),
-                ("passed", Json::Bool(a.passed)),
-                ("actual", Json::Number(a.actual)),
-            ])
+            Json::kv("description|passed|actual", vec![Json::str_val(&a.description), Json::Bool(a.passed), Json::Number(a.actual)])
         })
         .collect();
 
@@ -736,13 +541,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                     )
                 })
                 .collect();
-            Json::obj(vec![
-                (
-                    "temps_c",
-                    Json::Array(ts.temps_c.iter().map(|&t| Json::Number((t * 100.0).round() / 100.0)).collect()),
-                ),
-                ("traces_v", Json::Object(traces)),
-            ])
+            Json::kv("temps_c|traces_v", vec![Json::Array(ts.temps_c.iter().map(|&t| Json::Number((t * 100.0).round() / 100.0)).collect()), Json::Object(traces)])
         })
         .collect();
 
@@ -759,34 +558,13 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                 .yields
                 .iter()
                 .map(|ys| {
-                    Json::obj(vec![
-                        ("metric", Json::str_val(&ys.metric)),
-                        ("lsl", j_opt_r3(ys.lsl)),
-                        ("usl", j_opt_r3(ys.usl)),
-                        ("mean", j_r4(ys.mean)),
-                        ("std_dev", j_r4(ys.std_dev)),
-                        ("yield_pct", j_r2(ys.yield_pct)),
-                        ("cpk", j_opt_r2(ys.cpk)),
-                    ])
+                    Json::kv("metric|lsl|usl|mean|std_dev|yield_pct|cpk", vec![Json::str_val(&ys.metric), j_opt_r3(ys.lsl), j_opt_r3(ys.usl), j_r4(ys.mean), j_r4(ys.std_dev), j_r2(ys.yield_pct), j_opt_r2(ys.cpk)])
                 })
                 .collect();
-            Json::obj(vec![
-                ("runs", Json::Number(mc.runs as f64)),
-                ("seed", Json::Number(mc.seed as f64)),
-                ("tol_pct", j_r2(mc.tol_pct)),
-                ("overall_yield_pct", j_r2(mc.overall_yield_pct)),
-                ("channels", Json::Object(channels)),
-                (
-                    "ac_cutoff_hz",
-                    mc.ac_cutoff_hz
+            Json::kv("runs|seed|tol_pct|overall_yield_pct|channels|ac_cutoff_hz|yields|assertions_passed|assertions_total", vec![Json::Number(mc.runs as f64), Json::Number(mc.seed as f64), j_r2(mc.tol_pct), j_r2(mc.overall_yield_pct), Json::Object(channels), mc.ac_cutoff_hz
                         .as_ref()
                         .map(mc_stats_to_json)
-                        .unwrap_or(Json::Null),
-                ),
-                ("yields", Json::Array(yields_j)),
-                ("assertions_passed", Json::Number(mc.assertions_passed as f64)),
-                ("assertions_total", Json::Number(mc.assertions_total as f64)),
-            ])
+                        .unwrap_or(Json::Null), Json::Array(yields_j), Json::Number(mc.assertions_passed as f64), Json::Number(mc.assertions_total as f64)])
         })
         .collect();
 
@@ -798,19 +576,10 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                 .top_contributors
                 .iter()
                 .map(|(name, pct)| {
-                    Json::obj(vec![
-                        ("part", Json::str_val(name)),
-                        ("pct", Json::Number((pct * 100.0).round() / 100.0)),
-                    ])
+                    Json::kv("part|pct", vec![Json::str_val(name), Json::Number((pct * 100.0).round() / 100.0)])
                 })
                 .collect();
-            Json::obj(vec![
-                ("output_net", Json::str_val(&n.output_net)),
-                ("total_rms_uv", Json::Number((n.total_rms_uv * 1000.0).round() / 1000.0)),
-                ("snr_db", Json::Number((n.snr_db * 100.0).round() / 100.0)),
-                ("peak_spot_nv_rt_hz", Json::Number((n.peak_spot_nv_rt_hz * 1000.0).round() / 1000.0)),
-                ("top_contributors", Json::Array(contribs)),
-            ])
+            Json::kv("output_net|total_rms_uv|snr_db|peak_spot_nv_rt_hz|top_contributors", vec![Json::str_val(&n.output_net), Json::Number((n.total_rms_uv * 1000.0).round() / 1000.0), Json::Number((n.snr_db * 100.0).round() / 100.0), Json::Number((n.peak_spot_nv_rt_hz * 1000.0).round() / 1000.0), Json::Array(contribs)])
         })
         .collect();
 
@@ -818,17 +587,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .fft
         .iter()
         .map(|f| {
-            Json::obj(vec![
-                ("net", Json::str_val(&f.net_name)),
-                ("fft_points", Json::Number(f.fft_points as f64)),
-                ("fundamental_hz", j_r2(f.fundamental_hz)),
-                ("fundamental_v_peak", j_r4(f.fundamental_v_peak)),
-                ("thd_pct", j_r4(f.thd_pct)),
-                ("thd_db", j_r2(f.thd_db)),
-                ("sfdr_db", j_r2(f.sfdr_db)),
-                ("sinad_db", j_r2(f.sinad_db)),
-                ("enob_bits", j_r2(f.enob_bits)),
-            ])
+            Json::kv("net|fft_points|fundamental_hz|fundamental_v_peak|thd_pct|thd_db|sfdr_db|sinad_db|enob_bits", vec![Json::str_val(&f.net_name), Json::Number(f.fft_points as f64), j_r2(f.fundamental_hz), j_r4(f.fundamental_v_peak), j_r4(f.thd_pct), j_r2(f.thd_db), j_r2(f.sfdr_db), j_r2(f.sinad_db), j_r2(f.enob_bits)])
         })
         .collect();
 
@@ -850,30 +609,14 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                         .iter()
                         .map(|(k, &v)| (k.clone(), Json::Number((v * 1e5).round() / 1e5)))
                         .collect();
-                    Json::obj(vec![
-                        ("value", Json::Number(pt.param_value)),
-                        ("op_voltages_v", Json::Object(op_v)),
-                        (
-                            "ac_cutoff_hz",
-                            pt.ac_cutoff_hz
+                    Json::kv("value|op_voltages_v|ac_cutoff_hz|ac_passband_db|tran_avg", vec![Json::Number(pt.param_value), Json::Object(op_v), pt.ac_cutoff_hz
                                 .map(|f| Json::Number((f * 100.0).round() / 100.0))
-                                .unwrap_or(Json::Null),
-                        ),
-                        (
-                            "ac_passband_db",
-                            pt.ac_passband_db
+                                .unwrap_or(Json::Null), pt.ac_passband_db
                                 .map(|d| Json::Number((d * 100.0).round() / 100.0))
-                                .unwrap_or(Json::Null),
-                        ),
-                        ("tran_avg", Json::Object(tran_s)),
-                    ])
+                                .unwrap_or(Json::Null), Json::Object(tran_s)])
                 })
                 .collect();
-            Json::obj(vec![
-                ("target", Json::str_val(&ps.target)),
-                ("log_scale", Json::Bool(ps.log_scale)),
-                ("points", Json::Array(pts)),
-            ])
+            Json::kv("target|log_scale|points", vec![Json::str_val(&ps.target), Json::Bool(ps.log_scale), Json::Array(pts)])
         })
         .collect();
 
@@ -881,22 +624,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .sparams
         .iter()
         .map(|sp| {
-            Json::obj(vec![
-                ("port1", Json::str_val(&sp.port1_net)),
-                ("port2", Json::str_val(&sp.port2_net)),
-                ("z0_ohm", j_r2(sp.z0_ohm)),
-                ("points", Json::Number(sp.points.len() as f64)),
-                ("cutoff_3db_hz", j_opt_r2(sp.cutoff_3db_hz)),
-                ("min_return_loss_db", j_r2(sp.min_return_loss_db)),
-                ("max_return_loss_db", j_r2(sp.max_return_loss_db)),
-                ("min_insertion_loss_db", j_r3(sp.min_insertion_loss_db)),
-                ("max_vswr", j_r3(sp.max_vswr)),
-                ("min_rollett_k", j_r4(sp.min_rollett_k)),
-                ("max_delta_mag", j_r4(sp.max_delta_mag)),
-                ("unconditionally_stable", Json::Bool(sp.unconditionally_stable)),
-                ("group_delay_low_s", Json::Number(sp.group_delay_low_s)),
-                ("group_delay_max_s", Json::Number(sp.group_delay_max_s)),
-            ])
+            Json::kv("port1|port2|z0_ohm|points|cutoff_3db_hz|min_return_loss_db|max_return_loss_db|min_insertion_loss_db|max_vswr|min_rollett_k|max_delta_mag|unconditionally_stable|group_delay_low_s|group_delay_max_s", vec![Json::str_val(&sp.port1_net), Json::str_val(&sp.port2_net), j_r2(sp.z0_ohm), Json::Number(sp.points.len() as f64), j_opt_r2(sp.cutoff_3db_hz), j_r2(sp.min_return_loss_db), j_r2(sp.max_return_loss_db), j_r3(sp.min_insertion_loss_db), j_r3(sp.max_vswr), j_r4(sp.min_rollett_k), j_r4(sp.max_delta_mag), Json::Bool(sp.unconditionally_stable), Json::Number(sp.group_delay_low_s), Json::Number(sp.group_delay_max_s)])
         })
         .collect();
 
@@ -906,32 +634,14 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .map(|wc| {
             let r5 = |v: f64| (v * 1e5).round() / 1e5;
             let ch_to_j = |c: &crate::spice::CornerChannelStats| {
-                Json::obj(vec![
-                    ("nominal", Json::Number(r5(c.nominal))),
-                    ("wc_min", Json::Number(r5(c.wc_min))),
-                    ("wc_max", Json::Number(r5(c.wc_max))),
-                    ("rss_delta", Json::Number(r5(c.rss_delta))),
-                    ("min_corner", Json::str_val(&c.min_corner_desc)),
-                    ("max_corner", Json::str_val(&c.max_corner_desc)),
-                ])
+                Json::kv("nominal|wc_min|wc_max|rss_delta|min_corner|max_corner", vec![Json::Number(r5(c.nominal)), Json::Number(r5(c.wc_min)), Json::Number(r5(c.wc_max)), Json::Number(r5(c.rss_delta)), Json::str_val(&c.min_corner_desc), Json::str_val(&c.max_corner_desc)])
             };
             let chs: Vec<(String, Json)> = wc
                 .channels
                 .iter()
                 .map(|(k, st)| (k.clone(), ch_to_j(st)))
                 .collect();
-            Json::obj(vec![
-                ("t_min_c", Json::Number(wc.t_min_c)),
-                ("t_max_c", Json::Number(wc.t_max_c)),
-                ("tol_pct", Json::Number((wc.tol_pct * 100.0).round() / 100.0)),
-                ("param_count", Json::Number(wc.param_count as f64)),
-                ("solves_count", Json::Number(wc.solves_count as f64)),
-                ("channels", Json::Object(chs)),
-                (
-                    "ac_cutoff_hz",
-                    wc.ac_cutoff_hz.as_ref().map(ch_to_j).unwrap_or(Json::Null),
-                ),
-            ])
+            Json::kv("t_min_c|t_max_c|tol_pct|param_count|solves_count|channels|ac_cutoff_hz", vec![Json::Number(wc.t_min_c), Json::Number(wc.t_max_c), Json::Number((wc.tol_pct * 100.0).round() / 100.0), Json::Number(wc.param_count as f64), Json::Number(wc.solves_count as f64), Json::Object(chs), wc.ac_cutoff_hz.as_ref().map(ch_to_j).unwrap_or(Json::Null),])
         })
         .collect();
 
@@ -942,18 +652,9 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
             let ars: Vec<Json> = p
                 .anti_resonances
                 .iter()
-                .map(|&(fa, za)| Json::obj(vec![("freq_hz", j_r2(fa)), ("z_ohm", j_r4(za))]))
+                .map(|&(fa, za)| Json::kv("freq_hz|z_ohm", vec![j_r2(fa), j_r4(za)]))
                 .collect();
-            Json::obj(vec![
-                ("rail_net", Json::str_val(&p.rail_net)),
-                ("z_target_ohm", j_r4(p.z_target_ohm)),
-                ("z_min_ohm", j_r4(p.z_min_ohm)),
-                ("f_min_hz", j_r2(p.f_min_hz)),
-                ("z_max_ohm", j_r4(p.z_max_ohm)),
-                ("f_max_hz", j_r2(p.f_max_hz)),
-                ("anti_resonances", Json::Array(ars)),
-                ("exceeds_target", Json::Bool(p.exceeds_target)),
-            ])
+            Json::kv("rail_net|z_target_ohm|z_min_ohm|f_min_hz|z_max_ohm|f_max_hz|anti_resonances|exceeds_target", vec![Json::str_val(&p.rail_net), j_r4(p.z_target_ohm), j_r4(p.z_min_ohm), j_r2(p.f_min_hz), j_r4(p.z_max_ohm), j_r2(p.f_max_hz), Json::Array(ars), Json::Bool(p.exceeds_target)])
         })
         .collect();
 
@@ -961,14 +662,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .impedances
         .iter()
         .map(|z| {
-            Json::obj(vec![
-                ("kind", Json::str_val(if z.is_input { "zin" } else { "zout" })),
-                ("node", Json::str_val(&z.node_net)),
-                ("z_low_ohm", j_r4(z.z_low_ohm)),
-                ("z_high_ohm", j_r4(z.z_high_ohm)),
-                ("z_min_ohm", j_r4(z.z_min_ohm)),
-                ("z_max_ohm", j_r4(z.z_max_ohm)),
-            ])
+            Json::kv("kind|node|z_low_ohm|z_high_ohm|z_min_ohm|z_max_ohm", vec![Json::str_val(if z.is_input { "zin" } else { "zout" }), Json::str_val(&z.node_net), j_r4(z.z_low_ohm), j_r4(z.z_high_ohm), j_r4(z.z_min_ohm), j_r4(z.z_max_ohm)])
         })
         .collect();
 
@@ -976,15 +670,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .psrr
         .iter()
         .map(|p| {
-            Json::obj(vec![
-                ("supply", Json::str_val(&p.supply_net)),
-                ("output", Json::str_val(&p.output_net)),
-                ("min_db_spec", j_r2(p.min_db_spec)),
-                ("min_psrr_db", j_r2(p.min_psrr_db)),
-                ("f_min_psrr_hz", j_r2(p.f_min_psrr_hz)),
-                ("max_psrr_db", j_r2(p.max_psrr_db)),
-                ("meets_spec", Json::Bool(p.meets_spec)),
-            ])
+            Json::kv("supply|output|min_db_spec|min_psrr_db|f_min_psrr_hz|max_psrr_db|meets_spec", vec![Json::str_val(&p.supply_net), Json::str_val(&p.output_net), j_r2(p.min_db_spec), j_r2(p.min_psrr_db), j_r2(p.f_min_psrr_hz), j_r2(p.max_psrr_db), Json::Bool(p.meets_spec)])
         })
         .collect();
 
@@ -996,20 +682,10 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                 .entries
                 .iter()
                 .map(|e| {
-                    Json::obj(vec![
-                        ("element", Json::str_val(&e.element)),
-                        ("param", Json::str_val(&e.param)),
-                        ("value", Json::Number(e.value)),
-                        ("abs_sens", Json::Number(e.abs_sens)),
-                        ("rel_sens", j_r4(e.rel_sens)),
-                    ])
+                    Json::kv("element|param|value|abs_sens|rel_sens", vec![Json::str_val(&e.element), Json::str_val(&e.param), Json::Number(e.value), Json::Number(e.abs_sens), j_r4(e.rel_sens)])
                 })
                 .collect();
-            Json::obj(vec![
-                ("output_net", Json::str_val(&s.output_net)),
-                ("output_voltage_v", j_r4(s.output_voltage_v)),
-                ("entries", Json::Array(entries)),
-            ])
+            Json::kv("output_net|output_voltage_v|entries", vec![Json::str_val(&s.output_net), j_r4(s.output_voltage_v), Json::Array(entries)])
         })
         .collect();
 
@@ -1017,13 +693,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .transfer_functions
         .iter()
         .map(|t| {
-            Json::obj(vec![
-                ("output_net", Json::str_val(&t.output_net)),
-                ("input_source", Json::str_val(&t.input_source)),
-                ("gain", Json::Number(t.gain)),
-                ("r_in_ohm", Json::Number(t.r_in_ohm)),
-                ("r_out_ohm", Json::Number(t.r_out_ohm)),
-            ])
+            Json::kv("output_net|input_source|gain|r_in_ohm|r_out_ohm", vec![Json::str_val(&t.output_net), Json::str_val(&t.input_source), Json::Number(t.gain), Json::Number(t.r_in_ohm), Json::Number(t.r_out_ohm)])
         })
         .collect();
 
@@ -1035,26 +705,10 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                 .losses
                 .iter()
                 .map(|l| {
-                    Json::obj(vec![
-                        ("designator", Json::str_val(&l.designator)),
-                        ("power_w", j_r4(l.power_w)),
-                        ("loss_share_pct", j_r2(l.loss_share_pct)),
-                    ])
+                    Json::kv("designator|power_w|loss_share_pct", vec![Json::str_val(&l.designator), j_r4(l.power_w), j_r2(l.loss_share_pct)])
                 })
                 .collect();
-            Json::obj(vec![
-                ("input_source", Json::str_val(&e.input_source)),
-                ("load_part", Json::str_val(&e.load_part)),
-                ("p_in_w", j_r4(e.p_in_w)),
-                ("p_out_w", j_r4(e.p_out_w)),
-                ("p_loss_w", j_r4(e.p_loss_w)),
-                ("efficiency_pct", j_r2(e.efficiency_pct)),
-                ("min_eff_pct", j_r2(e.min_eff_pct)),
-                ("output_v_avg", j_r4(e.output_v_avg)),
-                ("output_ripple_pct", j_r3(e.output_ripple_pct)),
-                ("meets_spec", Json::Bool(e.meets_spec)),
-                ("losses", Json::Array(losses)),
-            ])
+            Json::kv("input_source|load_part|p_in_w|p_out_w|p_loss_w|efficiency_pct|min_eff_pct|output_v_avg|output_ripple_pct|meets_spec|losses", vec![Json::str_val(&e.input_source), Json::str_val(&e.load_part), j_r4(e.p_in_w), j_r4(e.p_out_w), j_r4(e.p_loss_w), j_r2(e.efficiency_pct), j_r2(e.min_eff_pct), j_r4(e.output_v_avg), j_r3(e.output_ripple_pct), Json::Bool(e.meets_spec), Json::Array(losses)])
         })
         .collect();
 
@@ -1062,18 +716,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .eye
         .iter()
         .map(|e| {
-            Json::obj(vec![
-                ("input_source", Json::str_val(&e.input_source)),
-                ("output_net", Json::str_val(&e.output_net)),
-                ("bitrate_bps", Json::Number(e.bitrate_bps)),
-                ("bits", Json::Number(e.bits as f64)),
-                ("eye_height_v", j_r4(e.eye_height_v)),
-                ("eye_height_pct", j_r2(e.eye_height_pct)),
-                ("eye_width_ui", j_r3(e.eye_width_ui)),
-                ("jitter_pp_ps", j_r2(e.jitter_pp_ps)),
-                ("min_eye_pct", j_r2(e.min_eye_pct)),
-                ("meets_spec", Json::Bool(e.meets_spec)),
-            ])
+            Json::kv("input_source|output_net|bitrate_bps|bits|eye_height_v|eye_height_pct|eye_width_ui|jitter_pp_ps|min_eye_pct|meets_spec", vec![Json::str_val(&e.input_source), Json::str_val(&e.output_net), Json::Number(e.bitrate_bps), Json::Number(e.bits as f64), j_r4(e.eye_height_v), j_r2(e.eye_height_pct), j_r3(e.eye_width_ui), j_r2(e.jitter_pp_ps), j_r2(e.min_eye_pct), Json::Bool(e.meets_spec)])
         })
         .collect();
 
@@ -1081,18 +724,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .inrush
         .iter()
         .map(|r| {
-            Json::obj(vec![
-                ("source", Json::str_val(&r.source_name)),
-                ("i_peak_a", j_r4(r.i_peak_a)),
-                ("t_peak_s", Json::Number(r.t_peak_s)),
-                ("i_steady_a", j_r4(r.i_steady_a)),
-                ("surge_ratio", j_r2(r.surge_ratio)),
-                ("i2t_a2s", Json::Number((r.i2t_a2s * 1e6).round() / 1e6)),
-                ("charge_mc", j_r4(r.charge_c * 1e3)),
-                ("max_i_a", j_r3(r.max_i_a)),
-                ("max_i2t", r.max_i2t.map(Json::Number).unwrap_or(Json::Null)),
-                ("meets_spec", Json::Bool(r.meets_spec)),
-            ])
+            Json::kv("source|i_peak_a|t_peak_s|i_steady_a|surge_ratio|i2t_a2s|charge_mc|max_i_a|max_i2t|meets_spec", vec![Json::str_val(&r.source_name), j_r4(r.i_peak_a), Json::Number(r.t_peak_s), j_r4(r.i_steady_a), j_r2(r.surge_ratio), Json::Number((r.i2t_a2s * 1e6).round() / 1e6), j_r4(r.charge_c * 1e3), j_r3(r.max_i_a), r.max_i2t.map(Json::Number).unwrap_or(Json::Null), Json::Bool(r.meets_spec)])
         })
         .collect();
 
@@ -1100,46 +732,11 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .power_quality
         .iter()
         .map(|q| {
-            Json::obj(vec![
-                ("source", Json::str_val(&q.source_name)),
-                ("freq_hz", j_r2(q.freq_hz)),
-                ("v_rms", j_r4(q.v_rms)),
-                ("i_rms", j_r4(q.i_rms)),
-                ("real_power_w", j_r4(q.real_power_w)),
-                ("apparent_power_va", j_r4(q.apparent_power_va)),
-                ("reactive_power_var", j_r4(q.reactive_power_var)),
-                ("power_factor", j_r4(q.power_factor)),
-                ("displacement_pf", j_r4(q.displacement_pf)),
-                ("thd_i_pct", j_r2(q.thd_i_pct)),
-                ("min_pf", j_r3(q.min_pf)),
-                ("max_thd_pct", j_r2(q.max_thd_pct)),
-                ("meets_spec", Json::Bool(q.meets_spec)),
-            ])
+            Json::kv("source|freq_hz|v_rms|i_rms|real_power_w|apparent_power_va|reactive_power_var|power_factor|displacement_pf|thd_i_pct|min_pf|max_thd_pct|meets_spec", vec![Json::str_val(&q.source_name), j_r2(q.freq_hz), j_r4(q.v_rms), j_r4(q.i_rms), j_r4(q.real_power_w), j_r4(q.apparent_power_va), j_r4(q.reactive_power_var), j_r4(q.power_factor), j_r4(q.displacement_pf), j_r2(q.thd_i_pct), j_r3(q.min_pf), j_r2(q.max_thd_pct), Json::Bool(q.meets_spec)])
         })
         .collect();
 
-    Json::obj(vec![
-        ("op", op_json),
-        ("ac", Json::Array(ac_json)),
-        ("transient", Json::Array(tran_json)),
-        ("temp_sweeps", Json::Array(temp_sweeps)),
-        ("monte_carlo", Json::Array(monte_carlo)),
-        ("noise", Json::Array(noise_json)),
-        ("fft", Json::Array(fft_json)),
-        ("param_sweeps", Json::Array(param_sweeps)),
-        ("sparams", Json::Array(sparams_json)),
-        ("worst_case_corners", Json::Array(corners_json)),
-        ("pdn_audit", Json::Array(pdn_json)),
-        ("impedances", Json::Array(imp_json)),
-        ("psrr", Json::Array(psrr_json)),
-        ("sensitivity", Json::Array(sens_json)),
-        ("transfer_function", Json::Array(tf_json)),
-        ("efficiency", Json::Array(eff_json)),
-        ("eye", Json::Array(eye_json)),
-        ("inrush", Json::Array(inrush_json)),
-        ("power_quality", Json::Array(pq_json)),
-        ("assertions", Json::Array(assertions)),
-    ])
+    Json::kv("op|ac|transient|temp_sweeps|monte_carlo|noise|fft|param_sweeps|sparams|worst_case_corners|pdn_audit|impedances|psrr|sensitivity|transfer_function|efficiency|eye|inrush|power_quality|assertions", vec![op_json, Json::Array(ac_json), Json::Array(tran_json), Json::Array(temp_sweeps), Json::Array(monte_carlo), Json::Array(noise_json), Json::Array(fft_json), Json::Array(param_sweeps), Json::Array(sparams_json), Json::Array(corners_json), Json::Array(pdn_json), Json::Array(imp_json), Json::Array(psrr_json), Json::Array(sens_json), Json::Array(tf_json), Json::Array(eff_json), Json::Array(eye_json), Json::Array(inrush_json), Json::Array(pq_json), Json::Array(assertions)])
 }
 
 #[inline(never)]
@@ -1148,127 +745,28 @@ pub fn derating_to_json(der: &DeratingSummary) -> Json {
         .items
         .iter()
         .map(|it| {
-            Json::obj(vec![
-                ("designator", Json::str_val(&it.designator)),
-                ("metric", Json::str_val(&it.metric)),
-                ("actual", j_r4(it.actual)),
-                ("rated", j_r4(it.rated)),
-                ("stress_pct", j_r2(it.stress_pct)),
-                ("status", Json::str_val(&it.status)),
-            ])
+            Json::kv("designator|metric|actual|rated|stress_pct|status", vec![Json::str_val(&it.designator), Json::str_val(&it.metric), j_r4(it.actual), j_r4(it.rated), j_r2(it.stress_pct), Json::str_val(&it.status)])
         })
         .collect();
-    Json::obj(vec![
-        ("compliant", Json::Bool(der.compliant)),
-        (
-            "worst_designator",
-            der.worst_designator
+    Json::kv("compliant|worst_designator|worst_stress_pct|items", vec![Json::Bool(der.compliant), der.worst_designator
                 .as_ref()
                 .map(Json::str_val)
-                .unwrap_or(Json::Null),
-        ),
-        ("worst_stress_pct", j_r2(der.worst_stress_pct)),
-        ("items", Json::Array(items)),
-    ])
+                .unwrap_or(Json::Null), j_r2(der.worst_stress_pct), Json::Array(items)])
 }
 
 #[inline(never)]
 pub fn thermal_map_to_json(tm: &ThermalMapResult) -> Json {
-    Json::obj(vec![
-        ("t_amb_c", j_r2(tm.t_amb_c)),
-        ("t_max_c", j_r2(tm.t_max_c)),
-        ("t_avg_c", j_r2(tm.t_avg_c)),
-        (
-            "hotspot_mm",
-            Json::Array(vec![j_r2(tm.hotspot_mm.0), j_r2(tm.hotspot_mm.1)]),
-        ),
-        ("total_power_w", j_r4(tm.total_power_w)),
-    ])
+    Json::kv("t_amb_c|t_max_c|t_avg_c|hotspot_mm|total_power_w|trace_joule_w", vec![j_r2(tm.t_amb_c), j_r2(tm.t_max_c), j_r2(tm.t_avg_c), Json::Array(vec![j_r2(tm.hotspot_mm.0), j_r2(tm.hotspot_mm.1)]), j_r4(tm.total_power_w), j_r4(tm.trace_joule_w)])
 }
 
 #[inline(never)]
 pub fn eval_summary_json(circuit: &Circuit, board: &PcbBoard, ev: &EvalReport) -> Json {
-    Json::obj(vec![
-        ("erc_errors", Json::Number(ev.erc_errors() as f64)),
-        ("drc_errors", Json::Number(ev.drc_errors() as f64)),
-        ("total_power_mw", j_r3(ev.total_power_w * 1000.0)),
-        ("autofix_attempts", Json::Number(ev.autofix_attempts as f64)),
-        ("autofix_applied", Json::Array(ev.autofix_applied.iter().map(Json::str_val).collect())),
-        ("erc", Json::Array(ev.erc.iter().map(diag_to_json).collect())),
-        ("drc", Json::Array(ev.drc.iter().map(diag_to_json).collect())),
-        ("thermal", Json::Array(ev.thermal.iter().map(diag_to_json).collect())),
-        ("thermal_map", thermal_map_to_json(&ev.thermal_map)),
-        ("derating", derating_to_json(&ev.derating)),
-        ("si_diagnostics", Json::Array(ev.si_diags.iter().map(diag_to_json).collect())),
-        ("signal_integrity", si_to_json(&ev.si)),
-        ("dfm_summary", dfm_to_json(&analyze_dfm(circuit, Some(board), 10))),
-    ])
+    Json::kv("erc_errors|drc_errors|total_power_mw|autofix_attempts|autofix_applied|erc|drc|thermal|thermal_map|derating|si_diagnostics|signal_integrity|dfm_summary", vec![Json::Number(ev.erc_errors() as f64), Json::Number(ev.drc_errors() as f64), j_r3(ev.total_power_w * 1000.0), Json::Number(ev.autofix_attempts as f64), Json::Array(ev.autofix_applied.iter().map(Json::str_val).collect()), Json::Array(ev.erc.iter().map(diag_to_json).collect()), Json::Array(ev.drc.iter().map(diag_to_json).collect()), Json::Array(ev.thermal.iter().map(diag_to_json).collect()), thermal_map_to_json(&ev.thermal_map), derating_to_json(&ev.derating), Json::Array(ev.si_diags.iter().map(diag_to_json).collect()), si_to_json(&ev.si), dfm_to_json(&analyze_dfm(circuit, Some(board), 10))])
 }
 
 pub fn outcome_to_json(out: &BuildOutcome) -> Json {
-    Json::obj(vec![
-        ("board", Json::str_val(&out.circuit.board.name)),
-        (
-            "dimensions_mm",
-            Json::Array(vec![
+    Json::kv("board|dimensions_mm|layers|parts|nets|routing_pct|trace_length_mm|vias|teardrops|airwires|erc_errors|drc_errors|erc|drc|thermal|thermal_map|derating|dfm_summary|si_diagnostics|signal_integrity|simulation|timings_ms|artifacts", vec![Json::str_val(&out.circuit.board.name), Json::Array(vec![
                 Json::Number(out.board.width_mm),
                 Json::Number(out.board.height_mm),
-            ]),
-        ),
-        ("layers", Json::Number(out.board.layers as f64)),
-        ("parts", Json::Number(out.circuit.parts.len() as f64)),
-        ("nets", Json::Number(out.circuit.nets.len() as f64)),
-        ("routing_pct", Json::Number((out.board.routing_completion_pct(&out.circuit) * 100.0).round() / 100.0)),
-        ("trace_length_mm", Json::Number((out.board.total_trace_length_mm() * 100.0).round() / 100.0)),
-        ("vias", Json::Number(out.board.vias.len() as f64)),
-        ("teardrops", Json::Number(out.board.teardrops.len() as f64)),
-        ("airwires", Json::Number(out.board.airwires.len() as f64)),
-        ("erc_errors", Json::Number(out.eval.erc_errors() as f64)),
-        ("drc_errors", Json::Number(out.eval.drc_errors() as f64)),
-        ("erc", Json::Array(out.eval.erc.iter().map(diag_to_json).collect())),
-        ("drc", Json::Array(out.eval.drc.iter().map(diag_to_json).collect())),
-        ("thermal", Json::Array(out.eval.thermal.iter().map(diag_to_json).collect())),
-        ("thermal_map", thermal_map_to_json(&out.eval.thermal_map)),
-        ("derating", derating_to_json(&out.eval.derating)),
-        ("dfm_summary", dfm_to_json(&analyze_dfm(&out.circuit, Some(&out.board), 10))),
-        ("si_diagnostics", Json::Array(out.eval.si_diags.iter().map(diag_to_json).collect())),
-        ("signal_integrity", si_to_json(&out.eval.si)),
-        ("simulation", sim_to_json(&out.sim)),
-        (
-            "timings_ms",
-            Json::obj(vec![
-                ("compile", j_r2(out.timings.compile_ms)),
-                ("sim", j_r2(out.timings.sim_ms)),
-                ("layout_route", j_r2(out.timings.layout_route_ms)),
-                ("render", j_r2(out.timings.render_ms)),
-                ("export", j_r2(out.timings.export_ms)),
-                ("total", j_r2(out.timings.total_ms)),
-            ]),
-        ),
-        (
-            "artifacts",
-            Json::obj(vec![
-                ("schematic_svg", j_path(&out.artifacts.schematic_svg)),
-                ("schematic_png", j_path(&out.artifacts.schematic_png)),
-                ("pcb_top_png", j_path(&out.artifacts.pcb_top_png)),
-                ("pcb_bottom_png", j_path(&out.artifacts.pcb_bottom_png)),
-                ("thermal_map_png", j_path(&out.artifacts.thermal_map_png)),
-                ("drill_file", j_path(&out.artifacts.export.drill_file)),
-                ("bom_csv", j_path(&out.artifacts.export.bom_file)),
-                ("cpl_csv", j_path(&out.artifacts.export.cpl_file)),
-                ("kicad_sch", j_path(&out.artifacts.export.kicad_sch)),
-                ("kicad_pcb", j_path(&out.artifacts.export.kicad_pcb)),
-                ("model_3d_glb", j_path(&out.artifacts.export.model_3d_glb)),
-                ("board_dxf", j_path(&out.artifacts.export.board_dxf)),
-                ("assembly_top_svg", j_path(&out.artifacts.export.assembly_top_svg)),
-                ("assembly_bot_svg", j_opt_path(out.artifacts.export.assembly_bot_svg.as_ref())),
-                ("html_viewer", j_opt_path(out.artifacts.html_viewer.as_ref())),
-                ("fab_gerber_zip", j_opt_path(out.artifacts.fab_gerber_zip.as_ref())),
-                (
-                    "gerbers",
-                    Json::Array(out.artifacts.export.gerber_files.iter().map(|p| j_path(p)).collect()),
-                ),
-            ]),
-        ),
-    ])
+            ]), Json::Number(out.board.layers as f64), Json::Number(out.circuit.parts.len() as f64), Json::Number(out.circuit.nets.len() as f64), Json::Number((out.board.routing_completion_pct(&out.circuit) * 100.0).round() / 100.0), Json::Number((out.board.total_trace_length_mm() * 100.0).round() / 100.0), Json::Number(out.board.vias.len() as f64), Json::Number(out.board.teardrops.len() as f64), Json::Number(out.board.airwires.len() as f64), Json::Number(out.eval.erc_errors() as f64), Json::Number(out.eval.drc_errors() as f64), Json::Array(out.eval.erc.iter().map(diag_to_json).collect()), Json::Array(out.eval.drc.iter().map(diag_to_json).collect()), Json::Array(out.eval.thermal.iter().map(diag_to_json).collect()), thermal_map_to_json(&out.eval.thermal_map), derating_to_json(&out.eval.derating), dfm_to_json(&analyze_dfm(&out.circuit, Some(&out.board), 10)), Json::Array(out.eval.si_diags.iter().map(diag_to_json).collect()), si_to_json(&out.eval.si), sim_to_json(&out.sim), Json::kv("compile|sim|layout_route|render|export|total", vec![j_r2(out.timings.compile_ms), j_r2(out.timings.sim_ms), j_r2(out.timings.layout_route_ms), j_r2(out.timings.render_ms), j_r2(out.timings.export_ms), j_r2(out.timings.total_ms)]), Json::kv("schematic_svg|schematic_png|pcb_top_png|pcb_bottom_png|thermal_map_png|drill_file|bom_csv|cpl_csv|kicad_sch|kicad_pcb|model_3d_glb|board_dxf|assembly_top_svg|assembly_bot_svg|html_viewer|fab_gerber_zip|gerbers", vec![j_path(&out.artifacts.schematic_svg), j_path(&out.artifacts.schematic_png), j_path(&out.artifacts.pcb_top_png), j_path(&out.artifacts.pcb_bottom_png), j_path(&out.artifacts.thermal_map_png), j_path(&out.artifacts.export.drill_file), j_path(&out.artifacts.export.bom_file), j_path(&out.artifacts.export.cpl_file), j_path(&out.artifacts.export.kicad_sch), j_path(&out.artifacts.export.kicad_pcb), j_path(&out.artifacts.export.model_3d_glb), j_path(&out.artifacts.export.board_dxf), j_path(&out.artifacts.export.assembly_top_svg), j_opt_path(out.artifacts.export.assembly_bot_svg.as_ref()), j_opt_path(out.artifacts.html_viewer.as_ref()), j_opt_path(out.artifacts.fab_gerber_zip.as_ref()), Json::Array(out.artifacts.export.gerber_files.iter().map(|p| j_path(p)).collect()),]),])
 }

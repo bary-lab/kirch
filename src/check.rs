@@ -8,7 +8,7 @@ use crate::math::{Point, Rect, point_to_segment_dist, segment_to_rect_dist, segm
 use crate::pcb::{CopperLayer, PcbBoard, auto_place_pcb};
 use crate::pcb_render::{
     ThermalMapResult, count_floating_copper_islands, generate_copper_pours,
-    place_silkscreen_labels, solve_board_thermal_map,
+    place_silkscreen_labels, solve_board_thermal_map_with_traces,
 };
 use crate::router::route_pcb;
 use crate::si::{
@@ -1162,8 +1162,8 @@ pub fn evaluate_hardware(
         ));
     }
 
-    // 2D steady-state board thermal conduction PDE solver & hotspot coupling audit (`THERM-003`)
-    let mut thermal_map = solve_board_thermal_map(circuit, board, &part_powers);
+    // 2D steady-state board thermal conduction PDE solver (component + trace Joule I²R) & hotspot coupling audit (`THERM-003`)
+    let mut thermal_map = solve_board_thermal_map_with_traces(circuit, board, &part_powers, &si.ir_drop);
     if autofix {
         let hot_des: Vec<String> = part_powers
             .iter()
@@ -1179,7 +1179,7 @@ pub fn evaluate_hardware(
             );
             if added > 0 {
                 generate_copper_pours(circuit, board);
-                thermal_map = solve_board_thermal_map(circuit, board, &part_powers);
+                thermal_map = solve_board_thermal_map_with_traces(circuit, board, &part_powers, &si.ir_drop);
                 autofix_attempts += 1;
                 autofix_applied.push(format!(
                     "Thermal autofix: placed {added} GND thermal vias (Tmax {:.1}°C -> {:.1}°C)",
@@ -1547,6 +1547,17 @@ pub fn audit_ac_stability(circuit: &Circuit, sim: &crate::spice::SimReport) -> V
                     "Excessive resonant peaking on '{}': +{:.2}dB > +{max_peak:.1}dB (underdamped response)",
                     ac.output_net, st.resonant_peaking_db
                 ));
+        }
+        let peak_lim = ac.max_peak_db.unwrap_or(3.0);
+        let is_lowpass_like = ac.passband_db > -20.0;
+        if ac.peaking_db > peak_lim && (ac.max_peak_db.is_some() || is_lowpass_like) {
+            let q_s = ac.q_factor.map(|q| format!(", Q={q:.2}")).unwrap_or_default();
+            push_diag(&mut diags, "SIM-PEAK", Severity::Warning, format!(
+                "Underdamped AC resonance peak on '{}': +{:.2}dB > +{peak_lim:.1}dB at f0={}{q_s} — add series/parallel damping resistor",
+                ac.output_net,
+                ac.peaking_db,
+                crate::math::format_eng(ac.peak_freq_hz, "Hz")
+            ));
         }
     }
     diags

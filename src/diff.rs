@@ -417,11 +417,7 @@ pub fn diff_to_json(d: &HardwareDiff) -> Json {
         .board_changes
         .iter()
         .map(|b| {
-            Json::obj(vec![
-                ("field", Json::str_val(&b.field)),
-                ("old", Json::str_val(&b.old_val)),
-                ("new", Json::str_val(&b.new_val)),
-            ])
+            Json::kv("field|old|new", vec![Json::str_val(&b.field), Json::str_val(&b.old_val), Json::str_val(&b.new_val)])
         })
         .collect();
 
@@ -429,15 +425,7 @@ pub fn diff_to_json(d: &HardwareDiff) -> Json {
         .parts_changed
         .iter()
         .map(|p| {
-            Json::obj(vec![
-                ("designator", Json::str_val(&p.designator)),
-                ("old_type", Json::str_val(&p.old_type)),
-                ("new_type", Json::str_val(&p.new_type)),
-                ("old_value", Json::str_val(&p.old_value)),
-                ("new_value", Json::str_val(&p.new_value)),
-                ("old_footprint", Json::str_val(&p.old_footprint)),
-                ("new_footprint", Json::str_val(&p.new_footprint)),
-            ])
+            Json::kv("designator|old_type|new_type|old_value|new_value|old_footprint|new_footprint", vec![Json::str_val(&p.designator), Json::str_val(&p.old_type), Json::str_val(&p.new_type), Json::str_val(&p.old_value), Json::str_val(&p.new_value), Json::str_val(&p.old_footprint), Json::str_val(&p.new_footprint)])
         })
         .collect();
 
@@ -445,18 +433,10 @@ pub fn diff_to_json(d: &HardwareDiff) -> Json {
         .nets_changed
         .iter()
         .map(|n| {
-            Json::obj(vec![
-                ("net", Json::str_val(&n.name)),
-                ("pins_added", Json::Array(n.pins_added.iter().map(Json::str_val).collect())),
-                ("pins_removed", Json::Array(n.pins_removed.iter().map(Json::str_val).collect())),
-                (
-                    "class_changed",
-                    n.class_changed
+            Json::kv("net|pins_added|pins_removed|class_changed", vec![Json::str_val(&n.name), Json::Array(n.pins_added.iter().map(Json::str_val).collect()), Json::Array(n.pins_removed.iter().map(Json::str_val).collect()), n.class_changed
                         .as_ref()
-                        .map(|(o, nw)| Json::obj(vec![("old", Json::str_val(o)), ("new", Json::str_val(nw))]))
-                        .unwrap_or(Json::Null),
-                ),
-            ])
+                        .map(|(o, nw)| Json::kv("old|new", vec![Json::str_val(o), Json::str_val(nw)]))
+                        .unwrap_or(Json::Null),])
         })
         .collect();
 
@@ -466,48 +446,20 @@ pub fn diff_to_json(d: &HardwareDiff) -> Json {
                 .node_deltas_v
                 .iter()
                 .map(|(net, vo, vn, dv)| {
-                    Json::obj(vec![
-                        ("net", Json::str_val(net)),
-                        ("old_v", Json::Number(r4(*vo))),
-                        ("new_v", Json::Number(r4(*vn))),
-                        ("delta_v", Json::Number(r4(*dv))),
-                    ])
+                    Json::kv("net|old_v|new_v|delta_v", vec![Json::str_val(net), Json::Number(r4(*vo)), Json::Number(r4(*vn)), Json::Number(r4(*dv))])
                 })
                 .collect();
             let ac_d: Vec<Json> = sd
                 .ac_cutoff_deltas_hz
                 .iter()
                 .map(|(net, fo, fn_, df)| {
-                    Json::obj(vec![
-                        ("net", Json::str_val(net)),
-                        ("old_hz", Json::Number(r2(*fo))),
-                        ("new_hz", Json::Number(r2(*fn_))),
-                        ("delta_hz", Json::Number(r2(*df))),
-                    ])
+                    Json::kv("net|old_hz|new_hz|delta_hz", vec![Json::str_val(net), Json::Number(r2(*fo)), Json::Number(r2(*fn_)), Json::Number(r2(*df))])
                 })
                 .collect();
-            Json::obj(vec![
-                ("power_old_mw", Json::Number(r2(sd.power_old_mw))),
-                ("power_new_mw", Json::Number(r2(sd.power_new_mw))),
-                ("power_delta_mw", Json::Number(r2(sd.power_delta_mw))),
-                ("node_deltas_v", Json::Array(nodes)),
-                ("ac_cutoff_deltas_hz", Json::Array(ac_d)),
-            ])
+            Json::kv("power_old_mw|power_new_mw|power_delta_mw|node_deltas_v|ac_cutoff_deltas_hz", vec![Json::Number(r2(sd.power_old_mw)), Json::Number(r2(sd.power_new_mw)), Json::Number(r2(sd.power_delta_mw)), Json::Array(nodes), Json::Array(ac_d)])
         }
         None => Json::Null,
     };
 
-    Json::obj(vec![
-        ("old_board", Json::str_val(&d.old_board)),
-        ("new_board", Json::str_val(&d.new_board)),
-        ("has_changes", Json::Bool(d.has_changes())),
-        ("board_changes", Json::Array(board_j)),
-        ("parts_added", Json::Array(d.parts_added.iter().map(Json::str_val).collect())),
-        ("parts_removed", Json::Array(d.parts_removed.iter().map(Json::str_val).collect())),
-        ("parts_changed", Json::Array(parts_changed_j)),
-        ("nets_added", Json::Array(d.nets_added.iter().map(Json::str_val).collect())),
-        ("nets_removed", Json::Array(d.nets_removed.iter().map(Json::str_val).collect())),
-        ("nets_changed", Json::Array(nets_changed_j)),
-        ("sim_delta", sim_j),
-    ])
+    Json::kv("old_board|new_board|has_changes|board_changes|parts_added|parts_removed|parts_changed|nets_added|nets_removed|nets_changed|sim_delta", vec![Json::str_val(&d.old_board), Json::str_val(&d.new_board), Json::Bool(d.has_changes()), Json::Array(board_j), Json::Array(d.parts_added.iter().map(Json::str_val).collect()), Json::Array(d.parts_removed.iter().map(Json::str_val).collect()), Json::Array(parts_changed_j), Json::Array(d.nets_added.iter().map(Json::str_val).collect()), Json::Array(d.nets_removed.iter().map(Json::str_val).collect()), Json::Array(nets_changed_j), sim_j])
 }

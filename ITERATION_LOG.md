@@ -560,3 +560,15 @@
   - 实现 `onderdonk_i2t_melt` / `onderdonk_fusing_current_a` 并在 `dfm_summary.fusing` JSON 输出每条供电网的 $A_{\text{cmil}}$、$I^2 t_{\text{melt}}$ 与 10 ms / 100 ms 熔断电流；`audit_trace_fusing` 自动交叉核对 `sim.inrush`，若 $I^2 t_{\text{melt}} < 2\cdot I^2 t_{\text{inrush}}$ 精准触发 **`DFM-FUSE`** Error。
   - **闭式验证**：1 oz `0.25 mm` 走线 `25°C` 熔断积分与 10 ms 熔断电流误差 `< 0.5%`；0.5 oz `0.15 mm` 细电源线配 10 mF 容性浪涌精准触发 `DFM-FUSE`，加宽至 `2.0 mm` 后清零，且全部 5 套内置示例板 0 误报。
 - **验证状态**：**124/124** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,001,776 B (978.3 KB <= 985 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.30` — SPICE AC 谐振品质因数 $Q$ 与异常尖峰审计 (`SIM-PEAK`) + 铜走线焦耳热反标 2D 电-热 PDE + 跨页瘦身回落 `962.2 KB`
+- **SPICE AC 谐振频率 $f_0$、$-3\text{ dB}$ 带宽与品质因数 $Q$ 提取 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - 在 `run_ac_analysis` 中通过 3 点对数抛物线精化求解谐振峰 $f_0$ 与峰值增益 `peak_db`，结合左右 $-3.0103\text{ dB}$ 对数线性交越精确提取带宽 `bw_3db_hz` 与品质因数 $Q = f_0/\text{BW}$，输出至 `simulation.ac` JSON 与 `wasm_api`；支持 `ac ... max_peak=`（或低通响应 `> 3.0 dB` 尖峰）触发 **`SIM-PEAK`** 阻尼建议。
+  - **黄金解析验证**：串联 RLC 带通（$R=10\,\Omega, L=100\,\mu\text{H}, C=10\,\text{nF} \Rightarrow f_0=159.155\,\text{kHz}, Q=10.000$）实测 $f_0$ 与 $Q$ 误差均 **`< 1.0%`**；轻阻尼 LC 滤波精准触发 `SIM-PEAK`，加阻尼电阻后清零。
+- **铜走线焦耳发热 ($I^2 R$) 反标耦合 2D 板级热场 PDE (`src/pcb_render.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - 新增 `solve_board_thermal_map_with_traces`，将 `ir_drop` 各高流铜走线段焦耳热 $P_{\text{seg}} = I^2 R_{\text{seg}}$ 沿实际走线几何沉积至 2D 热源栅格 $q''(x, y)$，并输出 `thermal_map.trace_joule_w` 至 JSON；验证高流细走线显著抬升板温（`> +3°C`）且整板能量守恒误差 **`< 1.0%`**。
+- **`__DATA_CONST` 与 `__TEXT` 双段跨页瘦身 (`src/json.rs`, `src/pipeline.rs`, `src/dfm.rs`, `src/html_viewer.rs`, `src/diff.rs`, `src/wasm_api.rs`, `src/mcp.rs`, `src/main.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/spice_tran.rs`)**：
+  - 新增 `Json::kv("k1|k2|...", vec![...])` 替换 111 处 `Json::obj` 调用消除每键 `&str` 指针与元组膨胀（`__text` 净省 `-6.6 KB`），并将 MNA 印记辅助函数去内联 + `.get_mut()` 消除数百处 24B `core::panic::Location` 静表（`__DATA_CONST` 从 `33,168 B` 降至 `32,160 B / 31.4 KB`），使 `release-lite` 净降 **`-16.1 KB` 回到 `962.2 KB`**！
+- **验证状态**：**126/126** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,248 B (962.2 KB <= 963 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

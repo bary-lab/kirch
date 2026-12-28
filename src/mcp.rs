@@ -98,15 +98,12 @@ pub fn handle_jsonrpc_message(raw: &str) -> Option<Json> {
                 ),
                 (
                     "serverInfo",
-                    Json::obj(vec![
-                        ("name", Json::str_val("kirch")),
-                        ("version", Json::str_val(env!("CARGO_PKG_VERSION"))),
-                    ]),
+                    Json::kv("name|version", vec![Json::str_val("kirch"), Json::str_val(env!("CARGO_PKG_VERSION"))]),
                 ),
             ]),
         )),
         "ping" => Some(jsonrpc_ok(req_id, Json::obj(vec![]))),
-        "tools/list" => Some(jsonrpc_ok(req_id, Json::obj(vec![("tools", slim_tool_defs())]))),
+        "tools/list" => Some(jsonrpc_ok(req_id, Json::kv("tools", vec![slim_tool_defs()]))),
         "tools/call" => {
             let Some(p) = params else {
                 return Some(jsonrpc_error(req_id, -32602, "Missing params"));
@@ -116,29 +113,11 @@ pub fn handle_jsonrpc_message(raw: &str) -> Option<Json> {
             match execute_tool(tool_name, args) {
                 Ok(result_json) => Some(jsonrpc_ok(
                     req_id,
-                    Json::obj(vec![
-                        (
-                            "content",
-                            Json::Array(vec![Json::obj(vec![
-                                ("type", Json::str_val("text")),
-                                ("text", Json::str_val(result_json.to_pretty_string())),
-                            ])]),
-                        ),
-                        ("isError", Json::Bool(false)),
-                    ]),
+                    Json::kv("content|isError", vec![Json::Array(vec![Json::kv("type|text", vec![Json::str_val("text"), Json::str_val(result_json.to_pretty_string())])]), Json::Bool(false)]),
                 )),
                 Err(err_msg) => Some(jsonrpc_ok(
                     req_id,
-                    Json::obj(vec![
-                        (
-                            "content",
-                            Json::Array(vec![Json::obj(vec![
-                                ("type", Json::str_val("text")),
-                                ("text", Json::str_val(err_msg)),
-                            ])]),
-                        ),
-                        ("isError", Json::Bool(true)),
-                    ]),
+                    Json::kv("content|isError", vec![Json::Array(vec![Json::kv("type|text", vec![Json::str_val("text"), Json::str_val(err_msg)])]), Json::Bool(true)]),
                 )),
             }
         }
@@ -191,15 +170,7 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
             render_schematic_svg(&circuit, &sch, &svg_p)?;
             render_schematic_png(&circuit, &sch, &png_p)?;
             let bom = generate_bom_csv(&circuit);
-            Ok(Json::obj(vec![
-                ("board", Json::str_val(&circuit.board.name)),
-                ("parts", Json::Number(circuit.parts.len() as f64)),
-                ("nets", Json::Number(circuit.nets.len() as f64)),
-                ("erc", Json::Array(erc.iter().map(diag_to_json).collect())),
-                ("bom_csv", Json::str_val(bom)),
-                ("schematic_svg", Json::str_val(svg_p.display().to_string())),
-                ("schematic_png", Json::str_val(png_p.display().to_string())),
-            ]))
+            Ok(Json::kv("board|parts|nets|erc|bom_csv|schematic_svg|schematic_png", vec![Json::str_val(&circuit.board.name), Json::Number(circuit.parts.len() as f64), Json::Number(circuit.nets.len() as f64), Json::Array(erc.iter().map(diag_to_json).collect()), Json::str_val(bom), Json::str_val(svg_p.display().to_string()), Json::str_val(png_p.display().to_string())]))
         }
         "kirch_simulate" => {
             let circuit = parse_kirch(&src)?;
@@ -216,10 +187,7 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 .chain(sp.mc_pngs)
                 .map(|p| Json::str_val(p.display().to_string()))
                 .collect();
-            Ok(Json::obj(vec![
-                ("simulation", sim_to_json(&rep)),
-                ("plots", Json::Array(plots)),
-            ]))
+            Ok(Json::kv("simulation|plots", vec![sim_to_json(&rep), Json::Array(plots)]))
         }
         "kirch_layout_route" => {
             let circuit = parse_kirch(&src)?;
@@ -231,14 +199,7 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
             let bot_p = out_dir.join("pcb_bottom.png");
             render_pcb_png(&circuit, &board, PcbViewSide::Top, &top_p)?;
             render_pcb_png(&circuit, &board, PcbViewSide::Bottom, &bot_p)?;
-            Ok(Json::obj(vec![
-                ("routing_pct", Json::Number(board.routing_completion_pct(&circuit))),
-                ("trace_length_mm", Json::Number((board.total_trace_length_mm() * 100.0).round() / 100.0)),
-                ("vias", Json::Number(board.vias.len() as f64)),
-                ("airwires", Json::Number(board.airwires.len() as f64)),
-                ("pcb_top_png", Json::str_val(top_p.display().to_string())),
-                ("pcb_bottom_png", Json::str_val(bot_p.display().to_string())),
-            ]))
+            Ok(Json::kv("routing_pct|trace_length_mm|vias|airwires|pcb_top_png|pcb_bottom_png", vec![Json::Number(board.routing_completion_pct(&circuit)), Json::Number((board.total_trace_length_mm() * 100.0).round() / 100.0), Json::Number(board.vias.len() as f64), Json::Number(board.airwires.len() as f64), Json::str_val(top_p.display().to_string()), Json::str_val(bot_p.display().to_string())]))
         }
         "kirch_eval" => {
             let autofix = args.and_then(|a| a.get("autofix")).and_then(Json::as_bool).unwrap_or(false);
@@ -263,25 +224,11 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
 }
 
 fn jsonrpc_ok(id: Json, result: Json) -> Json {
-    Json::obj(vec![
-        ("jsonrpc", Json::str_val("2.0")),
-        ("id", id),
-        ("result", result),
-    ])
+    Json::kv("jsonrpc|id|result", vec![Json::str_val("2.0"), id, result])
 }
 
 fn jsonrpc_error(id: Json, code: i32, msg: &str) -> Json {
-    Json::obj(vec![
-        ("jsonrpc", Json::str_val("2.0")),
-        ("id", id),
-        (
-            "error",
-            Json::obj(vec![
-                ("code", Json::Number(code as f64)),
-                ("message", Json::str_val(msg)),
-            ]),
-        ),
-    ])
+    Json::kv("jsonrpc|id|error", vec![Json::str_val("2.0"), id, Json::kv("code|message", vec![Json::Number(code as f64), Json::str_val(msg)]),])
 }
 
 #[cfg(test)]

@@ -311,6 +311,18 @@ pub struct AcResult {
     pub group_delay_max_s: f64,
     /// Interpolated group delay at `-3 dB` cutoff frequency in seconds.
     pub group_delay_at_cutoff_s: Option<f64>,
+    /// Resonant / maximum response frequency `f_0` refined via 3-point parabolic log-frequency fit.
+    pub peak_freq_hz: f64,
+    /// Peak magnitude gain at `f_0` in dB.
+    pub peak_db: f64,
+    /// Peaking rise above low-frequency passband gain `(peak_db - passband_db).max(0.0)` in dB.
+    pub peaking_db: f64,
+    /// `-3 dB` bandwidth `f_hi - f_lo` around the resonant peak (when both skirts cross `peak_db - 3.0103 dB`).
+    pub bw_3db_hz: Option<f64>,
+    /// Measured resonant quality factor `Q = f_0 / BW_{-3dB}`.
+    pub q_factor: Option<f64>,
+    /// Optional explicit peaking threshold from `ac ... max_peak=...` for `SIM-PEAK` audit.
+    pub max_peak_db: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1281,42 +1293,37 @@ pub(crate) fn pnjlim(v_new: f64, v_old: f64, vt: f64, v_crit: f64) -> f64 {
     }
 }
 
-#[inline]
+#[inline(never)]
+fn add_at(a: &mut [f64], idx: usize, v: f64) {
+    if let Some(cell) = a.get_mut(idx) {
+        *cell += v;
+    }
+}
+
+#[inline(never)]
 fn node_v(x: &[f64], node: usize) -> f64 {
-    if node == 0 { 0.0 } else { x[node - 1] }
+    if node == 0 { 0.0 } else { x.get(node - 1).copied().unwrap_or(0.0) }
 }
 
-#[inline]
+#[inline(never)]
 fn stamp_g(a: &mut [f64], dim: usize, n1: usize, n2: usize, g: f64) {
-    if n1 > 0 {
-        a[(n1 - 1) * dim + (n1 - 1)] += g;
-    }
-    if n2 > 0 {
-        a[(n2 - 1) * dim + (n2 - 1)] += g;
-    }
+    if n1 > 0 { add_at(a, (n1 - 1) * dim + (n1 - 1), g); }
+    if n2 > 0 { add_at(a, (n2 - 1) * dim + (n2 - 1), g); }
     if n1 > 0 && n2 > 0 {
-        a[(n1 - 1) * dim + (n2 - 1)] -= g;
-        a[(n2 - 1) * dim + (n1 - 1)] -= g;
+        add_at(a, (n1 - 1) * dim + (n2 - 1), -g);
+        add_at(a, (n2 - 1) * dim + (n1 - 1), -g);
     }
 }
 
-#[inline]
+#[inline(never)]
 fn stamp_vccs(a: &mut [f64], dim: usize, out_p: usize, out_n: usize, ctrl_p: usize, ctrl_n: usize, gm: f64) {
     if out_p > 0 {
-        if ctrl_p > 0 {
-            a[(out_p - 1) * dim + (ctrl_p - 1)] += gm;
-        }
-        if ctrl_n > 0 {
-            a[(out_p - 1) * dim + (ctrl_n - 1)] -= gm;
-        }
+        if ctrl_p > 0 { add_at(a, (out_p - 1) * dim + (ctrl_p - 1), gm); }
+        if ctrl_n > 0 { add_at(a, (out_p - 1) * dim + (ctrl_n - 1), -gm); }
     }
     if out_n > 0 {
-        if ctrl_p > 0 {
-            a[(out_n - 1) * dim + (ctrl_p - 1)] -= gm;
-        }
-        if ctrl_n > 0 {
-            a[(out_n - 1) * dim + (ctrl_n - 1)] += gm;
-        }
+        if ctrl_p > 0 { add_at(a, (out_n - 1) * dim + (ctrl_p - 1), -gm); }
+        if ctrl_n > 0 { add_at(a, (out_n - 1) * dim + (ctrl_n - 1), gm); }
     }
 }
 
@@ -2567,16 +2574,16 @@ fn run_power_quality_analysis(
 pub(crate) fn stamp_vcvs_mna(
     a: &mut [f64], dim: usize, row: usize, n_op: usize, n_on: usize, n_cp: usize, n_cn: usize, gain: f64,
 ) {
-    if n_op > 0 { a[(n_op - 1) * dim + row] += 1.0; a[row * dim + (n_op - 1)] += 1.0; }
-    if n_on > 0 { a[(n_on - 1) * dim + row] -= 1.0; a[row * dim + (n_on - 1)] -= 1.0; }
-    if n_cp > 0 { a[row * dim + (n_cp - 1)] -= gain; }
-    if n_cn > 0 { a[row * dim + (n_cn - 1)] += gain; }
+    if n_op > 0 { add_at(a, (n_op - 1) * dim + row, 1.0); add_at(a, row * dim + (n_op - 1), 1.0); }
+    if n_on > 0 { add_at(a, (n_on - 1) * dim + row, -1.0); add_at(a, row * dim + (n_on - 1), -1.0); }
+    if n_cp > 0 { add_at(a, row * dim + (n_cp - 1), -gain); }
+    if n_cn > 0 { add_at(a, row * dim + (n_cn - 1), gain); }
 }
 
 #[inline(never)]
 pub(crate) fn stamp_cccs_mna(a: &mut [f64], dim: usize, c_col: usize, n_op: usize, n_on: usize, gain: f64) {
-    if n_op > 0 { a[(n_op - 1) * dim + c_col] += gain; }
-    if n_on > 0 { a[(n_on - 1) * dim + c_col] -= gain; }
+    if n_op > 0 { add_at(a, (n_op - 1) * dim + c_col, gain); }
+    if n_on > 0 { add_at(a, (n_on - 1) * dim + c_col, -gain); }
 }
 
 #[inline(never)]
@@ -2584,9 +2591,9 @@ pub(crate) fn stamp_cccs_mna(a: &mut [f64], dim: usize, c_col: usize, n_op: usiz
 pub(crate) fn stamp_ccvs_mna(
     a: &mut [f64], dim: usize, row: usize, c_col: usize, n_op: usize, n_on: usize, rm: f64,
 ) {
-    if n_op > 0 { a[(n_op - 1) * dim + row] += 1.0; a[row * dim + (n_op - 1)] += 1.0; }
-    if n_on > 0 { a[(n_on - 1) * dim + row] -= 1.0; a[row * dim + (n_on - 1)] -= 1.0; }
-    a[row * dim + c_col] -= rm;
+    if n_op > 0 { add_at(a, (n_op - 1) * dim + row, 1.0); add_at(a, row * dim + (n_op - 1), 1.0); }
+    if n_on > 0 { add_at(a, (n_on - 1) * dim + row, -1.0); add_at(a, row * dim + (n_on - 1), -1.0); }
+    add_at(a, row * dim + c_col, -rm);
 }
 
 #[inline(never)]
@@ -2981,6 +2988,7 @@ fn run_param_sweep(
             points,
             input_source,
             output_net,
+            ..
         } = a
         {
             Some((*f_start, *f_stop, *points, input_source.clone(), output_net.clone()))
@@ -3137,8 +3145,9 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 points,
                 input_source,
                 output_net,
+                max_peak_db,
             } => {
-                let res = crate::spice_ac::run_ac_analysis(
+                let mut res = crate::spice_ac::run_ac_analysis(
                     &netlist,
                     &x_op,
                     *f_start,
@@ -3147,6 +3156,7 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     input_source,
                     output_net,
                 )?;
+                res.max_peak_db = *max_peak_db;
                 report.ac.push(res);
             }
             AnalysisSpec::Transient {
@@ -3675,7 +3685,7 @@ fn run_monte_carlo(
 
     // Check if an AC analysis is also configured so MC can report cutoff-frequency spread!
     let first_ac = circuit.sim.analyses.iter().find_map(|a| {
-        if let AnalysisSpec::Ac { f_start, f_stop, points, input_source, output_net } = a {
+        if let AnalysisSpec::Ac { f_start, f_stop, points, input_source, output_net, .. } = a {
             Some((*f_start, *f_stop, (*points).min(80), input_source.clone(), output_net.clone()))
         } else {
             None
@@ -3956,6 +3966,7 @@ fn run_worst_case_corners(
             points,
             input_source,
             output_net,
+            ..
         } = a
         {
             Some((*f_start, *f_stop, (*points).min(120), input_source.clone(), output_net.clone()))

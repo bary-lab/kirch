@@ -17,26 +17,29 @@ const GMIN: f64 = 1e-12;
 const K_BOLTZMANN: f64 = 1.380_649e-23;
 const Q_ELECTRON: f64 = 1.602_176_634e-19;
 
-#[inline]
+#[inline(never)]
+fn c_add(a: &mut [Complex64], idx: usize, v: Complex64) {
+    if let Some(cell) = a.get_mut(idx) {
+        *cell += v;
+    }
+}
+
+#[inline(never)]
 fn node_v(x: &[f64], node: usize) -> f64 {
-    if node == 0 { 0.0 } else { x[node - 1] }
+    if node == 0 { 0.0 } else { x.get(node - 1).copied().unwrap_or(0.0) }
 }
 
-#[inline]
+#[inline(never)]
 fn c_stamp_y(a: &mut [Complex64], dim: usize, n1: usize, n2: usize, y: Complex64) {
-    if n1 > 0 {
-        a[(n1 - 1) * dim + (n1 - 1)] += y;
-    }
-    if n2 > 0 {
-        a[(n2 - 1) * dim + (n2 - 1)] += y;
-    }
+    if n1 > 0 { c_add(a, (n1 - 1) * dim + (n1 - 1), y); }
+    if n2 > 0 { c_add(a, (n2 - 1) * dim + (n2 - 1), y); }
     if n1 > 0 && n2 > 0 {
-        a[(n1 - 1) * dim + (n2 - 1)] -= y;
-        a[(n2 - 1) * dim + (n1 - 1)] -= y;
+        c_add(a, (n1 - 1) * dim + (n2 - 1), -y);
+        c_add(a, (n2 - 1) * dim + (n1 - 1), -y);
     }
 }
 
-#[inline]
+#[inline(never)]
 fn c_stamp_vccs(
     a: &mut [Complex64],
     dim: usize,
@@ -47,20 +50,12 @@ fn c_stamp_vccs(
     gm: Complex64,
 ) {
     if out_p > 0 {
-        if ctrl_p > 0 {
-            a[(out_p - 1) * dim + (ctrl_p - 1)] += gm;
-        }
-        if ctrl_n > 0 {
-            a[(out_p - 1) * dim + (ctrl_n - 1)] -= gm;
-        }
+        if ctrl_p > 0 { c_add(a, (out_p - 1) * dim + (ctrl_p - 1), gm); }
+        if ctrl_n > 0 { c_add(a, (out_p - 1) * dim + (ctrl_n - 1), -gm); }
     }
     if out_n > 0 {
-        if ctrl_p > 0 {
-            a[(out_n - 1) * dim + (ctrl_p - 1)] -= gm;
-        }
-        if ctrl_n > 0 {
-            a[(out_n - 1) * dim + (ctrl_n - 1)] += gm;
-        }
+        if ctrl_p > 0 { c_add(a, (out_n - 1) * dim + (ctrl_p - 1), -gm); }
+        if ctrl_n > 0 { c_add(a, (out_n - 1) * dim + (ctrl_n - 1), gm); }
     }
 }
 
@@ -531,6 +526,61 @@ pub(crate) fn run_ac_analysis(
 
     let stability = compute_bode_stability(&freqs_hz, &mag_db, &phase_deg, passband_db);
 
+    // Resonant peak frequency f0 (3-point parabolic refinement in log-frequency), -3 dB BW & Q-factor
+    let mut pk_idx = 0usize;
+    let mut pk_val = f64::NEG_INFINITY;
+    for (i, &m) in mag_db.iter().enumerate() {
+        if m > pk_val {
+            pk_val = m;
+            pk_idx = i;
+        }
+    }
+    let (peak_freq_hz, peak_db) = if pk_idx > 0 && pk_idx + 1 < freqs_hz.len() {
+        let (y0, y1, y2) = (mag_db[pk_idx - 1], mag_db[pk_idx], mag_db[pk_idx + 1]);
+        let denom = y0 - 2.0 * y1 + y2;
+        let delta = if denom.abs() > 1e-12 {
+            (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let step_lf = freqs_hz[pk_idx].log10() - freqs_hz[pk_idx - 1].log10();
+        let f0 = 10.0_f64.powf(freqs_hz[pk_idx].log10() + delta * step_lf);
+        let p_db = (y1 - 0.25 * (y0 - y2) * delta).max(y1);
+        (f0, p_db)
+    } else {
+        (freqs_hz.get(pk_idx).copied().unwrap_or(f_start), pk_val)
+    };
+    let peaking_db = (peak_db - passband_db).max(0.0);
+
+    let th_3db = peak_db - 3.0103;
+    let mut f_lo: Option<f64> = None;
+    for i in (1..=pk_idx).rev() {
+        let (m0, m1) = (mag_db[i - 1], mag_db[i]);
+        if m0 <= th_3db && m1 >= th_3db {
+            let t = if (m1 - m0).abs() > 1e-12 { ((th_3db - m0) / (m1 - m0)).clamp(0.0, 1.0) } else { 0.5 };
+            let lf = freqs_hz[i - 1].log10() + t * (freqs_hz[i].log10() - freqs_hz[i - 1].log10());
+            f_lo = Some(10.0_f64.powf(lf));
+            break;
+        }
+    }
+    let mut f_hi: Option<f64> = None;
+    for i in (pk_idx + 1)..freqs_hz.len() {
+        let (m0, m1) = (mag_db[i - 1], mag_db[i]);
+        if m0 >= th_3db && m1 <= th_3db {
+            let t = if (m0 - m1).abs() > 1e-12 { ((th_3db - m0) / (m1 - m0)).clamp(0.0, 1.0) } else { 0.5 };
+            let lf = freqs_hz[i - 1].log10() + t * (freqs_hz[i].log10() - freqs_hz[i - 1].log10());
+            f_hi = Some(10.0_f64.powf(lf));
+            break;
+        }
+    }
+    let (bw_3db_hz, q_factor) = match (f_lo, f_hi) {
+        (Some(fl), Some(fh)) if fh > fl => {
+            let bw = fh - fl;
+            (Some(bw), Some(peak_freq_hz / bw))
+        }
+        _ => (None, None),
+    };
+
     Ok(AcResult {
         input_source: input_source.to_string(),
         output_net: output_net.to_string(),
@@ -545,6 +595,12 @@ pub(crate) fn run_ac_analysis(
         group_delay_low_s,
         group_delay_max_s,
         group_delay_at_cutoff_s,
+        peak_freq_hz,
+        peak_db,
+        peaking_db,
+        bw_3db_hz,
+        q_factor,
+        max_peak_db: None,
     })
 }
 

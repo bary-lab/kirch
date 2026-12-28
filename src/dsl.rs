@@ -1490,8 +1490,13 @@ impl Parser {
                     let mut points = 120usize;
                     let mut input_source = String::new();
                     let mut output_net = String::new();
+                    let mut max_peak_db: Option<f64> = None;
                     loop {
-                        if self.eat_kw("pts|points") {
+                        if let Some((k, v)) = self.try_kv_eng()? {
+                            if matches!(k.as_str(), "max_peak" | "max_peaking" | "peak_limit") {
+                                max_peak_db = Some(v.max(0.0));
+                            }
+                        } else if self.eat_kw("pts|points") {
                             points = self.expect_eng()? as usize;
                         } else if self.eat_kw("input|in") {
                             if let Some(s) = self.parse_first_name_parens()? {
@@ -1516,6 +1521,7 @@ impl Parser {
                         points: points.clamp(10, 2000),
                         input_source,
                         output_net,
+                        max_peak_db,
                     });
                 }
                 "tran" => {

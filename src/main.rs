@@ -286,21 +286,7 @@ fn cmd_panel(args: &[String]) -> Result<(), String> {
     let m = export_panel_manufacturing(&circuit, &board, &cfg, &out_dir, fab_zip)?;
     let g = &m.geometry;
     if json {
-        print_json(&Json::obj(vec![
-            ("cols", Json::Number(g.cols as f64)),
-            ("rows", Json::Number(g.rows as f64)),
-            ("panel_w_mm", Json::Number(g.panel_w_mm)),
-            ("panel_h_mm", Json::Number(g.panel_h_mm)),
-            ("rail_mm", Json::Number(g.rail_mm)),
-            ("tooling_holes", Json::Number(g.tooling_holes.len() as f64)),
-            ("fiducials", Json::Number(g.fiducials.len() as f64)),
-            ("vscore_lines", Json::Number(g.vscore_lines.len() as f64)),
-            ("gerbers", Json::Number(m.gerber_files.len() as f64)),
-            ("bom_csv", Json::str_val(m.bom_file.display().to_string())),
-            ("cpl_csv", Json::str_val(m.cpl_file.display().to_string())),
-            ("preview_png", Json::str_val(m.preview_png.display().to_string())),
-            ("fab_zip", m.fab_zip.as_ref().map(|p| Json::str_val(p.display().to_string())).unwrap_or(Json::Null)),
-        ]));
+        print_json(&Json::kv("cols|rows|panel_w_mm|panel_h_mm|rail_mm|tooling_holes|fiducials|vscore_lines|gerbers|bom_csv|cpl_csv|preview_png|fab_zip", vec![Json::Number(g.cols as f64), Json::Number(g.rows as f64), Json::Number(g.panel_w_mm), Json::Number(g.panel_h_mm), Json::Number(g.rail_mm), Json::Number(g.tooling_holes.len() as f64), Json::Number(g.fiducials.len() as f64), Json::Number(g.vscore_lines.len() as f64), Json::Number(m.gerber_files.len() as f64), Json::str_val(m.bom_file.display().to_string()), Json::str_val(m.cpl_file.display().to_string()), Json::str_val(m.preview_png.display().to_string()), m.fab_zip.as_ref().map(|p| Json::str_val(p.display().to_string())).unwrap_or(Json::Null)]));
     } else {
         println!(
             "Panelized {}x{} ({:.1}x{:.1}mm, rail {:.1}mm, {} tooling, {} fiducials, {} V-score) -> {}",
@@ -361,19 +347,9 @@ fn cmd_import_sch(args: &[String]) -> Result<(), String> {
         fs::write(out_p, &dsl).map_err(|e| format!("write {}: {e}", out_p.display()))?;
     }
     if json {
-        let parts_j = sch.parts.iter().map(|p| Json::obj(vec![
-            ("designator", Json::str_val(&p.designator)), ("type", Json::str_val(&p.kirch_type)),
-            ("value", Json::str_val(&p.value)), ("lib_id", Json::str_val(&p.lib_id)), ("footprint", Json::str_val(&p.footprint)),
-        ])).collect();
-        let nets_j = sch.nets.iter().map(|n| Json::obj(vec![
-            ("name", Json::str_val(&n.name)),
-            ("pins", Json::Array(n.connections.iter().map(|(d, p)| Json::str_val(format!("{d}.{p}"))).collect())),
-        ])).collect();
-        print_json(&Json::obj(vec![
-            ("title", Json::str_val(&sch.title)), ("part_count", Json::Number(sch.parts.len() as f64)),
-            ("net_count", Json::Number(sch.nets.len() as f64)), ("parts", Json::Array(parts_j)),
-            ("nets", Json::Array(nets_j)), ("dsl", Json::str_val(&dsl)),
-        ]));
+        let parts_j = sch.parts.iter().map(|p| Json::kv("designator|type|value|lib_id|footprint", vec![Json::str_val(&p.designator), Json::str_val(&p.kirch_type), Json::str_val(&p.value), Json::str_val(&p.lib_id), Json::str_val(&p.footprint)])).collect();
+        let nets_j = sch.nets.iter().map(|n| Json::kv("name|pins", vec![Json::str_val(&n.name), Json::Array(n.connections.iter().map(|(d, p)| Json::str_val(format!("{d}.{p}"))).collect())])).collect();
+        print_json(&Json::kv("title|part_count|net_count|parts|nets|dsl", vec![Json::str_val(&sch.title), Json::Number(sch.parts.len() as f64), Json::Number(sch.nets.len() as f64), Json::Array(parts_j), Json::Array(nets_j), Json::str_val(&dsl)]));
     } else if let Some(out_p) = out_file {
         println!("Imported '{}' ({} parts, {} nets) -> {}", sch.title, sch.parts.len(), sch.nets.len(), out_p.display());
     } else {
@@ -521,16 +497,8 @@ fn run() -> Result<(), String> {
             let opts = parse_opts(rest, false)?;
             let s = load_kicad_mod(&opts.file)?;
             if opts.json {
-                let pins = s.pins.iter().map(|p| Json::obj(vec![
-                    ("number", Json::str_val(&p.number)), ("x_mm", Json::Number(p.pad_x)), ("y_mm", Json::Number(p.pad_y)),
-                    ("w_mm", Json::Number(p.pad_w)), ("h_mm", Json::Number(p.pad_h)), ("drill_mm", p.drill.map(Json::Number).unwrap_or(Json::Null)),
-                ])).collect();
-                print_json(&Json::obj(vec![
-                    ("footprint", Json::str_val(&s.footprint_name)),
-                    ("body_mm", Json::Array(vec![Json::Number(s.body_w), Json::Number(s.body_h)])),
-                    ("courtyard_mm", Json::Array(vec![Json::Number(s.courtyard_w), Json::Number(s.courtyard_h)])),
-                    ("pin_count", Json::Number(s.pins.len() as f64)), ("pins", Json::Array(pins)),
-                ]));
+                let pins = s.pins.iter().map(|p| Json::kv("number|x_mm|y_mm|w_mm|h_mm|drill_mm", vec![Json::str_val(&p.number), Json::Number(p.pad_x), Json::Number(p.pad_y), Json::Number(p.pad_w), Json::Number(p.pad_h), p.drill.map(Json::Number).unwrap_or(Json::Null)])).collect();
+                print_json(&Json::kv("footprint|body_mm|courtyard_mm|pin_count|pins", vec![Json::str_val(&s.footprint_name), Json::Array(vec![Json::Number(s.body_w), Json::Number(s.body_h)]), Json::Array(vec![Json::Number(s.courtyard_w), Json::Number(s.courtyard_h)]), Json::Number(s.pins.len() as f64), Json::Array(pins)]));
             } else {
                 println!("Imported '{}' | body {:.2}x{:.2}mm | {} pads", s.footprint_name, s.body_w, s.body_h, s.pins.len());
             }

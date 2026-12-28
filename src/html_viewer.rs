@@ -29,19 +29,7 @@ pub fn generate_html_viewer(
         .map(|pl| {
             let p = &circuit.parts[pl.part_idx];
             let br = pl.body_rect(circuit);
-            Json::obj(vec![
-                ("ref", Json::str_val(&p.designator)),
-                ("val", Json::str_val(&p.value_str)),
-                ("fp", Json::str_val(&p.spec.footprint_name)),
-                ("x", Json::Number(r3(pl.x))),
-                ("y", Json::Number(r3(pl.y))),
-                ("rot", Json::Number(pl.rot_deg)),
-                ("bx0", Json::Number(r3(br.min_x))),
-                ("by0", Json::Number(r3(br.min_y))),
-                ("bw", Json::Number(r3(br.width()))),
-                ("bh", Json::Number(r3(br.height()))),
-                ("bot", Json::Bool(pl.bottom)),
-            ])
+            Json::kv("ref|val|fp|x|y|rot|bx0|by0|bw|bh|bot", vec![Json::str_val(&p.designator), Json::str_val(&p.value_str), Json::str_val(&p.spec.footprint_name), Json::Number(r3(pl.x)), Json::Number(r3(pl.y)), Json::Number(pl.rot_deg), Json::Number(r3(br.min_x)), Json::Number(r3(br.min_y)), Json::Number(r3(br.width())), Json::Number(r3(br.height())), Json::Bool(pl.bottom)])
         })
         .collect();
 
@@ -56,13 +44,7 @@ pub fn generate_html_viewer(
                 .filter(|t| t.net_idx == ni)
                 .map(|t| t.length())
                 .sum();
-            Json::obj(vec![
-                ("id", Json::Number(ni as f64)),
-                ("name", Json::str_val(&n.name)),
-                ("w", Json::Number(r3(n.trace_width(&circuit.board.rules)))),
-                ("len", Json::Number((len * 100.0).round() / 100.0)),
-                ("gnd", Json::Bool(n.is_ground)),
-            ])
+            Json::kv("id|name|w|len|gnd", vec![Json::Number(ni as f64), Json::str_val(&n.name), Json::Number(r3(n.trace_width(&circuit.board.rules))), Json::Number((len * 100.0).round() / 100.0), Json::Bool(n.is_ground)])
         })
         .collect();
 
@@ -70,19 +52,7 @@ pub fn generate_html_viewer(
         .pads
         .iter()
         .map(|p| {
-            Json::obj(vec![
-                ("net", p.net_idx.map(|i| Json::Number(i as f64)).unwrap_or(Json::Null)),
-                ("part", Json::str_val(&circuit.parts[p.part_idx].designator)),
-                ("pin", Json::str_val(&p.pin_name)),
-                ("x", Json::Number(r3(p.x))),
-                ("y", Json::Number(r3(p.y))),
-                ("w", Json::Number(r3(p.w))),
-                ("h", Json::Number(r3(p.h))),
-                ("tht", Json::Bool(p.is_through_hole())),
-                ("drill", p.drill.map(|d| Json::Number(r3(d))).unwrap_or(Json::Null)),
-                ("circ", Json::Bool(matches!(p.shape, crate::library::PadShape::Circle))),
-                ("bot", Json::Bool(p.on_bottom)),
-            ])
+            Json::kv("net|part|pin|x|y|w|h|tht|drill|circ|bot", vec![p.net_idx.map(|i| Json::Number(i as f64)).unwrap_or(Json::Null), Json::str_val(&circuit.parts[p.part_idx].designator), Json::str_val(&p.pin_name), Json::Number(r3(p.x)), Json::Number(r3(p.y)), Json::Number(r3(p.w)), Json::Number(r3(p.h)), Json::Bool(p.is_through_hole()), p.drill.map(|d| Json::Number(r3(d))).unwrap_or(Json::Null), Json::Bool(matches!(p.shape, crate::library::PadShape::Circle)), Json::Bool(p.on_bottom)])
         })
         .collect();
 
@@ -90,15 +60,7 @@ pub fn generate_html_viewer(
         .traces
         .iter()
         .map(|t| {
-            Json::obj(vec![
-                ("net", Json::Number(t.net_idx as f64)),
-                ("layer", Json::str_val(t.layer.kicad_name())),
-                ("x0", Json::Number(r3(t.x0))),
-                ("y0", Json::Number(r3(t.y0))),
-                ("x1", Json::Number(r3(t.x1))),
-                ("y1", Json::Number(r3(t.y1))),
-                ("w", Json::Number(r3(t.width))),
-            ])
+            Json::kv("net|layer|x0|y0|x1|y1|w", vec![Json::Number(t.net_idx as f64), Json::str_val(t.layer.kicad_name()), Json::Number(r3(t.x0)), Json::Number(r3(t.y0)), Json::Number(r3(t.x1)), Json::Number(r3(t.y1)), Json::Number(r3(t.width))])
         })
         .collect();
 
@@ -106,19 +68,12 @@ pub fn generate_html_viewer(
         .teardrops
         .iter()
         .map(|td| {
-            Json::obj(vec![
-                ("net", Json::Number(td.net_idx as f64)),
-                ("layer", Json::str_val(td.layer.kicad_name())),
-                (
-                    "pts",
-                    Json::Array(
+            Json::kv("net|layer|pts", vec![Json::Number(td.net_idx as f64), Json::str_val(td.layer.kicad_name()), Json::Array(
                         td.pts
                             .iter()
                             .map(|&(x, y)| Json::Array(vec![Json::Number(r3(x)), Json::Number(r3(y))]))
                             .collect(),
-                    ),
-                ),
-            ])
+                    ),])
         })
         .collect();
 
@@ -126,13 +81,7 @@ pub fn generate_html_viewer(
         .vias
         .iter()
         .map(|v| {
-            Json::obj(vec![
-                ("net", Json::Number(v.net_idx as f64)),
-                ("x", Json::Number(r3(v.x))),
-                ("y", Json::Number(r3(v.y))),
-                ("sz", Json::Number(r3(v.size))),
-                ("dr", Json::Number(r3(v.drill))),
-            ])
+            Json::kv("net|x|y|sz|dr", vec![Json::Number(v.net_idx as f64), Json::Number(r3(v.x)), Json::Number(r3(v.y)), Json::Number(r3(v.size)), Json::Number(r3(v.drill))])
         })
         .collect();
 
@@ -141,13 +90,7 @@ pub fn generate_html_viewer(
         .keepouts
         .iter()
         .map(|ko| {
-            Json::obj(vec![
-                ("name", Json::str_val(&ko.name)),
-                ("x0", Json::Number(r3(ko.rect.min_x))),
-                ("y0", Json::Number(r3(ko.rect.min_y))),
-                ("w", Json::Number(r3(ko.rect.width()))),
-                ("h", Json::Number(r3(ko.rect.height()))),
-            ])
+            Json::kv("name|x0|y0|w|h", vec![Json::str_val(&ko.name), Json::Number(r3(ko.rect.min_x)), Json::Number(r3(ko.rect.min_y)), Json::Number(r3(ko.rect.width())), Json::Number(r3(ko.rect.height()))])
         })
         .collect();
 
@@ -156,13 +99,7 @@ pub fn generate_html_viewer(
         .cutouts
         .iter()
         .map(|co| {
-            Json::obj(vec![
-                ("name", Json::str_val(&co.name)),
-                ("x0", Json::Number(r3(co.rect.min_x))),
-                ("y0", Json::Number(r3(co.rect.min_y))),
-                ("w", Json::Number(r3(co.rect.width()))),
-                ("h", Json::Number(r3(co.rect.height()))),
-            ])
+            Json::kv("name|x0|y0|w|h", vec![Json::str_val(&co.name), Json::Number(r3(co.rect.min_x)), Json::Number(r3(co.rect.min_y)), Json::Number(r3(co.rect.width())), Json::Number(r3(co.rect.height()))])
         })
         .collect();
 
@@ -170,14 +107,7 @@ pub fn generate_html_viewer(
         .silk_labels
         .iter()
         .map(|s| {
-            Json::obj(vec![
-                ("t", Json::str_val(&s.text)),
-                ("x", Json::Number(r3(s.x))),
-                ("y", Json::Number(r3(s.y))),
-                ("h", Json::Number(r3(s.height_mm))),
-                ("rot", Json::Number(s.rot_deg)),
-                ("bot", Json::Bool(s.bottom)),
-            ])
+            Json::kv("t|x|y|h|rot|bot", vec![Json::str_val(&s.text), Json::Number(r3(s.x)), Json::Number(r3(s.y)), Json::Number(r3(s.height_mm)), Json::Number(s.rot_deg), Json::Bool(s.bottom)])
         })
         .collect();
 
@@ -185,12 +115,7 @@ pub fn generate_html_viewer(
         .mounting_holes
         .iter()
         .map(|m| {
-            Json::obj(vec![
-                ("x", Json::Number(r3(m.x_mm))),
-                ("y", Json::Number(r3(m.y_mm))),
-                ("d", Json::Number(r3(m.drill_mm))),
-                ("p", m.pad_mm.map(|v| Json::Number(r3(v))).unwrap_or(Json::Null)),
-            ])
+            Json::kv("x|y|d|p", vec![Json::Number(r3(m.x_mm)), Json::Number(r3(m.y_mm)), Json::Number(r3(m.drill_mm)), m.pad_mm.map(|v| Json::Number(r3(v))).unwrap_or(Json::Null)])
         })
         .collect();
 
@@ -199,13 +124,7 @@ pub fn generate_html_viewer(
         .ac
         .iter()
         .map(|a| {
-            Json::obj(vec![
-                ("net", Json::str_val(&a.output_net)),
-                ("f", Json::Array(a.freqs_hz.iter().map(|&v| Json::Number((v * 10.0).round() / 10.0)).collect())),
-                ("db", Json::Array(a.mag_db.iter().map(|&v| Json::Number((v * 100.0).round() / 100.0)).collect())),
-                ("ph", Json::Array(a.phase_deg.iter().map(|&v| Json::Number((v * 10.0).round() / 10.0)).collect())),
-                ("fc", a.cutoff_3db_hz.map(Json::Number).unwrap_or(Json::Null)),
-            ])
+            Json::kv("net|f|db|ph|fc", vec![Json::str_val(&a.output_net), Json::Array(a.freqs_hz.iter().map(|&v| Json::Number((v * 10.0).round() / 10.0)).collect()), Json::Array(a.mag_db.iter().map(|&v| Json::Number((v * 100.0).round() / 100.0)).collect()), Json::Array(a.phase_deg.iter().map(|&v| Json::Number((v * 10.0).round() / 10.0)).collect()), a.cutoff_3db_hz.map(Json::Number).unwrap_or(Json::Null)])
         })
         .collect();
 
@@ -213,13 +132,7 @@ pub fn generate_html_viewer(
         .noise
         .iter()
         .map(|n| {
-            Json::obj(vec![
-                ("net", Json::str_val(&n.output_net)),
-                ("f", Json::Array(n.freqs_hz.iter().map(|&v| Json::Number((v * 10.0).round() / 10.0)).collect())),
-                ("nv", Json::Array(n.spot_nv_rt_hz.iter().map(|&v| Json::Number((v * 1000.0).round() / 1000.0)).collect())),
-                ("rms_uv", Json::Number((n.total_rms_uv * 1000.0).round() / 1000.0)),
-                ("snr_db", Json::Number((n.snr_db * 100.0).round() / 100.0)),
-            ])
+            Json::kv("net|f|nv|rms_uv|snr_db", vec![Json::str_val(&n.output_net), Json::Array(n.freqs_hz.iter().map(|&v| Json::Number((v * 10.0).round() / 10.0)).collect()), Json::Array(n.spot_nv_rt_hz.iter().map(|&v| Json::Number((v * 1000.0).round() / 1000.0)).collect()), Json::Number((n.total_rms_uv * 1000.0).round() / 1000.0), Json::Number((n.snr_db * 100.0).round() / 100.0)])
         })
         .collect();
 
@@ -230,47 +143,9 @@ pub fn generate_html_viewer(
         .iter()
         .map(|&t| Json::Number((((t - tm.t_amb_c) / t_span).clamp(0.0, 1.0) * 255.0).round()))
         .collect();
-    let th_json = Json::obj(vec![
-        ("c", Json::Number(tm.cols as f64)),
-        ("r", Json::Number(tm.rows as f64)),
-        ("lo", Json::Number((tm.t_amb_c * 10.0).round() / 10.0)),
-        ("hi", Json::Number((tm.t_max_c * 10.0).round() / 10.0)),
-        ("hx", Json::Number(r3(tm.hotspot_mm.0))),
-        ("hy", Json::Number(r3(tm.hotspot_mm.1))),
-        ("g", Json::Array(th_grid)),
-    ]);
+    let th_json = Json::kv("c|r|lo|hi|hx|hy|g", vec![Json::Number(tm.cols as f64), Json::Number(tm.rows as f64), Json::Number((tm.t_amb_c * 10.0).round() / 10.0), Json::Number((tm.t_max_c * 10.0).round() / 10.0), Json::Number(r3(tm.hotspot_mm.0)), Json::Number(r3(tm.hotspot_mm.1)), Json::Array(th_grid)]);
 
-    let payload = Json::obj(vec![
-        ("name", Json::str_val(&circuit.board.name)),
-        ("version", Json::str_val(env!("CARGO_PKG_VERSION"))),
-        ("w", Json::Number(board.width_mm)),
-        ("h", Json::Number(board.height_mm)),
-        ("cr", Json::Number(r3(circuit.board.corner_radius_mm))),
-        ("layers", Json::Number(board.layers as f64)),
-        ("mask", Json::str_val(circuit.board.mask.as_str())),
-        ("has_pour", Json::Bool(!board.pours.is_empty())),
-        ("edge_clr", Json::Number(circuit.board.rules.edge_clearance_mm)),
-        ("route_pct", Json::Number((board.routing_completion_pct(circuit) * 100.0).round() / 100.0)),
-        ("erc_errs", Json::Number(eval.erc_errors() as f64)),
-        ("drc_errs", Json::Number(eval.drc_errors() as f64)),
-        ("erc", Json::Array(eval.erc.iter().map(diag_to_json).collect())),
-        ("drc", Json::Array(eval.drc.iter().map(diag_to_json).collect())),
-        ("si", si_to_json(&eval.si)),
-        ("sim", sim_to_json(sim)),
-        ("th", th_json),
-        ("ac_plots", Json::Array(ac_plots)),
-        ("noise_plots", Json::Array(noise_plots)),
-        ("parts", Json::Array(parts_json)),
-        ("nets", Json::Array(nets_json)),
-        ("pads", Json::Array(pads_json)),
-        ("traces", Json::Array(traces_json)),
-        ("teardrops", Json::Array(tds_json)),
-        ("vias", Json::Array(vias_json)),
-        ("keepouts", Json::Array(keepouts_json)),
-        ("cutouts", Json::Array(cutouts_json)),
-        ("mhs", Json::Array(mhs_json)),
-        ("silk", Json::Array(silk_json)),
-    ]);
+    let payload = Json::kv("name|version|w|h|cr|layers|mask|has_pour|edge_clr|route_pct|erc_errs|drc_errs|erc|drc|si|sim|th|ac_plots|noise_plots|parts|nets|pads|traces|teardrops|vias|keepouts|cutouts|mhs|silk", vec![Json::str_val(&circuit.board.name), Json::str_val(env!("CARGO_PKG_VERSION")), Json::Number(board.width_mm), Json::Number(board.height_mm), Json::Number(r3(circuit.board.corner_radius_mm)), Json::Number(board.layers as f64), Json::str_val(circuit.board.mask.as_str()), Json::Bool(!board.pours.is_empty()), Json::Number(circuit.board.rules.edge_clearance_mm), Json::Number((board.routing_completion_pct(circuit) * 100.0).round() / 100.0), Json::Number(eval.erc_errors() as f64), Json::Number(eval.drc_errors() as f64), Json::Array(eval.erc.iter().map(diag_to_json).collect()), Json::Array(eval.drc.iter().map(diag_to_json).collect()), si_to_json(&eval.si), sim_to_json(sim), th_json, Json::Array(ac_plots), Json::Array(noise_plots), Json::Array(parts_json), Json::Array(nets_json), Json::Array(pads_json), Json::Array(traces_json), Json::Array(tds_json), Json::Array(vias_json), Json::Array(keepouts_json), Json::Array(cutouts_json), Json::Array(mhs_json), Json::Array(silk_json)]);
 
     let safe_json = payload.to_compact_string().replace("</", "<\\/");
     let sch_svg = render_schematic_svg_string(circuit, sch);

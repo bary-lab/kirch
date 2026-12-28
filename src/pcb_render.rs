@@ -1055,17 +1055,30 @@ pub struct ThermalMapResult {
     pub t_avg_c: f64,
     pub hotspot_mm: (f64, f64),
     pub total_power_w: f64,
+    /// Total copper trace Joule self-heating power (`I²R`) deposited onto the 2D thermal grid (W).
+    pub trace_joule_w: f64,
     /// Board-level temperature grid in °C (row-major `rows * cols`).
     pub temp_grid_c: Vec<f64>,
 }
 
 /// Solve 2D steady-state PCB heat conduction with Neumann adiabatic edges and two-sided natural convection
 /// (`h_conv = 12 W/(m²·K)` per side, FR-4 + copper effective in-plane conductivity) via SOR finite volumes.
-#[inline(never)]
 pub fn solve_board_thermal_map(
     circuit: &Circuit,
     board: &PcbBoard,
     part_powers: &[crate::spice::PartPower],
+) -> ThermalMapResult {
+    solve_board_thermal_map_with_traces(circuit, board, part_powers, &[])
+}
+
+/// Solve 2D steady-state PCB heat conduction depositing both component dissipation AND copper trace
+/// Joule self-heating (`I²R`) along actual routed segments onto the finite-volume thermal grid.
+#[inline(never)]
+pub fn solve_board_thermal_map_with_traces(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    part_powers: &[crate::spice::PartPower],
+    ir_drops: &[crate::si::IrDropReport],
 ) -> ThermalMapResult {
     const T_AMB_C: f64 = 25.0;
     const H_CONV_PER_SIDE: f64 = 12.0; // W/(m^2*K) natural convection
@@ -1136,6 +1149,48 @@ pub fn solve_board_thermal_map(
         for r in r0..=r1 {
             for c in c0..=c1 {
                 q[r * cols + c] += q_flux;
+            }
+        }
+    }
+
+    // Back-annotate high-current copper trace Joule self-heating (I²R) along routed segments
+    let mut trace_joule_w = 0.0_f64;
+    let cu_oz = circuit.board.copper_oz;
+    let dx_mm = board.width_mm / (cols as f64);
+    let dy_mm = board.height_mm / (rows as f64);
+    let step_mm = (dx_mm.min(dy_mm) * 0.5).max(0.25);
+    for ir in ir_drops {
+        if ir.joule_loss_mw <= 1e-4 || ir.current_a <= 1e-4 {
+            continue;
+        }
+        let Some((ni, _)) = circuit.find_net(&ir.net_name) else {
+            continue;
+        };
+        let i2 = ir.current_a * ir.current_a;
+        for tr in &board.traces {
+            if tr.net_idx != ni {
+                continue;
+            }
+            let len = tr.length();
+            if len <= 1e-4 {
+                continue;
+            }
+            let r_seg = crate::si::copper_trace_resistance_ohm(len, tr.width, cu_oz, 35.0);
+            let p_seg = i2 * r_seg;
+            if p_seg <= 1e-9 {
+                continue;
+            }
+            trace_joule_w += p_seg;
+            total_power_w += p_seg;
+            let steps = ((len / step_mm).ceil() as usize).clamp(1, 200);
+            let q_step = p_seg / ((steps as f64) * cell_area);
+            for s in 0..steps {
+                let f = (s as f64 + 0.5) / (steps as f64);
+                let x = tr.x0 + f * (tr.x1 - tr.x0);
+                let y = tr.y0 + f * (tr.y1 - tr.y0);
+                let ci = ((x / board.width_mm) * (cols as f64)).floor().clamp(0.0, (cols - 1) as f64) as usize;
+                let ri = ((y / board.height_mm) * (rows as f64)).floor().clamp(0.0, (rows - 1) as f64) as usize;
+                q[ri * cols + ci] += q_step;
             }
         }
     }
@@ -1218,6 +1273,7 @@ pub fn solve_board_thermal_map(
         t_avg_c,
         hotspot_mm,
         total_power_w,
+        trace_joule_w,
         temp_grid_c,
     }
 }

@@ -449,6 +449,7 @@ pub enum AnalysisSpec {
         points: usize,
         input_source: String,
         output_net: String,
+        max_peak_db: Option<f64>,
     },
     Transient {
         t_start: f64,
