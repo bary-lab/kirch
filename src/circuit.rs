@@ -560,6 +560,13 @@ pub enum AnalysisSpec {
         max_i_a: f64,
         max_i2t: Option<f64>,
     },
+    /// AC power quality, true power factor & current THD audit (`power_quality source(V_IN) freq=50 [min_pf=0.85] [max_thd=20]`).
+    PowerQuality {
+        source_name: String,
+        freq_hz: f64,
+        min_pf: f64,
+        max_thd_pct: f64,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -359,6 +359,20 @@ pub struct ReturnPathReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct DiffCouplingReport {
+    pub pair_name: String,
+    pub net_p: String,
+    pub net_n: String,
+    pub target_gap_mm: f64,
+    pub coupled_length_mm: f64,
+    pub total_length_mm: f64,
+    pub coupled_pct: f64,
+    pub max_uncoupled_mm: f64,
+    pub avg_gap_mm: f64,
+    pub exceeds_limit: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct SignalIntegrityReport {
     pub stackup: StackupSummary,
     pub nets: Vec<NetImpedanceReport>,
@@ -370,6 +384,7 @@ pub struct SignalIntegrityReport {
     pub bus_skew: Vec<BusSkewReport>,
     pub stubs: Vec<StubAuditReport>,
     pub return_path: Vec<ReturnPathReport>,
+    pub diff_coupling: Vec<DiffCouplingReport>,
 }
 
 /// Quarter-wave stub resonance notch frequency in GHz: `f_null = c / (4 * L_mm * sqrt(eps_eff))`.
@@ -656,6 +671,7 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
 
     let stubs = analyze_stubs(circuit, board, h, t, er);
     let return_path = analyze_return_path(circuit, board, h);
+    let diff_coupling = analyze_diff_coupling(circuit, board);
 
     SignalIntegrityReport {
         stackup,
@@ -668,7 +684,106 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
         bus_skew,
         stubs,
         return_path,
+        diff_coupling,
     }
+}
+
+/// Audit tight-coupling coverage (`coupled_pct`) and maximum continuous uncoupled separation (`max_uncoupled_mm`)
+/// along every `@diff_pair` routed on the board (`SI-DIFF`).
+#[inline(never)]
+fn analyze_diff_coupling(circuit: &Circuit, board: &PcbBoard) -> Vec<DiffCouplingReport> {
+    let mut pairs: Vec<(String, Vec<(usize, f64)>)> = Vec::new();
+    for (ni, net) in circuit.nets.iter().enumerate() {
+        if let NetClass::DiffPair { pair, gap_mm, .. } = &net.class {
+            if let Some((_, list)) = pairs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(pair)) {
+                list.push((ni, *gap_mm));
+            } else {
+                pairs.push((pair.clone(), vec![(ni, *gap_mm)]));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (pair_name, members) in pairs {
+        if members.len() < 2 {
+            continue;
+        }
+        let (np, target_gap) = members[0];
+        let (nn, _) = members[1];
+        let segs_p: Vec<&crate::pcb::TraceSegment> = board.traces.iter().filter(|t| t.net_idx == np && t.length() > 1e-4).collect();
+        let segs_n: Vec<&crate::pcb::TraceSegment> = board.traces.iter().filter(|t| t.net_idx == nn && t.length() > 1e-4).collect();
+        if segs_p.is_empty() || segs_n.is_empty() {
+            continue;
+        }
+
+        let tight_lim = (3.0 * target_gap).max(target_gap + 0.40);
+        let mut total_len = 0.0_f64;
+        let mut coupled_len = 0.0_f64;
+        let mut gap_sum = 0.0_f64;
+        let mut gap_w = 0.0_f64;
+        let mut cur_unc = 0.0_f64;
+        let mut max_unc = 0.0_f64;
+        let mut prev_end: Option<(f64, f64, CopperLayer)> = None;
+
+        for seg in &segs_p {
+            let connected = prev_end.is_some_and(|(px, py, pl)| pl == seg.layer && (px - seg.x0).hypot(py - seg.y0) < 0.20);
+            if !connected {
+                cur_unc = 0.0;
+            }
+            let len = seg.length();
+            let steps = ((len / 0.25).ceil() as usize).clamp(1, 200);
+            let ds = len / (steps as f64);
+            for k in 0..steps {
+                let f = (k as f64 + 0.5) / (steps as f64);
+                let mx = seg.x0 + f * (seg.x1 - seg.x0);
+                let my = seg.y0 + f * (seg.y1 - seg.y0);
+                let pt = crate::math::Point::new(mx, my);
+                let mut min_edge_gap = f64::INFINITY;
+                for on in &segs_n {
+                    if on.layer != seg.layer {
+                        continue;
+                    }
+                    let d = crate::math::point_to_segment_dist(
+                        pt,
+                        crate::math::Point::new(on.x0, on.y0),
+                        crate::math::Point::new(on.x1, on.y1),
+                    );
+                    let edge_g = (d - 0.5 * (seg.width + on.width)).max(0.0);
+                    min_edge_gap = min_edge_gap.min(edge_g);
+                }
+                total_len += ds;
+                if min_edge_gap <= tight_lim {
+                    coupled_len += ds;
+                    gap_sum += min_edge_gap * ds;
+                    gap_w += ds;
+                    cur_unc = 0.0;
+                } else {
+                    cur_unc += ds;
+                    max_unc = max_unc.max(cur_unc);
+                }
+            }
+            prev_end = Some((seg.x1, seg.y1, seg.layer));
+        }
+        if total_len < 1e-4 {
+            continue;
+        }
+        let coupled_pct = (coupled_len / total_len) * 100.0;
+        let avg_gap = if gap_w > 1e-6 { gap_sum / gap_w } else { 0.0 };
+        let exceeds = coupled_pct < 70.0 || max_unc > 5.0;
+        out.push(DiffCouplingReport {
+            pair_name,
+            net_p: circuit.nets[np].name.clone(),
+            net_n: circuit.nets[nn].name.clone(),
+            target_gap_mm: target_gap,
+            coupled_length_mm: coupled_len,
+            total_length_mm: total_len,
+            coupled_pct,
+            max_uncoupled_mm: max_unc,
+            avg_gap_mm: avg_gap,
+            exceeds_limit: exceeds,
+        });
+    }
+    out
 }
 
 /// Liang-Barsky segment-to-rect clipping returning `(t_enter, t_exit)` in `[0, 1]` if intersecting.

@@ -2084,6 +2084,43 @@ impl Parser {
                         max_i2t,
                     });
                 }
+                "power_quality" | "pq" => {
+                    // power_quality [source(V_IN)] [freq=50] [min_pf=0.85] [max_thd=20]
+                    let mut source_name = String::new();
+                    let mut freq_hz = 50.0_f64;
+                    let mut min_pf = 0.85_f64;
+                    let mut max_thd_pct = 20.0_f64;
+                    if matches!(self.peek().kind, TokKind::LParen)
+                        && let Some(s) = self.parse_first_name_parens()?
+                    {
+                        source_name = s;
+                    }
+                    loop {
+                        if let Some((k, v)) = self.try_kv_eng()? {
+                            match k.as_str() {
+                                "freq" | "f" => freq_hz = v.max(0.1),
+                                "min_pf" | "pf" => min_pf = v.clamp(0.0, 1.0),
+                                "max_thd" | "thd" => max_thd_pct = v.clamp(0.1, 500.0),
+                                _ => {}
+                            }
+                        } else if self.eat_kw("source|src|input|in|supply") {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                source_name = s;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if source_name.is_empty() {
+                        return Err(err_at(line, col, "power_quality requires source(V_SRC)"));
+                    }
+                    sim.analyses.push(AnalysisSpec::PowerQuality {
+                        source_name,
+                        freq_hz,
+                        min_pf,
+                        max_thd_pct,
+                    });
+                }
                 "assert" => {
                     let (mode, mline, mcol) = self.expect_atom()?;
                     match mode.to_ascii_lowercase().as_str() {

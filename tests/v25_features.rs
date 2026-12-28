@@ -5153,3 +5153,165 @@ fn test_v2527_inrush_ntc_surge_ratio_json_and_wasm_api() {
     let insp = kirch::wasm_api::inspect_dsl_json(dsl).expect("wasm inspect");
     assert!(insp.contains("\"inrush\""));
 }
+
+#[test]
+fn test_v2528_power_quality_resistive_rl_45deg_and_diode_rectifier_thd_sim_pf() {
+    // 1. Pure resistive AC load: PF = 1.000 (< 0.5% err), THD_I < 1.0%, 0 SIM-PF
+    let res_dsl = r#"
+        board "Resistive AC PQ" { size: 40mm x 26mm }
+        parts {
+            R1: res_1206 = 10
+        }
+        nets {
+            VIN { R1.1 }
+            GND { R1.2 } @pour
+        }
+        sim {
+            supply VIN = sin(offset=0, amp=10V, freq=50)
+            op
+            tran 0s..40ms step 0.2ms probe(VIN)
+            power_quality source(V_VIN) freq=50 min_pf=0.85 max_thd=20
+        }
+    "#;
+    let c_res = parse_kirch(res_dsl).expect("parse res pq");
+    let sim_res = run_all_simulations(&c_res).expect("sim res pq");
+    let pq_r = &sim_res.power_quality[0];
+    assert!((pq_r.power_factor - 1.0).abs() < 0.005, "expected PF=1.000, got {:.4}", pq_r.power_factor);
+    assert!(pq_r.thd_i_pct < 1.0, "expected THD_I < 1%, got {:.2}%", pq_r.thd_i_pct);
+    assert!(pq_r.meets_spec);
+    assert!(!audit_pdn_impedance(&sim_res).iter().any(|d| d.code == "SIM-PF"));
+
+    // 2. Pure RL lagging AC load with phi = 45° (R=10, L=R/(2*pi*50)=31.831mH): PF = cos(45°) = 0.7071 (< 1.5% err)
+    let rl_dsl = r#"
+        board "RL 45deg PQ" { size: 40mm x 26mm }
+        parts {
+            R1: res_1206 = 10
+            L1: ind_1210 = 31.831mH
+        }
+        nets {
+            VIN { R1.1 }
+            MID { R1.2, L1.1 }
+            GND { L1.2 } @pour
+        }
+        sim {
+            supply VIN = sin(offset=0, amp=10V, freq=50)
+            op
+            tran 0s..120ms step 0.2ms probe(MID)
+            power_quality source(V_VIN) freq=50 min_pf=0.85 max_thd=20
+        }
+    "#;
+    let c_rl = parse_kirch(rl_dsl).expect("parse rl pq");
+    let sim_rl = run_all_simulations(&c_rl).expect("sim rl pq");
+    let pq_rl = &sim_rl.power_quality[0];
+    let exact_pf = std::f64::consts::FRAC_1_SQRT_2;
+    assert!(
+        ((pq_rl.power_factor - exact_pf) / exact_pf).abs() < 0.015,
+        "RL 45deg PF={:.4} vs exact {:.4}",
+        pq_rl.power_factor,
+        exact_pf
+    );
+    assert!(pq_rl.thd_i_pct < 1.0 && !pq_rl.meets_spec);
+    assert!(
+        audit_pdn_impedance(&sim_rl).iter().any(|d| d.code == "SIM-PF"),
+        "expected SIM-PF warning on PF=0.707 < 0.85"
+    );
+
+    // 3. Nonlinear diode rectifier + cap filter: high current THD (> 25%) & low true PF -> triggers SIM-PF + JSON/WASM
+    let rect_dsl = r#"
+        board "Rectifier Harmonics PQ" { size: 44mm x 28mm }
+        parts {
+            RS: res_1206 = 1
+            D1: diode_sod123
+            C1: cap_0805 = 220uF
+            RL: res_1206 = 100
+        }
+        nets {
+            VIN  { RS.1 }
+            N1   { RS.2, D1.A }
+            VOUT { D1.K, C1.1, RL.1 }
+            GND  { C1.2, RL.2 } @pour
+        }
+        sim {
+            supply VIN = sin(offset=0, amp=15V, freq=50)
+            op
+            tran 0s..120ms step 0.2ms uic probe(VOUT)
+            power_quality source(V_VIN) freq=50 min_pf=0.85 max_thd=20
+        }
+    "#;
+    let c_rect = parse_kirch(rect_dsl).expect("parse rect pq");
+    let sim_rect = run_all_simulations(&c_rect).expect("sim rect pq");
+    let pq_rect = &sim_rect.power_quality[0];
+    assert!(
+        pq_rect.thd_i_pct > 25.0 && pq_rect.power_factor < 0.80 && !pq_rect.meets_spec,
+        "expected rectifier THD_I > 25% & PF < 0.80, got THD_I={:.1}%, PF={:.3}",
+        pq_rect.thd_i_pct,
+        pq_rect.power_factor
+    );
+    assert!(audit_pdn_impedance(&sim_rect).iter().any(|d| d.code == "SIM-PF"));
+
+    let wasm_sim = compile_and_simulate_json(rect_dsl).expect("wasm pq json");
+    let wj = Json::parse(&wasm_sim).expect("parse wasm pq json");
+    assert!(matches!(
+        wj.get("simulation").and_then(|s| s.get("power_quality")),
+        Some(Json::Array(a)) if a.len() == 1
+    ));
+    assert!(kirch::wasm_api::inspect_dsl_json(rect_dsl).expect("inspect pq").contains("\"power_quality\""));
+}
+
+#[test]
+fn test_v2528_diff_pair_tight_coupling_and_uncoupled_detour_si_diff() {
+    let dsl = r#"
+        board "Diff Coupling Audit" {
+            size: 60mm x 40mm
+            layers: 2
+        }
+        parts {
+            R1: res_0603 = 50 @ (12mm, 18mm, 0deg)
+            R2: res_0603 = 50 @ (12mm, 22mm, 0deg)
+            R3: res_0603 = 50 @ (46mm, 18mm, 0deg)
+            R4: res_0603 = 50 @ (46mm, 22mm, 0deg)
+        }
+        nets {
+            DP  { R1.2, R3.1 } @diff_pair(pair=USB, width=0.25mm, gap=0.20mm)
+            DN  { R2.2, R4.1 } @diff_pair(pair=USB, width=0.25mm, gap=0.20mm)
+            GND { R1.1, R2.1, R3.2, R4.2 } @pour
+        }
+    "#;
+    let c = parse_kirch(dsl).expect("parse diff coupling");
+    let dp_idx = c.nets.iter().position(|n| n.name == "DP").expect("DP");
+    let dn_idx = c.nets.iter().position(|n| n.name == "DN").expect("DN");
+
+    // 1. Tightly coupled parallel diff pair (w=0.25mm, center-to-center 0.45mm => edge gap 0.20mm) -> >95% coupled, 0 SI-DIFF
+    let mut b_tight = auto_place_pcb(&c, 0);
+    b_tight.traces.push(TraceSegment { net_idx: dp_idx, layer: CopperLayer::FCu, x0: 14.0, y0: 20.00, x1: 44.0, y1: 20.00, width: 0.25 });
+    b_tight.traces.push(TraceSegment { net_idx: dn_idx, layer: CopperLayer::FCu, x0: 14.0, y0: 20.45, x1: 44.0, y1: 20.45, width: 0.25 });
+    let ev_tight = evaluate_hardware(&c, &mut b_tight, false);
+    let dc_t = ev_tight.si.diff_coupling.iter().find(|d| d.pair_name == "USB").expect("USB coupling");
+    assert!(
+        dc_t.coupled_pct > 95.0 && dc_t.max_uncoupled_mm < 0.5 && (dc_t.avg_gap_mm - 0.20).abs() < 0.02 && !dc_t.exceeds_limit,
+        "expected tight coupling: {dc_t:?}"
+    );
+    assert!(!ev_tight.si_diags.iter().any(|d| d.code == "SI-DIFF"));
+
+    // 2. Wide uncoupled separation detour in the middle (14mm span separated by 3.0mm) -> triggers SI-DIFF
+    let mut b_sep = auto_place_pcb(&c, 0);
+    b_sep.traces.push(TraceSegment { net_idx: dp_idx, layer: CopperLayer::FCu, x0: 14.0, y0: 20.00, x1: 44.0, y1: 20.00, width: 0.25 });
+    b_sep.traces.push(TraceSegment { net_idx: dn_idx, layer: CopperLayer::FCu, x0: 14.0, y0: 20.45, x1: 22.0, y1: 20.45, width: 0.25 });
+    b_sep.traces.push(TraceSegment { net_idx: dn_idx, layer: CopperLayer::FCu, x0: 22.0, y0: 20.45, x1: 22.0, y1: 24.00, width: 0.25 });
+    b_sep.traces.push(TraceSegment { net_idx: dn_idx, layer: CopperLayer::FCu, x0: 22.0, y0: 24.00, x1: 36.0, y1: 24.00, width: 0.25 });
+    b_sep.traces.push(TraceSegment { net_idx: dn_idx, layer: CopperLayer::FCu, x0: 36.0, y0: 24.00, x1: 36.0, y1: 20.45, width: 0.25 });
+    b_sep.traces.push(TraceSegment { net_idx: dn_idx, layer: CopperLayer::FCu, x0: 36.0, y0: 20.45, x1: 44.0, y1: 20.45, width: 0.25 });
+    let ev_sep = evaluate_hardware(&c, &mut b_sep, false);
+    let dc_s = ev_sep.si.diff_coupling.iter().find(|d| d.pair_name == "USB").expect("USB separated coupling");
+    assert!(
+        dc_s.coupled_pct < 65.0 && dc_s.max_uncoupled_mm > 10.0 && dc_s.exceeds_limit,
+        "expected uncoupled detour failure: {dc_s:?}"
+    );
+    assert!(
+        ev_sep.si_diags.iter().any(|d| d.code == "SI-DIFF"),
+        "expected SI-DIFF warning, got {:?}",
+        ev_sep.si_diags
+    );
+    let si_j = kirch::pipeline::si_to_json(&ev_sep.si);
+    assert!(matches!(si_j.get("diff_coupling"), Some(Json::Array(a)) if a.len() == 1));
+}

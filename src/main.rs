@@ -161,6 +161,9 @@ fn append_sim_summary(s: &mut String, rep: &kirch::spice::SimReport) {
     for r in &rep.inrush {
         let _ = writeln!(s, "SPICE Inrush ({}): Ipk={:.3}A Iss={:.3}A I2t={:.5}A2s Q={:.3}mC [{}]", r.source_name, r.i_peak_a, r.i_steady_a, r.i2t_a2s, r.charge_c * 1e3, if r.meets_spec { "PASS" } else { "OVER" });
     }
+    for q in &rep.power_quality {
+        let _ = writeln!(s, "SPICE PQ ({} @ {:.0}Hz): PF={:.3} THD_I={:.1}% P={:.2}W S={:.2}VA [{}]", q.source_name, q.freq_hz, q.power_factor, q.thd_i_pct, q.real_power_w, q.apparent_power_va, if q.meets_spec { "PASS" } else { "FAIL" });
+    }
     for a in &rep.assertions {
         let _ = writeln!(s, "Assert [{}]: {} (actual={:.4})", if a.passed { "PASS" } else { "FAIL" }, a.description, a.actual);
     }
@@ -425,6 +428,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                 | kirch::circuit::AnalysisSpec::Efficiency { .. }
                 | kirch::circuit::AnalysisSpec::Eye { .. }
                 | kirch::circuit::AnalysisSpec::Inrush { .. }
+                | kirch::circuit::AnalysisSpec::PowerQuality { .. }
         )
     }) && let Ok(sim_r) = run_all_simulations(&circuit)
     {

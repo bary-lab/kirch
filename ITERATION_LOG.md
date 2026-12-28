@@ -538,3 +538,13 @@
 - **定向 `__TEXT` 跨页减重手术 (`src/main.rs`, `src/math.rs`, `src/check.rs`, `src/export.rs`, `src/dsl.rs`, `src/spice.rs`, `src/spice_tran.rs`, `src/kicad_sch.rs`, `src/diff.rs`)**：
   - 拆解 `kirch::run`（`39.9 KB`）为独立 `#[inline(never)]` 子命令并合并单缓冲格式化输出，同时彻底移除 `BTreeMap<usize, f64>`、`BTreeMap<String, String>`（`StrMap`）与 `BTreeMap<String, usize>`（`StrIdxMap`）三组内部单态化，将 `__TEXT` 总段净减 **`-13.5 KB`** 压穿 `917.5 KB` 页界，`release-lite` 逆向回落 **`-16.3 KB` 至 `962.1 KB`**（低于 `v2.5.24`/`v2.5.25` 体积！）。
 - **验证状态**：**120/120** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,184 B (962.1 KB <= 963 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.28` — SPICE 交流功率因数与谐波畸变审计 (`power_quality` / `SIM-PF`) + 高速差分对紧耦合与非耦合段审计 (`SI-DIFF`)
+- **SPICE 交流功率质量与电流谐波畸变审计 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/check.rs`, `src/pipeline.rs`, `src/export.rs`, `src/wasm_api.rs`, `src/main.rs`)**：
+  - `sim { ... }` 新增 `power_quality source(V_IN) freq=50 [min_pf=0.85] [max_thd=20]`，在瞬态末周期 $T=1/f$ 上执行 128 点等距重采样与无泄漏整数次 DFT，精确计算 $V_{\text{rms}}, I_{\text{rms}}, P, S, Q$、真实功率因数 $\text{PF}=|P|/S$、位移因数与 2–9 次电流总谐波畸变率 `thd_i_pct`，输出 `simulation.power_quality` JSON 与 `wasm_api`，超限触发 **`SIM-PF`**。
+  - **黄金解析验证**：纯阻负载 $\text{PF}=1.000$（误差 `< 0.5%`）、`THD_I < 1%`、0 告警；45° RL 滞后负载（$R=10\,\Omega, L=31.831\,\text{mH}$ @ 50 Hz）$\text{PF}=0.7071$（误差 `< 1.5%`）并触发 `SIM-PF`；二极管整流电容滤波负载精准检出 `THD_I > 25%` 与低功率因数。
+- **高速差分对紧耦合度与非耦合段审计 (`src/si.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - `analyze_diff_coupling` 沿每个 `@diff_pair` 正负同层走线以 `0.25 mm` 细步长采样边缘间距，统计紧耦合占比 `coupled_pct`、平均耦合间距与最大连续非耦合分离段长度 `max_uncoupled_mm`，输出 `signal_integrity.diff_coupling` JSON，在 `coupled_pct < 70%` 或 `max_uncoupled_mm > 5.0 mm` 时触发 **`SI-DIFF`**（紧耦合平行对 `> 95%` 零误报，14 mm 分离绕道精准拦截）。
+- **验证状态**：**122/122** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,232 B (962.1 KB, 仅增 +48 B)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

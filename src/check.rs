@@ -1132,6 +1132,14 @@ pub fn evaluate_hardware(
             ));
         }
     }
+    for dc in &si.diff_coupling {
+        if dc.exceeds_limit {
+            push_diag(&mut si_diags, "SI-DIFF", Severity::Warning, format!(
+                "Diff pair '{}' ({}/{}) tight-coupling {:.1}% (<70%) or uncoupled run {:.2}mm (>5.0mm, target gap {:.2}mm) — keep traces closely coupled",
+                dc.pair_name, dc.net_p, dc.net_n, dc.coupled_pct, dc.max_uncoupled_mm, dc.target_gap_mm
+            ));
+        }
+    }
 
     // IPC-7525 solder-paste stencil aperture Area Ratio DFM audit (0.12mm stencil, 5% shrink, AR >= 0.66)
     let st_audit = crate::dfm::compute_stencil_audit(circuit);
@@ -1621,6 +1629,14 @@ pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
                 crate::math::format_eng(inr.t_peak_s, "s"),
                 inr.i2t_a2s,
                 inr.charge_c * 1e3
+            ));
+        }
+    }
+    for pq in &sim.power_quality {
+        if !pq.meets_spec {
+            push_diag(&mut diags, "SIM-PF", Severity::Warning, format!(
+                "AC power quality on '{}' @ {:.1}Hz out of spec: PF={:.3} (min {:.2}), THD_I={:.1}% (max {:.1}%), P={:.2}W, S={:.2}VA — add PFC or reactive compensation",
+                pq.source_name, pq.freq_hz, pq.power_factor, pq.min_pf, pq.thd_i_pct, pq.max_thd_pct, pq.real_power_w, pq.apparent_power_va
             ));
         }
     }

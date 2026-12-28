@@ -637,6 +637,23 @@ pub struct InrushResult {
     pub meets_spec: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct PowerQualityResult {
+    pub source_name: String,
+    pub freq_hz: f64,
+    pub v_rms: f64,
+    pub i_rms: f64,
+    pub real_power_w: f64,
+    pub apparent_power_va: f64,
+    pub reactive_power_var: f64,
+    pub power_factor: f64,
+    pub displacement_pf: f64,
+    pub thd_i_pct: f64,
+    pub min_pf: f64,
+    pub max_thd_pct: f64,
+    pub meets_spec: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -658,6 +675,7 @@ pub struct SimReport {
     pub efficiency: Vec<EfficiencyResult>,
     pub eye: Vec<EyeDiagramResult>,
     pub inrush: Vec<InrushResult>,
+    pub power_quality: Vec<PowerQualityResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -2408,6 +2426,140 @@ fn run_inrush_analysis(
     })
 }
 
+/// AC steady-state power quality (`Vrms, Irms, P, S, Q, PF, displacement PF, THD_I`) over the final cycle `T = 1/f`.
+#[inline(never)]
+fn run_power_quality_analysis(
+    netlist: &SpiceNetlist,
+    tran: Option<&TransientResult>,
+    source_name: &str,
+    freq_hz: f64,
+    min_pf: f64,
+    max_thd_pct: f64,
+) -> Result<PowerQualityResult, String> {
+    let alt_src = format!("V_{source_name}");
+    let (src_name, n_pos, n_neg, src_br) = netlist
+        .elements
+        .iter()
+        .find_map(|e| match e {
+            SpiceElem::VSource { name, n_pos, n_neg, branch, .. }
+                if name.eq_ignore_ascii_case(source_name) || name.eq_ignore_ascii_case(&alt_src) =>
+            {
+                Some((name.clone(), *n_pos, *n_neg, *branch))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| format!("power_quality references unknown VSource '{source_name}'"))?;
+
+    let tr = tran.ok_or_else(|| "power_quality requires a transient (tran) analysis".to_string())?;
+    let col = netlist.num_nodes + src_br;
+    if tr.state_dim <= col || tr.time_s.len() < 4 || tr.states_flat.len() != tr.time_s.len() * tr.state_dim {
+        return Err("power_quality requires transient state samples".to_string());
+    }
+
+    let d = tr.state_dim;
+    let n_tr = tr.time_s.len();
+    let t_end = tr.time_s[n_tr - 1];
+    let period = (1.0 / freq_hz.max(0.1)).min((t_end - tr.time_s[0]).max(1e-12));
+    let t_start = t_end - period;
+
+    // Resample exactly 1 full period onto N = 128 uniform grid points -> zero spectral leakage DFT
+    const N: usize = 128;
+    let mut vs = [0.0_f64; N];
+    let mut is = [0.0_f64; N];
+    let mut ti = 0usize;
+    let vi_at = |idx: usize| -> (f64, f64) {
+        let row = &tr.states_flat[idx * d..(idx + 1) * d];
+        (node_v(row, n_pos) - node_v(row, n_neg), -row[col])
+    };
+    for k in 0..N {
+        let tq = t_start + (k as f64 / N as f64) * period;
+        while ti + 1 < n_tr && tr.time_s[ti + 1] < tq {
+            ti += 1;
+        }
+        let (v, i) = if ti + 1 >= n_tr {
+            vi_at(n_tr - 1)
+        } else {
+            let (v0, i0) = vi_at(ti);
+            let (v1, i1) = vi_at(ti + 1);
+            let dt = (tr.time_s[ti + 1] - tr.time_s[ti]).max(1e-24);
+            let f = ((tq - tr.time_s[ti]) / dt).clamp(0.0, 1.0);
+            (v0 + f * (v1 - v0), i0 + f * (i1 - i0))
+        };
+        vs[k] = v;
+        is[k] = i;
+    }
+
+    let inv_n = 1.0 / (N as f64);
+    let mut sum_v2 = 0.0_f64;
+    let mut sum_i2 = 0.0_f64;
+    let mut sum_vi = 0.0_f64;
+    for k in 0..N {
+        sum_v2 += vs[k] * vs[k];
+        sum_i2 += is[k] * is[k];
+        sum_vi += vs[k] * is[k];
+    }
+    let v_rms = (sum_v2 * inv_n).sqrt();
+    let i_rms = (sum_i2 * inv_n).sqrt();
+    let real_power_w = sum_vi * inv_n;
+    let apparent_power_va = v_rms * i_rms;
+    let reactive_power_var = (apparent_power_va * apparent_power_va - real_power_w * real_power_w)
+        .max(0.0)
+        .sqrt();
+    let power_factor = if apparent_power_va > 1e-12 {
+        (real_power_w.abs() / apparent_power_va).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    // Exact integer-bin DFT for fundamental (h=1) & harmonics h=2..=9
+    let tau = 2.0 * std::f64::consts::PI;
+    let dft_bin = |arr: &[f64; N], h: usize| -> (f64, f64) {
+        let mut c = 0.0_f64;
+        let mut s = 0.0_f64;
+        for (k, &x) in arr.iter().enumerate() {
+            let ang = tau * (h as f64) * (k as f64) * inv_n;
+            c += x * ang.cos();
+            s += x * ang.sin();
+        }
+        (2.0 * inv_n * c, 2.0 * inv_n * s)
+    };
+    let (vc1, vs1) = dft_bin(&vs, 1);
+    let (ic1, is1) = dft_bin(&is, 1);
+    let i1_mag = ic1.hypot(is1);
+    let mut harm_sq = 0.0_f64;
+    for h in 2..=9 {
+        let (hc, hs) = dft_bin(&is, h);
+        harm_sq += hc * hc + hs * hs;
+    }
+    let thd_i_pct = if i1_mag > 1e-12 {
+        (harm_sq.sqrt() / i1_mag) * 100.0
+    } else {
+        0.0
+    };
+    let dpf = {
+        let phi_v = vs1.atan2(vc1);
+        let phi_i = is1.atan2(ic1);
+        (phi_v - phi_i).cos().abs().clamp(0.0, 1.0)
+    };
+    let meets_spec = power_factor >= min_pf && thd_i_pct <= max_thd_pct;
+
+    Ok(PowerQualityResult {
+        source_name: src_name,
+        freq_hz,
+        v_rms,
+        i_rms,
+        real_power_w,
+        apparent_power_va,
+        reactive_power_var,
+        power_factor,
+        displacement_pf: dpf,
+        thd_i_pct,
+        min_pf,
+        max_thd_pct,
+        meets_spec,
+    })
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stamp_vcvs_mna(
@@ -3003,7 +3155,12 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 probes,
             } => {
                 let need_states = circuit.sim.analyses.iter().any(|a| {
-                    matches!(a, AnalysisSpec::Efficiency { .. } | AnalysisSpec::Inrush { .. })
+                    matches!(
+                        a,
+                        AnalysisSpec::Efficiency { .. }
+                            | AnalysisSpec::Inrush { .. }
+                            | AnalysisSpec::PowerQuality { .. }
+                    )
                 }) || circuit
                     .sim
                     .assertions
@@ -3262,6 +3419,22 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     *max_i2t,
                 )?;
                 report.inrush.push(inr);
+            }
+            AnalysisSpec::PowerQuality {
+                source_name,
+                freq_hz,
+                min_pf,
+                max_thd_pct,
+            } => {
+                let pq = run_power_quality_analysis(
+                    &netlist,
+                    report.transients.first(),
+                    source_name,
+                    *freq_hz,
+                    *min_pf,
+                    *max_thd_pct,
+                )?;
+                report.power_quality.push(pq);
             }
         }
     }

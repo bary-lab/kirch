@@ -1616,6 +1616,9 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
             AnalysisSpec::Inrush { source_name, max_i_a, .. } => {
                 let _ = writeln!(s, "* inrush source={source_name} max_i={max_i_a:.3}A");
             }
+            AnalysisSpec::PowerQuality { source_name, freq_hz, min_pf, max_thd_pct } => {
+                let _ = writeln!(s, "* power_quality source={source_name} freq={freq_hz:.1}Hz min_pf={min_pf:.2} max_thd={max_thd_pct:.1}%");
+            }
         }
     }
 

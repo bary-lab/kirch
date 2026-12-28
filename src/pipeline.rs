@@ -556,6 +556,25 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         })
         .collect();
 
+    let diff_coupling: Vec<Json> = si
+        .diff_coupling
+        .iter()
+        .map(|d| {
+            Json::obj(vec![
+                ("pair", Json::str_val(&d.pair_name)),
+                ("net_p", Json::str_val(&d.net_p)),
+                ("net_n", Json::str_val(&d.net_n)),
+                ("target_gap_mm", j_r3(d.target_gap_mm)),
+                ("coupled_length_mm", j_r2(d.coupled_length_mm)),
+                ("total_length_mm", j_r2(d.total_length_mm)),
+                ("coupled_pct", j_r2(d.coupled_pct)),
+                ("max_uncoupled_mm", j_r2(d.max_uncoupled_mm)),
+                ("avg_gap_mm", j_r3(d.avg_gap_mm)),
+                ("exceeds_limit", Json::Bool(d.exceeds_limit)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("stackup", stackup),
         ("controlled_nets", Json::Array(nets)),
@@ -567,6 +586,7 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         ("bus_skew", Json::Array(bus_skew)),
         ("stubs", Json::Array(stubs)),
         ("return_path", Json::Array(return_path)),
+        ("diff_coupling", Json::Array(diff_coupling)),
     ])
 }
 
@@ -1056,6 +1076,28 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let pq_json: Vec<Json> = sim
+        .power_quality
+        .iter()
+        .map(|q| {
+            Json::obj(vec![
+                ("source", Json::str_val(&q.source_name)),
+                ("freq_hz", j_r2(q.freq_hz)),
+                ("v_rms", j_r4(q.v_rms)),
+                ("i_rms", j_r4(q.i_rms)),
+                ("real_power_w", j_r4(q.real_power_w)),
+                ("apparent_power_va", j_r4(q.apparent_power_va)),
+                ("reactive_power_var", j_r4(q.reactive_power_var)),
+                ("power_factor", j_r4(q.power_factor)),
+                ("displacement_pf", j_r4(q.displacement_pf)),
+                ("thd_i_pct", j_r2(q.thd_i_pct)),
+                ("min_pf", j_r3(q.min_pf)),
+                ("max_thd_pct", j_r2(q.max_thd_pct)),
+                ("meets_spec", Json::Bool(q.meets_spec)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -1075,6 +1117,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("efficiency", Json::Array(eff_json)),
         ("eye", Json::Array(eye_json)),
         ("inrush", Json::Array(inrush_json)),
+        ("power_quality", Json::Array(pq_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }

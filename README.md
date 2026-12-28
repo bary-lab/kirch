@@ -26,12 +26,12 @@
 
 Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 962 KB Rust binary** with **zero external crates, compiler-enforced `#![forbid(unsafe_code)]`, zero production `.unwrap()/.expect()`, a browser-ready `wasm32` public API (`wasm_api`), and zero runtime dependencies**:
 
-| **Capability** | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.27)** |
+| **Capability** | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.28)** |
 | :--- | :--- | :--- | :--- |
 | **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **962 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, Browser `wasm_api`** |
 | **Circuit DSL & Mech** | GUI / verbose netlists | Python / TSX boilerplate | **Parameterized `subckt` + 44 parts + `@bottom` SMT + `corner_radius` / `mounting_hole` / `cutout` / `thermal_vias`** |
-| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA + `.OP`/`.SENS`/`.TF` + `efficiency` (`SIM-EFF`) + `inrush` ($I_{\text{peak}}, I^2t, Q$, `SIM-INRUSH`) + PRBS `eye` (`SI-EYE` + `eye_diagram.png`) + `tline` + Smith Chart + Group Delay + Rollett $K$ + MC $C_{pk}$** |
-| **High-Speed SI & Thermal** | Manual / external tools | External handoff or partial | **2D Thermal PDE + `thermal_vias` + `SI-STUB` ($\lambda/4$ Stubs) + `SI-RET` (Split-Plane Return Path) + `DFM-CU` + Cutout `DRC-HV` + Fab CAM** |
+| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA + `.OP`/`.SENS`/`.TF` + `efficiency`/`inrush`/`power_quality` (`PF`/`THD_I`, `SIM-PF`) + PRBS `eye` (`eye_diagram.png`) + `tline` + Smith Chart + Group Delay + Rollett $K$ + MC $C_{pk}$** |
+| **High-Speed SI & Thermal** | Manual / external tools | External handoff or partial | **2D Thermal PDE + `thermal_vias` + `SI-STUB` ($\lambda/4$ Stubs) + `SI-RET` (Split-Plane) + `SI-DIFF` (Diff Coupling) + `DFM-CU` + Cutout `DRC-HV` + Fab CAM** |
 | **Visual & 3D Interop** | GUI screenshots / STEP | Browser / headless Chrome | **6-View Sync: Gerber / KiCad / DXF / 2D PNG / 3D `.glb` / HTML5 Viewer (Top/Bottom Flip)** |
 | **AI Closed Loop** | Manual | Partial | **`kirch inspect` + `kirch bom` DFM/Cost/Mass/CoG/ICT/Stencil + `eval --autofix` + `kirch diff` + 5-tool MCP** |
 | **Manufacturing Output** | KiCad / Gerber | Via KiCad or custom | **V-Score Panelizer (`F/B.Paste`, `B.SilkS`) + `fab_gerber.zip` + Full Gerber/Excellon/IPC-D-356/BOM/CPL/KiCad/GLB** |
