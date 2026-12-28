@@ -83,6 +83,14 @@ impl MountingHole {
     }
 }
 
+/// Multi-net high-speed bus length-matching group (`length_match SPI (CLK, MOSI, MISO) tol=1.5mm`).
+#[derive(Debug, Clone)]
+pub struct LengthMatchGroup {
+    pub name: String,
+    pub nets: Vec<String>,
+    pub tol_mm: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct BoardSpec {
     pub name: String,
@@ -104,6 +112,7 @@ pub struct BoardSpec {
     pub corner_radius_mm: f64,
     pub mounting_holes: Vec<MountingHole>,
     pub keepouts: Vec<KeepoutZone>,
+    pub length_match_groups: Vec<LengthMatchGroup>,
     pub rules: DesignRules,
 }
 
@@ -145,6 +154,7 @@ impl Default for BoardSpec {
             corner_radius_mm: 0.0,
             mounting_holes: Vec::new(),
             keepouts: Vec::new(),
+            length_match_groups: Vec::new(),
             rules: DesignRules::default(),
         }
     }
@@ -542,11 +552,35 @@ pub struct TLineSpec {
     pub td_s: f64,
 }
 
+/// Linear dependent controlled source (`vcvs E1 (OUT, GND, INP, INN) gain=100` or `vccs G1 ... gm=10m`).
+#[derive(Debug, Clone)]
+pub struct ControlledSourceSpec {
+    pub name: String,
+    pub is_vcvs: bool,
+    pub out_pos: String,
+    pub out_neg: String,
+    pub ctrl_pos: String,
+    pub ctrl_neg: String,
+    pub gain: f64,
+}
+
+/// Post-route physical trace back-annotation SI audit (`tline_net(NET) [max_overshoot=15] [rs=15] [rl=1M] [rise=0.25ns]`).
+#[derive(Debug, Clone)]
+pub struct TLineNetAuditSpec {
+    pub net_name: String,
+    pub max_overshoot_pct: f64,
+    pub r_source_ohm: f64,
+    pub r_load_ohm: f64,
+    pub rise_s: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimSpec {
     pub sources: Vec<SourceSpec>,
     pub couplings: Vec<CouplingSpec>,
     pub tlines: Vec<TLineSpec>,
+    pub controlled_sources: Vec<ControlledSourceSpec>,
+    pub tline_nets: Vec<TLineNetAuditSpec>,
     pub analyses: Vec<AnalysisSpec>,
     pub assertions: Vec<SimAssertion>,
 }

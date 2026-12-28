@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::circuit::{
-    AnalysisSpec, BoardSpec, Circuit, CouplingSpec, DesignRules, KeepoutZone, MaskColor,
-    MountingHole, Net, NetClass, PartInstance, PinRef, SimAssertion, SimSpec, SourceKind,
-    SourceSpec, TLineSpec, Waveform,
+    AnalysisSpec, BoardSpec, Circuit, ControlledSourceSpec, CouplingSpec, DesignRules, KeepoutZone,
+    LengthMatchGroup, MaskColor, MountingHole, Net, NetClass, PartInstance, PinRef, SimAssertion,
+    SimSpec, SourceKind, SourceSpec, TLineNetAuditSpec, TLineSpec, Waveform,
 };
 use crate::kicad_mod::load_kicad_mod;
 use crate::library::lookup_component;
@@ -686,6 +686,32 @@ impl Parser {
                         rect: Rect::new(x0, y0, x1, y1),
                     });
                 }
+                "length_match" | "bus_match" => {
+                    if matches!(self.peek().kind, TokKind::Colon) {
+                        self.bump();
+                    }
+                    let (grp_name, _, _) = self.expect_atom()?;
+                    let nets = self.parse_name_list_parens()?;
+                    if nets.len() < 2 {
+                        return Err(format!(
+                            "line {line}:{col}: length_match '{grp_name}' requires at least 2 nets"
+                        ));
+                    }
+                    let mut tol_mm = 1.5_f64;
+                    while let Some((k, v)) = self.try_kv_eng()? {
+                        if matches!(k.as_str(), "tol" | "tolerance" | "max_skew" | "skew") {
+                            tol_mm = v.max(0.05);
+                        }
+                        if matches!(self.peek().kind, TokKind::Comma) {
+                            self.bump();
+                        }
+                    }
+                    board.length_match_groups.push(LengthMatchGroup {
+                        name: grp_name,
+                        nets,
+                        tol_mm,
+                    });
+                }
                 other => {
                     return Err(format!("line {line}:{col}: unknown board property '{other}'"));
                 }
@@ -1255,6 +1281,71 @@ impl Parser {
                         port2_neg: p2n,
                         z0_ohm,
                         td_s,
+                    });
+                }
+                "vcvs" | "vccs" => {
+                    let is_vcvs = kw.eq_ignore_ascii_case("vcvs");
+                    let (name, _, _) = self.expect_atom()?;
+                    let nodes = self.parse_name_list_parens()?;
+                    let (op, on, cp, cn) = match nodes.len() {
+                        2 => (nodes[0].clone(), "GND".to_string(), nodes[1].clone(), "GND".to_string()),
+                        4 => (nodes[0].clone(), nodes[1].clone(), nodes[2].clone(), nodes[3].clone()),
+                        other => {
+                            return Err(format!(
+                                "line {line}:{col}: {kw} '{name}' expects 2 or 4 nodes, got {other}"
+                            ));
+                        }
+                    };
+                    let mut gain = if is_vcvs { 1.0_f64 } else { 1e-3_f64 };
+                    if let Some((_, v)) = self.try_kv_eng()? {
+                        gain = v;
+                    } else if matches!(self.peek().kind, TokKind::Ident(_)) {
+                        // Allow bare numeric value e.g. `vcvs E1 (OUT, GND, INP, INN) 100`
+                        if let Ok(v) = self.expect_eng() {
+                            gain = v;
+                        }
+                    }
+                    sim.controlled_sources.push(ControlledSourceSpec {
+                        name,
+                        is_vcvs,
+                        out_pos: op,
+                        out_neg: on,
+                        ctrl_pos: cp,
+                        ctrl_neg: cn,
+                        gain,
+                    });
+                }
+                "tline_net" | "post_route_si" => {
+                    let net_name = if matches!(self.peek().kind, TokKind::LParen) {
+                        self.parse_first_name_parens()?
+                            .ok_or_else(|| format!("line {line}:{col}: tline_net requires a net name"))?
+                    } else {
+                        self.expect_atom()?.0
+                    };
+                    let mut max_overshoot_pct = 15.0_f64;
+                    let mut r_source_ohm = 15.0_f64;
+                    let mut r_load_ohm = 1e6_f64;
+                    let mut rise_s = 0.25e-9_f64;
+                    while let Some((k, v)) = self.try_kv_eng()? {
+                        match k.as_str() {
+                            "max_overshoot" | "overshoot" | "max_os" => {
+                                max_overshoot_pct = if v <= 1.0 && v > 0.0 { v * 100.0 } else { v }.max(0.5);
+                            }
+                            "rs" | "r_source" | "r_drv" => r_source_ohm = v.max(0.1),
+                            "rl" | "r_load" => r_load_ohm = v.max(1.0),
+                            "rise" | "tr" | "t_rise" => rise_s = v.max(1e-12),
+                            _ => {}
+                        }
+                        if matches!(self.peek().kind, TokKind::Comma) {
+                            self.bump();
+                        }
+                    }
+                    sim.tline_nets.push(TLineNetAuditSpec {
+                        net_name,
+                        max_overshoot_pct,
+                        r_source_ohm,
+                        r_load_ohm,
+                        rise_s,
                     });
                 }
                 "op" => {

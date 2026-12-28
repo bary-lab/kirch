@@ -653,6 +653,26 @@ fn solve_tran_step(
                 SpiceElem::ISource { n_pos, n_neg, waveform, .. } => {
                     stamp_rhs(&mut b, *n_pos, *n_neg, waveform.eval_at(t_next));
                 }
+                SpiceElem::Vcvs { n_op, n_on, n_cp, n_cn, gain, branch, .. } => {
+                    let row = netlist.num_nodes + *branch;
+                    if *n_op > 0 {
+                        a[(*n_op - 1) * dim + row] += 1.0;
+                        a[row * dim + (*n_op - 1)] += 1.0;
+                    }
+                    if *n_on > 0 {
+                        a[(*n_on - 1) * dim + row] -= 1.0;
+                        a[row * dim + (*n_on - 1)] -= 1.0;
+                    }
+                    if *n_cp > 0 {
+                        a[row * dim + (*n_cp - 1)] -= *gain;
+                    }
+                    if *n_cn > 0 {
+                        a[row * dim + (*n_cn - 1)] += *gain;
+                    }
+                }
+                SpiceElem::Vccs { n_op, n_on, n_cp, n_cn, gm, .. } => {
+                    stamp_vccs(&mut a, dim, *n_op, *n_on, *n_cp, *n_cn, *gm);
+                }
                 SpiceElem::Diode { n_a, n_k, is, n_id, vz, .. } => {
                     let vd_raw = node_v(&x, *n_a) - node_v(&x, *n_k);
                     let nvt = *n_id * VT;
@@ -996,6 +1016,71 @@ pub fn compute_transient_fft(
         sinad_db,
         enob_bits,
     })
+}
+
+/// Run a compact Bergeron transient step-response simulation of a single post-route transmission line
+/// (`R_source -> TLine(Z0, td) -> R_load`) and return exact peak overshoot percentage (`%`).
+pub(crate) fn simulate_tline_step_overshoot(
+    z0_ohm: f64,
+    td_s: f64,
+    r_source_ohm: f64,
+    r_load_ohm: f64,
+    rise_s: f64,
+) -> f64 {
+    if td_s < 1e-13 || z0_ohm < 1.0 {
+        return 0.0;
+    }
+    let mut net_to_node = BTreeMap::new();
+    net_to_node.insert("GND".to_string(), 0);
+    net_to_node.insert("VS".to_string(), 1);
+    net_to_node.insert("TX".to_string(), 2);
+    net_to_node.insert("OUT".to_string(), 3);
+    let nl = SpiceNetlist {
+        num_nodes: 3,
+        num_branches: 1,
+        net_to_node,
+        node_names: vec!["GND".into(), "VS".into(), "TX".into(), "OUT".into()],
+        temp_c: 26.85,
+        elements: vec![
+            SpiceElem::VSource {
+                name: "V_STEP".into(),
+                n_pos: 1,
+                n_neg: 0,
+                waveform: crate::circuit::Waveform::Step {
+                    v1: 0.0,
+                    v2: 1.0,
+                    t_step_s: 0.0,
+                    rise_s: rise_s.max(1e-12),
+                },
+                branch: 0,
+            },
+            SpiceElem::Resistor { name: "RS".into(), part_idx: None, n1: 1, n2: 2, r: r_source_ohm.max(0.1) },
+            SpiceElem::TLine { name: "T_POST".into(), n1p: 2, n1n: 0, n2p: 3, n2n: 0, z0: z0_ohm, td: td_s },
+            SpiceElem::Resistor { name: "RL".into(), part_idx: None, n1: 3, n2: 0, r: r_load_ohm.max(1.0) },
+        ],
+    };
+    let mut x = vec![0.0_f64; nl.dim()];
+    let mut state = TranState::from_initial(&nl, &x);
+    let t_stop = (6.0 * td_s).max(4.0 * rise_s);
+    let h = (td_s / 12.0).min(rise_s / 6.0).clamp(t_stop / 400.0, t_stop / 40.0);
+    let mut t = 0.0_f64;
+    let mut v_max = 0.0_f64;
+    while t < t_stop {
+        let t_next = (t + h).min(t_stop);
+        let dt = (t_next - t).max(1e-15);
+        if let Ok((x_next, _)) = solve_tran_step(&nl, &x, &state, t_next, dt, false) {
+            state.update_after_step(&nl, &x_next, t_next, dt, false);
+            x = x_next;
+            v_max = v_max.max(node_v(&x, 3));
+        }
+        t = t_next;
+    }
+    let v_final = r_load_ohm / (r_source_ohm + r_load_ohm);
+    if v_final > 1e-6 && v_max > v_final {
+        ((v_max - v_final) / v_final) * 100.0
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]

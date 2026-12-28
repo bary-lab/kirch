@@ -302,6 +302,39 @@ pub struct IrDropReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct PostRouteSiReport {
+    pub net_name: String,
+    pub length_mm: f64,
+    pub z0_ohm: f64,
+    pub td_ps: f64,
+    pub r_source_ohm: f64,
+    pub r_load_ohm: f64,
+    pub overshoot_pct: f64,
+    pub max_overshoot_pct: f64,
+    pub recommended_series_r_ohm: f64,
+    pub exceeds_limit: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BusSkewMember {
+    pub net_name: String,
+    pub length_mm: f64,
+    pub add_length_mm: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BusSkewReport {
+    pub group_name: String,
+    pub tol_mm: f64,
+    pub min_length_mm: f64,
+    pub max_length_mm: f64,
+    pub skew_mm: f64,
+    pub skew_ps: f64,
+    pub exceeds_tol: bool,
+    pub members: Vec<BusSkewMember>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SignalIntegrityReport {
     pub stackup: StackupSummary,
     pub nets: Vec<NetImpedanceReport>,
@@ -309,6 +342,8 @@ pub struct SignalIntegrityReport {
     pub ampacity: Vec<TraceAmpacityReport>,
     pub crosstalk: Vec<CrosstalkPairReport>,
     pub ir_drop: Vec<IrDropReport>,
+    pub post_route_si: Vec<PostRouteSiReport>,
+    pub bus_skew: Vec<BusSkewReport>,
 }
 
 /// Copper trace DC resistance (`Ohms`) with temperature coefficient (`rho_20C = 1.724e-8 Ohm*m`, `alpha = 0.00393 /K`).
@@ -492,6 +527,98 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
 
     let crosstalk = analyze_parallel_crosstalk(circuit, board, h);
 
+    // Post-route physical trace SI back-annotation (`tline_net`) using Bergeron transient simulation
+    let mut post_route_si = Vec::new();
+    for spec in &circuit.sim.tline_nets {
+        let Some((ni, net)) = circuit.find_net(&spec.net_name) else {
+            continue;
+        };
+        let len = net_len[ni];
+        let mostly_inner = bspec.layers >= 4 && len > 0.0 && (net_inner_len[ni] / len) > 0.5;
+        let width = board
+            .traces
+            .iter()
+            .find(|tr| tr.net_idx == ni)
+            .map(|tr| tr.width)
+            .unwrap_or_else(|| net.trace_width(&bspec.rules));
+        let res = if mostly_inner {
+            stripline_z0(width, b, t, er)
+        } else {
+            microstrip_z0(width, h, t, er)
+        };
+        let td_ps = len * res.delay_ps_per_mm;
+        let overshoot_pct = if len > 0.05 {
+            crate::spice_tran::simulate_tline_step_overshoot(
+                res.z0_ohm,
+                td_ps * 1e-12,
+                spec.r_source_ohm,
+                spec.r_load_ohm,
+                spec.rise_s,
+            )
+        } else {
+            0.0
+        };
+        let rec_r = (res.z0_ohm - spec.r_source_ohm).max(0.0);
+        post_route_si.push(PostRouteSiReport {
+            net_name: net.name.clone(),
+            length_mm: len,
+            z0_ohm: res.z0_ohm,
+            td_ps,
+            r_source_ohm: spec.r_source_ohm,
+            r_load_ohm: spec.r_load_ohm,
+            overshoot_pct,
+            max_overshoot_pct: spec.max_overshoot_pct,
+            recommended_series_r_ohm: rec_r,
+            exceeds_limit: overshoot_pct > spec.max_overshoot_pct + 1e-4,
+        });
+    }
+
+    // Multi-net high-speed bus length-matching & skew audit (`length_match`)
+    let default_delay = microstrip_z0(bspec.rules.trace_mm, h, t, er).delay_ps_per_mm;
+    let mut bus_skew = Vec::new();
+    for grp in &bspec.length_match_groups {
+        let mut raw_members: Vec<(String, f64, f64)> = Vec::new();
+        for name in &grp.nets {
+            if let Some((ni, net)) = circuit.find_net(name) {
+                let len = net_len[ni];
+                let mostly_inner = bspec.layers >= 4 && len > 0.0 && (net_inner_len[ni] / len) > 0.5;
+                let w = net.trace_width(&bspec.rules);
+                let d_ps_mm = if mostly_inner {
+                    stripline_z0(w, b, t, er).delay_ps_per_mm
+                } else {
+                    microstrip_z0(w, h, t, er).delay_ps_per_mm
+                };
+                raw_members.push((net.name.clone(), len, d_ps_mm));
+            }
+        }
+        if raw_members.len() < 2 {
+            continue;
+        }
+        let min_len = raw_members.iter().map(|m| m.1).fold(f64::INFINITY, f64::min);
+        let max_len = raw_members.iter().map(|m| m.1).fold(0.0_f64, f64::max);
+        let skew_mm = (max_len - min_len).max(0.0);
+        let avg_delay = raw_members.iter().map(|m| m.2).sum::<f64>() / raw_members.len() as f64;
+        let delay_pm = if avg_delay > 0.0 { avg_delay } else { default_delay };
+        let members = raw_members
+            .into_iter()
+            .map(|(net_name, length_mm, _)| BusSkewMember {
+                net_name,
+                length_mm,
+                add_length_mm: (max_len - length_mm).max(0.0),
+            })
+            .collect();
+        bus_skew.push(BusSkewReport {
+            group_name: grp.name.clone(),
+            tol_mm: grp.tol_mm,
+            min_length_mm: min_len,
+            max_length_mm: max_len,
+            skew_mm,
+            skew_ps: skew_mm * delay_pm,
+            exceeds_tol: skew_mm > grp.tol_mm + 1e-4,
+            members,
+        });
+    }
+
     SignalIntegrityReport {
         stackup,
         nets: net_reports,
@@ -499,6 +626,8 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
         ampacity: Vec::new(),
         crosstalk,
         ir_drop: Vec::new(),
+        post_route_si,
+        bus_skew,
     }
 }
 

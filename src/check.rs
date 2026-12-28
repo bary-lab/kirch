@@ -1078,6 +1078,29 @@ pub fn evaluate_hardware(
                 ));
         }
     }
+    for pr in &si.post_route_si {
+        if pr.exceeds_limit {
+            push_diag(&mut si_diags, "SI-RING", Severity::Warning, format!(
+                "Post-route SI ringing on '{}' (L={:.2}mm, Z0={:.1}Ω, Td={:.1}ps): overshoot {:.1}% > {:.1}% — add ~{:.0}Ω series source termination",
+                pr.net_name, pr.length_mm, pr.z0_ohm, pr.td_ps, pr.overshoot_pct, pr.max_overshoot_pct, pr.recommended_series_r_ohm
+            ));
+        }
+    }
+    for bs in &si.bus_skew {
+        if bs.exceeds_tol {
+            let worst = bs
+                .members
+                .iter()
+                .max_by(|a, b| a.add_length_mm.partial_cmp(&b.add_length_mm).unwrap_or(std::cmp::Ordering::Equal));
+            let hint = worst
+                .map(|m| format!("; shortest '{}' needs +{:.2}mm", m.net_name, m.add_length_mm))
+                .unwrap_or_default();
+            push_diag(&mut si_diags, "SI-SKEW", Severity::Warning, format!(
+                "Bus length-match skew in '{}' ({:.2}mm / {:.1}ps > tol {:.2}mm){hint}",
+                bs.group_name, bs.skew_mm, bs.skew_ps, bs.tol_mm
+            ));
+        }
+    }
 
     // IPC-7525 solder-paste stencil aperture Area Ratio DFM audit (0.12mm stencil, 5% shrink, AR >= 0.66)
     let st_audit = crate::dfm::compute_stencil_audit(circuit);

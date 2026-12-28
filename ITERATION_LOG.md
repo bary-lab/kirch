@@ -423,3 +423,15 @@
 - **`release-lite` 体积无损回落瘦身 (`src/math.rs`, `src/main.rs`, `src/library.rs`, `src/dsl.rs`, `src/pipeline.rs`, `src/export.rs`, `src/json.rs`)**：
   - 消除全库最后 4 处 Unicode `.to_lowercase()`/`.to_uppercase()`（保留 `Ω`/`ω`/`µ`/`μ` 精确解析）剥离标准库 Unicode 大小写折叠表；将 `library.rs` 12 组多引脚封装表重构为无 `__DATA_CONST` 指针重定位的紧凑静态表；抽离 `dsl.rs` 键值/范围解析器、`pipeline.rs` 统一 JSON 舍入与路径助手、`export.rs` 倒角多边形循环与 `json.rs` 零分配数字格式化，将 `release-lite` 反降 **`-16.5 KB`** 回落至 **`985,968 B`（`962.9 KB <= 968 KB`）**！
 - **验证状态**：**97/97** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,968 B (962.9 KB <= 968 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.18` — 突破 101 测试里程碑：SPICE 受控源 (`vcvs`/`vccs`) + 布线后 SI 反标 (`tline_net`/`SI-RING`) + 多线总线等长 (`length_match`/`SI-SKEW`)
+- **SPICE 线性受控源 (`vcvs` `E` / `vccs` `G`，`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/spice_tran.rs`, `src/export.rs`)**：
+  - `.kirch` `sim { ... }` 新增 `vcvs E1 (OUT, [GND,] INP[, INN]) gain=100` 与 `vccs G1 (OUT, [GND,] INP[, INN]) gm=10m`（兼容 2 节点/4 节点语法），在 DC、AC 与 Transient MNA 求解器中精确写入支路/跨导印记，并导出标准 SPICE3 `E`/`G` 卡片至 `.cir`。
+  - **解析验证**：反相/同相反馈放大器（$A=10^5$）DC/AC 误差 `< 0.01%`；跨导级 $V_{\text{out}}=-g_m R_L V_{\text{in}}$ DC/AC 误差 `< 0.01%`、级联瞬态正弦 `Vpp` 误差 `< 1%`；三极点 `vcvs` 闭环环路精准匹配 $f_{180}=\sqrt{3}f_p$、$\text{GM}=-21.94\text{ dB}$、$\text{PM}=-52.66^\circ$ 并与 `SIM-STAB` 精确联动。
+- **布线后物理走线传输线 SI 反标 (`tline_net` / `SI-RING`，`src/si.rs`, `src/spice_tran.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - 支持 `tline_net(NET) [max_overshoot=15] [rs=15] [rl=1M] [rise=0.25ns]`，自动从真实布线拓扑提取长度 $L$、微带/带状线 $Z_0$ 与传播延时 $T_d$，通过内置 Bergeron 瞬态求解器 (`simulate_tline_step_overshoot`) 仿真反射过冲，输出 `signal_integrity.post_route_si` JSON 并在超标时触发 **`SI-RING`** 给出串联源端端接阻值建议。
+- **多线高速总线组等长匹配与偏斜审计 (`length_match` / `SI-SKEW`，`src/circuit.rs`, `src/dsl.rs`, `src/router.rs`, `src/si.rs`, `src/check.rs`, `src/pipeline.rs`)**：
+  - `board { ... }` 新增 `length_match SPI (CLK, MOSI, MISO) tol=1.5mm`；将 `router.rs` 蛇形绕线器泛化为 `meander_net_towards_target`，同步服务 `@diff_pair` 与多线总线组（保持 0 DRC）；在 `si.rs` 计算组内 `min`/`max`/`skew_mm`/`skew_ps` 与每线需补长 `add_length_mm`，超限时触发 **`SI-SKEW`** 并输出 `signal_integrity.bus_skew` JSON。
+- **验证状态**：**101/101** 全部测试通过（正式迈过 100+ 里程碑）+ 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,002,576 B (979.1 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

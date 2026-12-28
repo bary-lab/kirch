@@ -651,8 +651,109 @@ fn is_meander_seg_safe(
     true
 }
 
-/// True serpentine / trombone length-matching for `@diff` / `@diff_pair` nets:
-/// inserts DRC-verified 45°-chamfered trombone meanders on the shorter net to reduce intra-pair skew.
+/// Insert DRC-verified 45°-chamfered trombone meanders on `short_net` until within `tol_mm` of `target_len`.
+fn meander_net_towards_target(
+    circuit: &Circuit,
+    board: &mut PcbBoard,
+    short_net: usize,
+    target_len: f64,
+    tol_mm: f64,
+) {
+    let clr = circuit.board.rules.clearance_mm;
+    for _pass in 0..8 {
+        let cur_len: f64 = board
+            .traces
+            .iter()
+            .filter(|t| t.net_idx == short_net)
+            .map(TraceSegment::length)
+            .sum();
+        let skew = target_len - cur_len;
+        if skew <= tol_mm {
+            break;
+        }
+        let mut candidates: Vec<(usize, f64)> = board
+            .traces
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.net_idx == short_net && t.length() >= 1.8)
+            .map(|(idx, t)| (idx, t.length()))
+            .collect();
+        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+
+        let mut applied = false;
+        for (seg_idx, seg_len) in candidates {
+            let seg = board.traces[seg_idx].clone();
+            let ux = (seg.x1 - seg.x0) / seg_len;
+            let uy = (seg.y1 - seg.y0) / seg_len;
+            if ux.abs() > 0.05 && uy.abs() > 0.05 {
+                continue;
+            }
+            let nx = -uy;
+            let ny = ux;
+            let min_span = (seg.width + clr + 0.30).max(0.85);
+            if seg_len < min_span + 0.9 {
+                continue;
+            }
+            let span = (seg_len * 0.48).clamp(min_span, min_span.max(2.2));
+            let margin_start = (seg_len - span) * 0.5;
+            let max_amp = (skew * 0.5).clamp(0.35, 2.4);
+
+            'try_meander: for &side in &[1.0_f64, -1.0_f64] {
+                for &frac in &[1.0_f64, 0.75, 0.5, 0.35] {
+                    let amp = max_amp * frac;
+                    if amp < 0.25 {
+                        continue;
+                    }
+                    let ch = (amp * 0.35).min(span * 0.25).min(0.35);
+                    let p0 = Point::new(seg.x0, seg.y0);
+                    let p1 = Point::new(seg.x1, seg.y1);
+                    let a = Point::new(p0.x + ux * margin_start, p0.y + uy * margin_start);
+                    let b = Point::new(a.x + ux * ch + nx * side * ch, a.y + uy * ch + ny * side * ch);
+                    let c = Point::new(a.x + ux * ch + nx * side * amp, a.y + uy * ch + ny * side * amp);
+                    let d = Point::new(a.x + ux * (span - ch) + nx * side * amp, a.y + uy * (span - ch) + ny * side * amp);
+                    let e = Point::new(a.x + ux * (span - ch) + nx * side * ch, a.y + uy * (span - ch) + ny * side * ch);
+                    let f = Point::new(a.x + ux * span, a.y + uy * span);
+
+                    let pts = [p0, a, b, c, d, e, f, p1];
+                    if (span - 2.0 * ch).abs() < seg.width + clr + 0.04 {
+                        continue;
+                    }
+                    let all_safe = pts.windows(2).all(|w| {
+                        w[0].dist(w[1]) < 1e-4
+                            || is_meander_seg_safe(circuit, board, seg.net_idx, seg.layer, seg.width, w[0], w[1], seg_idx)
+                    });
+                    if all_safe {
+                        let new_segs: Vec<TraceSegment> = pts
+                            .windows(2)
+                            .filter(|w| w[0].dist(w[1]) >= 1e-4)
+                            .map(|w| TraceSegment {
+                                net_idx: seg.net_idx,
+                                layer: seg.layer,
+                                x0: w[0].x,
+                                y0: w[0].y,
+                                x1: w[1].x,
+                                y1: w[1].y,
+                                width: seg.width,
+                            })
+                            .collect();
+                        board.traces.splice(seg_idx..=seg_idx, new_segs);
+                        applied = true;
+                        break 'try_meander;
+                    }
+                }
+            }
+            if applied {
+                break;
+            }
+        }
+        if !applied {
+            break;
+        }
+    }
+}
+
+/// True serpentine / trombone length-matching for `@diff_pair` nets and `length_match` bus groups:
+/// inserts DRC-verified 45°-chamfered trombone meanders on shorter nets to reduce skew.
 fn match_diff_pair_lengths(circuit: &Circuit, board: &mut PcbBoard) {
     let mut pairs: HashMap<String, Vec<usize>> = HashMap::new();
     for (ni, net) in circuit.nets.iter().enumerate() {
@@ -660,127 +761,36 @@ fn match_diff_pair_lengths(circuit: &Circuit, board: &mut PcbBoard) {
             pairs.entry(pair.clone()).or_default().push(ni);
         }
     }
-
-    let clr = circuit.board.rules.clearance_mm;
-
     for (_pair_name, members) in pairs {
         if members.len() < 2 {
             continue;
         }
-        let n0 = members[0];
-        let n1 = members[1];
+        let (n0, n1) = (members[0], members[1]);
+        let l0: f64 = board.traces.iter().filter(|t| t.net_idx == n0).map(TraceSegment::length).sum();
+        let l1: f64 = board.traces.iter().filter(|t| t.net_idx == n1).map(TraceSegment::length).sum();
+        if l0 < l1 {
+            meander_net_towards_target(circuit, board, n0, l1, 0.25);
+        } else {
+            meander_net_towards_target(circuit, board, n1, l0, 0.25);
+        }
+    }
 
-        for _pass in 0..8 {
-            let l0: f64 = board.traces.iter().filter(|t| t.net_idx == n0).map(TraceSegment::length).sum();
-            let l1: f64 = board.traces.iter().filter(|t| t.net_idx == n1).map(TraceSegment::length).sum();
-            let skew = (l0 - l1).abs();
-            if skew < 0.25 {
-                break;
-            }
-            let short_net = if l0 < l1 { n0 } else { n1 };
-
-            // Collect candidate straight segments on the shorter net, longest first
-            let mut candidates: Vec<(usize, f64)> = board
-                .traces
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.net_idx == short_net && t.length() >= 1.8)
-                .map(|(idx, t)| (idx, t.length()))
-                .collect();
-            candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-
-            let mut applied = false;
-            for (seg_idx, seg_len) in candidates {
-                let seg = board.traces[seg_idx].clone();
-                let ux = (seg.x1 - seg.x0) / seg_len;
-                let uy = (seg.y1 - seg.y0) / seg_len;
-                // Prefer axis-aligned segments for crisp serpentine trombones
-                if ux.abs() > 0.05 && uy.abs() > 0.05 {
-                    continue;
-                }
-                let nx = -uy;
-                let ny = ux;
-                let min_span = (seg.width + clr + 0.30).max(0.85);
-                if seg_len < min_span + 0.9 {
-                    continue;
-                }
-                let span = (seg_len * 0.48).clamp(min_span, min_span.max(2.2));
-                let margin_start = (seg_len - span) * 0.5;
-                let max_amp = (skew * 0.5).clamp(0.35, 2.4);
-
-                // Try decreasing amplitudes on both normal sides (+n and -n)
-                'try_meander: for &side in &[1.0_f64, -1.0_f64] {
-                    for &frac in &[1.0_f64, 0.75, 0.5, 0.35] {
-                        let amp = max_amp * frac;
-                        if amp < 0.25 {
-                            continue;
-                        }
-                        // Build 45°-chamfered trombone: p_a -> p_b -> p_c -> p_d -> p_e -> p_f
-                        let ch = (amp * 0.35).min(span * 0.25).min(0.35);
-                        let p0 = Point::new(seg.x0, seg.y0);
-                        let p1 = Point::new(seg.x1, seg.y1);
-                        let a = Point::new(p0.x + ux * margin_start, p0.y + uy * margin_start);
-                        let b = Point::new(a.x + ux * ch + nx * side * ch, a.y + uy * ch + ny * side * ch);
-                        let c = Point::new(a.x + ux * ch + nx * side * amp, a.y + uy * ch + ny * side * amp);
-                        let d = Point::new(a.x + ux * (span - ch) + nx * side * amp, a.y + uy * (span - ch) + ny * side * amp);
-                        let e = Point::new(a.x + ux * (span - ch) + nx * side * ch, a.y + uy * (span - ch) + ny * side * ch);
-                        let f = Point::new(a.x + ux * span, a.y + uy * span);
-
-                        let pts = [p0, a, b, c, d, e, f, p1];
-                        // Ensure internal parallel legs maintain self-clearance
-                        let leg_gap = (span - 2.0 * ch).abs();
-                        if leg_gap < seg.width + clr + 0.04 {
-                            continue;
-                        }
-
-                        // Verify every new segment is strictly DRC-safe
-                        let mut all_safe = true;
-                        for w in pts.windows(2) {
-                            if w[0].dist(w[1]) < 1e-4 {
-                                continue;
-                            }
-                            if !is_meander_seg_safe(
-                                circuit,
-                                board,
-                                seg.net_idx,
-                                seg.layer,
-                                seg.width,
-                                w[0],
-                                w[1],
-                                seg_idx,
-                            ) {
-                                all_safe = false;
-                                break;
-                            }
-                        }
-
-                        if all_safe {
-                            let new_segs: Vec<TraceSegment> = pts
-                                .windows(2)
-                                .filter(|w| w[0].dist(w[1]) >= 1e-4)
-                                .map(|w| TraceSegment {
-                                    net_idx: seg.net_idx,
-                                    layer: seg.layer,
-                                    x0: w[0].x,
-                                    y0: w[0].y,
-                                    x1: w[1].x,
-                                    y1: w[1].y,
-                                    width: seg.width,
-                                })
-                                .collect();
-                            board.traces.splice(seg_idx..=seg_idx, new_segs);
-                            applied = true;
-                            break 'try_meander;
-                        }
-                    }
-                }
-                if applied {
-                    break;
-                }
-            }
-            if !applied {
-                break;
-            }
+    // Multi-net bus length matching groups (`length_match SPI (CLK, MOSI, MISO) tol=1.5mm`)
+    for grp in &circuit.board.length_match_groups {
+        let idxs: Vec<usize> = grp
+            .nets
+            .iter()
+            .filter_map(|name| circuit.find_net(name).map(|(ni, _)| ni))
+            .collect();
+        if idxs.len() < 2 {
+            continue;
+        }
+        let max_len = idxs
+            .iter()
+            .map(|&ni| board.traces.iter().filter(|t| t.net_idx == ni).map(TraceSegment::length).sum::<f64>())
+            .fold(0.0_f64, f64::max);
+        for &ni in &idxs {
+            meander_net_towards_target(circuit, board, ni, max_len, grp.tol_mm.min(0.4));
         }
     }
 }

@@ -1354,6 +1354,21 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
         );
     }
 
+    // Linear controlled sources (`E` VCVS / `G` VCCS)
+    for cs in &circuit.sim.controlled_sources {
+        let op = spice_net_lookup(circuit, &cs.out_pos);
+        let on = spice_net_lookup(circuit, &cs.out_neg);
+        let cp = spice_net_lookup(circuit, &cs.ctrl_pos);
+        let cn = spice_net_lookup(circuit, &cs.ctrl_neg);
+        let pfx = if cs.is_vcvs { 'E' } else { 'G' };
+        let _ = writeln!(
+            s,
+            "{} {op} {on} {cp} {cn} {}",
+            spice_card_name(pfx, &cs.name),
+            fmt_spice_num(cs.gain)
+        );
+    }
+
     // Independent voltage & current sources
     let mut first_vsrc: Option<String> = None;
     for src in &circuit.sim.sources {

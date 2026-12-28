@@ -264,6 +264,26 @@ fn assemble_ac_system(
                 c_stamp_vccs(&mut a, dim, *n1p, *n1n, *n2p, *n2n, y12);
                 c_stamp_vccs(&mut a, dim, *n2p, *n2n, *n1p, *n1n, y12);
             }
+            SpiceElem::Vcvs { n_op, n_on, n_cp, n_cn, gain, branch, .. } => {
+                let row = netlist.num_nodes + *branch;
+                if *n_op > 0 {
+                    a[(*n_op - 1) * dim + row] += Complex64::ONE;
+                    a[row * dim + (*n_op - 1)] += Complex64::ONE;
+                }
+                if *n_on > 0 {
+                    a[(*n_on - 1) * dim + row] -= Complex64::ONE;
+                    a[row * dim + (*n_on - 1)] -= Complex64::ONE;
+                }
+                if *n_cp > 0 {
+                    a[row * dim + (*n_cp - 1)] -= Complex64::new(*gain, 0.0);
+                }
+                if *n_cn > 0 {
+                    a[row * dim + (*n_cn - 1)] += Complex64::new(*gain, 0.0);
+                }
+            }
+            SpiceElem::Vccs { n_op, n_on, n_cp, n_cn, gm, .. } => {
+                c_stamp_vccs(&mut a, dim, *n_op, *n_on, *n_cp, *n_cn, Complex64::new(*gm, 0.0));
+            }
         }
     }
 

@@ -210,6 +210,25 @@ pub(crate) enum SpiceElem {
         z0: f64,
         td: f64,
     },
+    /// Linear Voltage-Controlled Voltage Source (`V(n_op) - V(n_on) = gain * (V(n_cp) - V(n_cn))`).
+    Vcvs {
+        name: String,
+        n_op: usize,
+        n_on: usize,
+        n_cp: usize,
+        n_cn: usize,
+        gain: f64,
+        branch: usize,
+    },
+    /// Linear Voltage-Controlled Current Source (`I(n_op -> n_on) = gm * (V(n_cp) - V(n_cn))`).
+    Vccs {
+        name: String,
+        n_op: usize,
+        n_on: usize,
+        n_cp: usize,
+        n_cn: usize,
+        gm: f64,
+    },
 }
 
 /// Real per-component electrical power and thermal estimation computed from DC OP.
@@ -908,6 +927,7 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
     }
 
     // Resolve lossless 2-port transmission lines (`tline T1 (IN, OUT) z0=50 td=2ns`)
+    net_to_node.entry("GND".to_string()).or_insert(0);
     for tl in &circuit.sim.tlines {
         let lookup = |net: &str| -> Result<usize, String> {
             net_to_node
@@ -924,6 +944,44 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
             z0: tl.z0_ohm.max(1.0),
             td: tl.td_s.max(1e-12),
         });
+    }
+
+    // Resolve linear controlled sources (`vcvs` E / `vccs` G)
+    for cs in &circuit.sim.controlled_sources {
+        let lookup = |net: &str| -> Result<usize, String> {
+            net_to_node
+                .get(&net.to_ascii_uppercase())
+                .copied()
+                .ok_or_else(|| format!("controlled source '{}' references unknown net '{net}'", cs.name))
+        };
+        let (n_op, n_on, n_cp, n_cn) = (
+            lookup(&cs.out_pos)?,
+            lookup(&cs.out_neg)?,
+            lookup(&cs.ctrl_pos)?,
+            lookup(&cs.ctrl_neg)?,
+        );
+        if cs.is_vcvs {
+            let branch = next_branch;
+            next_branch += 1;
+            elements.push(SpiceElem::Vcvs {
+                name: cs.name.clone(),
+                n_op,
+                n_on,
+                n_cp,
+                n_cn,
+                gain: cs.gain,
+                branch,
+            });
+        } else {
+            elements.push(SpiceElem::Vccs {
+                name: cs.name.clone(),
+                n_op,
+                n_on,
+                n_cp,
+                n_cn,
+                gm: cs.gain,
+            });
+        }
     }
 
     Ok(SpiceNetlist {
@@ -1242,6 +1300,26 @@ fn solve_nr_dc(
                     if n1n != n2n {
                         stamp_g(&mut a, dim, *n1n, *n2n, 1e3);
                     }
+                }
+                SpiceElem::Vcvs { n_op, n_on, n_cp, n_cn, gain, branch, .. } => {
+                    let row = netlist.num_nodes + *branch;
+                    if *n_op > 0 {
+                        a[(*n_op - 1) * dim + row] += 1.0;
+                        a[row * dim + (*n_op - 1)] += 1.0;
+                    }
+                    if *n_on > 0 {
+                        a[(*n_on - 1) * dim + row] -= 1.0;
+                        a[row * dim + (*n_on - 1)] -= 1.0;
+                    }
+                    if *n_cp > 0 {
+                        a[row * dim + (*n_cp - 1)] -= *gain;
+                    }
+                    if *n_cn > 0 {
+                        a[row * dim + (*n_cn - 1)] += *gain;
+                    }
+                }
+                SpiceElem::Vccs { n_op, n_on, n_cp, n_cn, gm, .. } => {
+                    stamp_vccs(&mut a, dim, *n_op, *n_on, *n_cp, *n_cn, *gm);
                 }
                 SpiceElem::VSource { name, n_pos, n_neg, waveform, branch } => {
                     let row = netlist.num_nodes + *branch;

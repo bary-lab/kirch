@@ -432,6 +432,52 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         })
         .collect();
 
+    let post_route_si: Vec<Json> = si
+        .post_route_si
+        .iter()
+        .map(|pr| {
+            Json::obj(vec![
+                ("net", Json::str_val(&pr.net_name)),
+                ("length_mm", j_r2(pr.length_mm)),
+                ("z0_ohm", j_r2(pr.z0_ohm)),
+                ("td_ps", j_r2(pr.td_ps)),
+                ("r_source_ohm", j_r2(pr.r_source_ohm)),
+                ("overshoot_pct", j_r2(pr.overshoot_pct)),
+                ("max_overshoot_pct", j_r2(pr.max_overshoot_pct)),
+                ("recommended_series_r_ohm", j_r2(pr.recommended_series_r_ohm)),
+                ("exceeds_limit", Json::Bool(pr.exceeds_limit)),
+            ])
+        })
+        .collect();
+
+    let bus_skew: Vec<Json> = si
+        .bus_skew
+        .iter()
+        .map(|bs| {
+            let mems: Vec<Json> = bs
+                .members
+                .iter()
+                .map(|m| {
+                    Json::obj(vec![
+                        ("net", Json::str_val(&m.net_name)),
+                        ("length_mm", j_r2(m.length_mm)),
+                        ("add_length_mm", j_r2(m.add_length_mm)),
+                    ])
+                })
+                .collect();
+            Json::obj(vec![
+                ("group", Json::str_val(&bs.group_name)),
+                ("tol_mm", j_r2(bs.tol_mm)),
+                ("min_length_mm", j_r2(bs.min_length_mm)),
+                ("max_length_mm", j_r2(bs.max_length_mm)),
+                ("skew_mm", j_r2(bs.skew_mm)),
+                ("skew_ps", j_r2(bs.skew_ps)),
+                ("exceeds_tol", Json::Bool(bs.exceeds_tol)),
+                ("members", Json::Array(mems)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("stackup", stackup),
         ("controlled_nets", Json::Array(nets)),
@@ -439,6 +485,8 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         ("ampacity", Json::Array(ampacity)),
         ("crosstalk", Json::Array(crosstalk)),
         ("ir_drop", Json::Array(ir_drop)),
+        ("post_route_si", Json::Array(post_route_si)),
+        ("bus_skew", Json::Array(bus_skew)),
     ])
 }
 

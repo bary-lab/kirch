@@ -3271,3 +3271,321 @@ fn test_v2517_html_viewer_rounded_corners_mounting_holes_and_bottom_flip() {
     assert!(html.contains("function flip()") && html.contains("id=\"flp\""), "missing Top/Bottom flip control");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v2518_vcvs_feedback_amplifier_and_vccs_transconductance_exact() {
+    // 1. Inverting feedback amp via VCVS (A=1e5, R1=1k, R2=10k): exact gain = -10 * A / (A + 11) = -9.99890012
+    let inv_dsl = r#"
+        board "VCVS Inverting Amp" { size: 40mm x 24mm }
+        parts {
+            R1: res_0603 = 1k
+            R2: res_0603 = 10k
+        }
+        nets {
+            VIN { R1.1 }
+            INN { R1.2, R2.1 }
+            OUT { R2.2 }
+            GND { } @pour
+        }
+        sim {
+            supply VIN = ac(dc=1V, mag=1V)
+            vcvs E1 (OUT, GND, GND, INN) gain=1e5
+            op
+            ac 10Hz..100kHz pts 30 input(V_VIN) output(OUT)
+        }
+    "#;
+    let c_inv = parse_kirch(inv_dsl).expect("parse vcvs inv");
+    let s_inv = run_all_simulations(&c_inv).expect("sim vcvs inv");
+    let v_out_dc = s_inv.op.as_ref().expect("op").node_voltages["OUT"];
+    let exact_inv = -10.0 * 1e5 / (1e5 + 11.0);
+    assert!(
+        ((v_out_dc - exact_inv) / exact_inv).abs() < 1e-4,
+        "VCVS inv DC err: got {v_out_dc:.6}V vs {exact_inv:.6}V"
+    );
+    let ac_inv = &s_inv.ac[0];
+    let exact_db = 20.0 * exact_inv.abs().log10();
+    assert!(
+        (ac_inv.passband_db - exact_db).abs() < 1e-3,
+        "VCVS inv AC err: got {:.4}dB vs {exact_db:.4}dB",
+        ac_inv.passband_db
+    );
+
+    // 2. Non-inverting feedback amp via VCVS (A=1e5, R1=1k, R2=9k, VIN=0.5V): exact VOUT = 5 * A/(A+10)
+    let noninv_dsl = r#"
+        board "VCVS Non-Inverting Amp" { size: 40mm x 24mm }
+        parts {
+            R1: res_0603 = 1k
+            R2: res_0603 = 9k
+        }
+        nets {
+            INP { }
+            INN { R1.1, R2.1 }
+            OUT { R2.2 }
+            GND { R1.2 } @pour
+        }
+        sim {
+            supply INP = dc(0.5V)
+            vcvs E1 (OUT, GND, INP, INN) gain=1e5
+            op
+        }
+    "#;
+    let c_ni = parse_kirch(noninv_dsl).expect("parse vcvs noninv");
+    let s_ni = run_all_simulations(&c_ni).expect("sim vcvs noninv");
+    let v_ni = s_ni.op.as_ref().expect("op").node_voltages["OUT"];
+    let exact_ni = 5.0 * 1e5 / (1e5 + 10.0);
+    assert!(
+        ((v_ni - exact_ni) / exact_ni).abs() < 1e-4,
+        "VCVS noninv DC err: got {v_ni:.6}V vs {exact_ni:.6}V"
+    );
+
+    // 3. VCCS transconductance stage (gm=10mS, RL=1k -> Vout = -gm*RL*Vin = -10*Vin) in DC, AC, Transient & .cir
+    let vccs_dsl = r#"
+        board "VCCS Gm Stage" { size: 40mm x 24mm }
+        parts {
+            RL: res_0603 = 1k
+        }
+        nets {
+            VIN { }
+            OUT { RL.1 }
+            GND { RL.2 } @pour
+        }
+        sim {
+            supply VIN = ac(dc=0.5V, mag=1V)
+            vccs G1 (OUT, GND, VIN, GND) gm=10m
+            op
+            ac 10Hz..10kHz pts 20 input(V_VIN) output(OUT)
+        }
+    "#;
+    let c_g = parse_kirch(vccs_dsl).expect("parse vccs");
+    let s_g = run_all_simulations(&c_g).expect("sim vccs");
+    let v_g = s_g.op.as_ref().expect("op").node_voltages["OUT"];
+    assert!(((v_g - (-5.0)) / (-5.0)).abs() < 1e-4, "VCCS DC expected -5.000V, got {v_g:.6}V");
+    assert!((s_g.ac[0].passband_db - 20.0).abs() < 1e-3, "VCCS AC expected 20.000dB, got {:.4}dB", s_g.ac[0].passband_db);
+
+    let cir_e = export_spice_cir(inv_dsl).expect("export vcvs .cir");
+    let cir_g = export_spice_cir(vccs_dsl).expect("export vccs .cir");
+    assert!(cir_e.contains("E1 OUT 0 0 INN 1.000000e5"), "missing E1 card:\n{cir_e}");
+    assert!(cir_g.contains("G1 OUT 0 VIN 0 0.01"), "missing G1 card:\n{cir_g}");
+
+    // 4. Transient verification of VCVS + VCCS cascade (Vin=sin(0.2V, 1kHz) -> V(MID)=2*Vin -> V(OUT)=-10*V(MID)=-20*Vin => Vpp=8.0V)
+    let tran_dsl = r#"
+        board "VCVS+VCCS Transient" { size: 40mm x 24mm }
+        parts {
+            RL: res_0603 = 1k
+        }
+        nets {
+            VIN { }
+            MID { }
+            OUT { RL.1 }
+            GND { RL.2 } @pour
+        }
+        sim {
+            supply VIN = sin(offset=0V, amp=0.2V, freq=1kHz)
+            vcvs E1 (MID, VIN) gain=2
+            vccs G1 (OUT, MID) gm=10m
+            tran 0s..2ms step 10us probe(OUT)
+        }
+    "#;
+    let c_tr = parse_kirch(tran_dsl).expect("parse vcvs+vccs tran");
+    let s_tr = run_all_simulations(&c_tr).expect("sim vcvs+vccs tran");
+    let vpp = s_tr.transients[0].stats["OUT"].vpp;
+    assert!(((vpp - 8.0) / 8.0).abs() < 0.01, "VCVS+VCCS tran Vpp expected 8.0V, got {vpp:.4}V");
+}
+
+#[test]
+fn test_v2518_vcvs_closed_loop_stability_sim_stab() {
+    // 3 identical buffered RC poles (R=1k, C=10nF -> fp = 15915.49 Hz):
+    // H(s) = K / (1 + s/wp)^3 -> f180 = sqrt(3)*fp = 27566.4 Hz, |H(f180)| = K/8
+    // K=100 => GM = -21.94 dB, PM = -52.66 deg (UNSTABLE -> SIM-STAB); K=4 => GM = +6.02 dB, PM > 45 deg (STABLE)
+    let make_loop = |gain: f64| {
+        format!(
+            r#"
+            board "VCVS 3-Pole Loop" {{ size: 46mm x 30mm }}
+            parts {{
+                R1: res_0603 = 1k
+                C1: cap_0603 = 10nF
+                R2: res_0603 = 1k
+                C2: cap_0603 = 10nF
+                R3: res_0603 = 1k
+                C3: cap_0603 = 10nF
+            }}
+            nets {{
+                VIN {{ }}
+                N0  {{ R1.1 }}
+                N1  {{ R1.2, C1.1 }}
+                B1  {{ R2.1 }}
+                N2  {{ R2.2, C2.1 }}
+                B2  {{ R3.1 }}
+                OUT {{ R3.2, C3.1 }}
+                GND {{ C1.2, C2.2, C3.2 }} @pour
+            }}
+            sim {{
+                supply VIN = ac(1V)
+                vcvs E0 (N0, VIN) gain={gain}
+                vcvs E1 (B1, N1) gain=1
+                vcvs E2 (B2, N2) gain=1
+                ac 100Hz..1MHz pts 160 input(V_VIN) output(OUT)
+                stability output(OUT) min_pm=45 min_gm=5
+            }}
+        "#
+        )
+    };
+
+    let c_un = parse_kirch(&make_loop(100.0)).expect("parse unstable vcvs loop");
+    let s_un = run_all_simulations(&c_un).expect("sim unstable vcvs loop");
+    let st_un = &s_un.ac[0].stability;
+    let f180 = st_un.phase_180_hz.expect("f180");
+    let gm_db = st_un.gain_margin_db.expect("gm");
+    let pm_deg = st_un.phase_margin_deg.expect("pm");
+    assert!(((f180 - 27_566.44) / 27_566.44).abs() < 0.01, "f180={f180:.1}Hz");
+    assert!((gm_db - (-21.938)).abs() < 0.3, "gm_db={gm_db:.2}dB");
+    assert!((pm_deg - (-52.66)).abs() < 0.6, "pm_deg={pm_deg:.2}deg");
+    let diags_un = audit_ac_stability(&c_un, &s_un);
+    assert!(diags_un.iter().any(|d| d.code == "SIM-STAB"), "expected SIM-STAB: {diags_un:?}");
+
+    let c_ok = parse_kirch(&make_loop(2.0)).expect("parse stable vcvs loop");
+    let s_ok = run_all_simulations(&c_ok).expect("sim stable vcvs loop");
+    let diags_ok = audit_ac_stability(&c_ok, &s_ok);
+    assert!(diags_ok.is_empty(), "expected 0 SIM-STAB on stable K=2 loop: {diags_ok:?}");
+}
+
+#[test]
+fn test_v2518_post_route_tline_net_back_annotation_and_si_ring() {
+    let make_dsl = |rs_ohm: f64| {
+        format!(
+            r#"
+            board "Post-Route SI Board" {{
+                size: 80mm x 26mm
+                layers: 4
+                thickness: 1.6mm
+                prepreg: 0.20mm
+                substrate_er: 4.4
+                rules {{ trace: 0.25mm; clearance: 0.20mm }}
+            }}
+            parts {{
+                R1: res_0603 = 50 @ (8mm, 13mm, 0deg)
+                R2: res_0603 = 1M @ (72mm, 13mm, 0deg)
+            }}
+            nets {{
+                VS     {{ R1.1 }}
+                CLK_HS {{ R1.2, R2.1 }}
+                GND    {{ R2.2 }} @pour
+            }}
+            sim {{
+                supply VS = dc(3.3V)
+                tline_net(CLK_HS) max_overshoot=15 rs={rs_ohm} rl=1M rise=0.15ns
+                op
+            }}
+        "#
+        )
+    };
+
+    // 1. Under-terminated (rs=10Ω driving ~60mm ~56Ω microstrip, Td ~ 340ps > tr=150ps) -> heavy ringing -> SI-RING
+    let dsl_bad = make_dsl(10.0);
+    let c_bad = parse_kirch(&dsl_bad).expect("parse post-route si");
+    let mut b_bad = auto_place_pcb(&c_bad, 0);
+    route_pcb(&c_bad, &mut b_bad, 8);
+    let ev_bad = evaluate_hardware(&c_bad, &mut b_bad, false);
+    assert_eq!(ev_bad.si.post_route_si.len(), 1);
+    let pr = &ev_bad.si.post_route_si[0];
+    assert_eq!(pr.net_name, "CLK_HS");
+    assert!(pr.length_mm > 50.0, "expected routed length > 50mm, got {:.2}mm", pr.length_mm);
+    assert!(pr.z0_ohm > 40.0 && pr.z0_ohm < 85.0, "unexpected z0={:.2}", pr.z0_ohm);
+    assert!(pr.td_ps > 250.0, "unexpected td_ps={:.1}", pr.td_ps);
+    assert!(pr.overshoot_pct > 30.0, "expected ringing > 30%, got {:.1}%", pr.overshoot_pct);
+    assert!(pr.exceeds_limit);
+    assert!(pr.recommended_series_r_ohm > 20.0);
+    assert!(
+        ev_bad.si_diags.iter().any(|d| d.code == "SI-RING"),
+        "expected SI-RING diagnostic, got {:?}",
+        ev_bad.si_diags
+    );
+
+    // Also verify JSON / wasm_api surfaces `post_route_si`
+    let wasm_json = kirch::wasm_api::evaluate_dsl_json(&dsl_bad, false).expect("wasm eval");
+    assert!(wasm_json.contains("\"post_route_si\"") && wasm_json.contains("\"SI-RING\""));
+
+    // 2. Source-matched (rs=56Ω ≈ Z0) -> overshoot < 10%, 0 SI-RING
+    let c_ok = parse_kirch(&make_dsl(pr.z0_ohm)).expect("parse matched post-route si");
+    let mut b_ok = auto_place_pcb(&c_ok, 0);
+    route_pcb(&c_ok, &mut b_ok, 8);
+    let ev_ok = evaluate_hardware(&c_ok, &mut b_ok, false);
+    assert!(
+        ev_ok.si.post_route_si[0].overshoot_pct < 10.0,
+        "matched overshoot should be <10%, got {:.1}%",
+        ev_ok.si.post_route_si[0].overshoot_pct
+    );
+    assert!(!ev_ok.si.post_route_si[0].exceeds_limit);
+    assert!(!ev_ok.si_diags.iter().any(|d| d.code == "SI-RING"));
+}
+
+#[test]
+fn test_v2518_multi_net_bus_length_match_meander_and_si_skew() {
+    let dsl = r#"
+        board "SPI Bus Length Match" {
+            size: 64mm x 36mm
+            layers: 4
+            thickness: 1.6mm
+            prepreg: 0.20mm
+            length_match SPI (CLK, MOSI, MISO) tol=1.5mm
+            rules { trace: 0.25mm; clearance: 0.20mm }
+        }
+        parts {
+            R1: res_0603 = 33 @ (10mm, 10mm, 0deg)
+            R2: res_0603 = 33 @ (10mm, 18mm, 0deg)
+            R3: res_0603 = 33 @ (10mm, 26mm, 0deg)
+            R4: res_0603 = 1k @ (50mm, 10mm, 0deg)
+            R5: res_0603 = 1k @ (44mm, 18mm, 0deg)
+            R6: res_0603 = 1k @ (40mm, 26mm, 0deg)
+        }
+        nets {
+            CLK  { R1.2, R4.1 }
+            MOSI { R2.2, R5.1 }
+            MISO { R3.2, R6.1 }
+            VIN  { R1.1, R2.1, R3.1 }
+            GND  { R4.2, R5.2, R6.2 } @pour
+        }
+        sim { supply VIN = dc(3.3V); op }
+    "#;
+    let c = parse_kirch(dsl).expect("parse bus length match");
+    let mut b_manual = auto_place_pcb(&c, 0);
+    let idx_clk = c.find_net("CLK").expect("CLK").0;
+    let idx_mosi = c.find_net("MOSI").expect("MOSI").0;
+    let idx_miso = c.find_net("MISO").expect("MISO").0;
+
+    // 1. Deterministic manual lengths (CLK=30mm, MOSI=26mm, MISO=22mm -> skew=8.0mm > tol=1.5mm -> SI-SKEW)
+    b_manual.traces.push(TraceSegment { net_idx: idx_clk, layer: CopperLayer::FCu, x0: 12.0, y0: 10.0, x1: 42.0, y1: 10.0, width: 0.25 });
+    b_manual.traces.push(TraceSegment { net_idx: idx_mosi, layer: CopperLayer::FCu, x0: 12.0, y0: 18.0, x1: 38.0, y1: 18.0, width: 0.25 });
+    b_manual.traces.push(TraceSegment { net_idx: idx_miso, layer: CopperLayer::FCu, x0: 12.0, y0: 26.0, x1: 34.0, y1: 26.0, width: 0.25 });
+
+    let ev_man = evaluate_hardware(&c, &mut b_manual, false);
+    assert_eq!(ev_man.si.bus_skew.len(), 1);
+    let bs = &ev_man.si.bus_skew[0];
+    assert_eq!(bs.group_name, "SPI");
+    assert!((bs.skew_mm - 8.0).abs() < 0.01, "expected 8.0mm skew, got {:.3}mm", bs.skew_mm);
+    assert!(bs.skew_ps > 35.0, "expected skew_ps > 35ps, got {:.1}ps", bs.skew_ps);
+    assert!(bs.exceeds_tol);
+    let miso_m = bs.members.iter().find(|m| m.net_name == "MISO").expect("MISO member");
+    assert!((miso_m.add_length_mm - 8.0).abs() < 0.01);
+    assert!(
+        ev_man.si_diags.iter().any(|d| d.code == "SI-SKEW"),
+        "expected SI-SKEW diagnostic, got {:?}",
+        ev_man.si_diags
+    );
+    let si_j = kirch::pipeline::si_to_json(&ev_man.si).to_compact_string();
+    assert!(si_j.contains("\"bus_skew\"") && si_j.contains("\"SPI\""));
+
+    // 2. Real autorouter with generalized serpentine meander reduces bus skew and keeps 0 DRC errors
+    let mut b_routed = auto_place_pcb(&c, 0);
+    route_pcb(&c, &mut b_routed, 8);
+    generate_copper_pours(&c, &mut b_routed);
+    place_silkscreen_labels(&c, &mut b_routed);
+    let ev_routed = evaluate_hardware(&c, &mut b_routed, false);
+    assert_eq!(ev_routed.drc_errors(), 0, "DRC errors after bus meandering: {:?}", ev_routed.drc);
+    let routed_skew = ev_routed.si.bus_skew[0].skew_mm;
+    // Straight Manhattan difference between R1-R4 (40mm) and R3-R6 (30mm) is 10.0mm; meandering must tighten it
+    assert!(
+        routed_skew < 8.0,
+        "expected serpentine bus meandering to reduce 10mm skew below 8mm, got {routed_skew:.2}mm"
+    );
+}
