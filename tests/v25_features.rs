@@ -4320,3 +4320,103 @@ fn test_v2522_spice_tc1_tc2_drift_and_rf_rollett_stability_k() {
     let json_s = compile_and_simulate_json(amp_dsl).expect("wasm sparam json");
     assert!(json_s.contains("\"min_rollett_k\"") && json_s.contains("\"unconditionally_stable\""));
 }
+
+#[test]
+fn test_v2523_rc_group_delay_exact_and_rf_smith_chart_png() {
+    // 1. 1st-order RC LPF: R=1k, C=100nF => tau = RC = 100 us; tau_g(0) = 100 us, tau_g(fc) = 50 us (< 1% err)
+    let rc_dsl = r#"
+        board "RC Group Delay" { size: 40mm x 26mm; layers: 2 }
+        parts {
+            R1: res_0603 = 1k
+            C1: cap_0603 = 100nF
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, C1.1 }
+            GND  { C1.2 }
+        }
+        sim {
+            supply VIN = ac(1V)
+            ac 10Hz..100kHz pts 120 input(V_VIN) output(VOUT)
+        }
+    "#;
+    let c_rc = parse_kirch(rc_dsl).expect("parse rc gd");
+    let sim_rc = run_all_simulations(&c_rc).expect("sim rc gd");
+    let ac = &sim_rc.ac[0];
+    let tau = 100e-6;
+    assert!(
+        ((ac.group_delay_low_s - tau) / tau).abs() < 0.01,
+        "low-freq group delay={}s vs exact 100us",
+        ac.group_delay_low_s
+    );
+    let gd_fc = ac.group_delay_at_cutoff_s.expect("group delay at cutoff");
+    assert!(
+        ((gd_fc - 0.5 * tau) / (0.5 * tau)).abs() < 0.01,
+        "cutoff group delay={gd_fc}s vs exact 50us"
+    );
+    let wasm_j = compile_and_simulate_json(rc_dsl).expect("wasm ac gd json");
+    assert!(wasm_j.contains("\"group_delay_low_s\"") && wasm_j.contains("\"group_delay_at_cutoff_s\""));
+
+    // 2. RF 2-port LC filter generates valid `smith_chart.png` and S21 group delay
+    let rf_dsl = r#"
+        board "RF LC Smith" { size: 42mm x 28mm; layers: 2 }
+        parts {
+            L1: ind_0805 = 1.125uH
+            C1: cap_0603 = 450pF
+        }
+        nets {
+            P1  { L1.1 }
+            P2  { L1.2, C1.1 }
+            GND { C1.2 } @pour
+        }
+        sim {
+            sparam 1MHz..100MHz pts 60 z0=50ohm port1(P1) port2(P2)
+        }
+    "#;
+    let tmp = std::env::temp_dir().join("kirch_v2523_smith");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build(rf_dsl, &tmp, true).expect("build rf smith");
+    assert_eq!(out.artifacts.smith_pngs.len(), 1);
+    let png = fs::read(&out.artifacts.smith_pngs[0]).expect("read smith_chart.png");
+    assert!(png.len() > 5000 && &png[..8] == b"\x89PNG\r\n\x1a\n", "invalid smith_chart.png");
+    assert!(out.sim.sparams[0].group_delay_low_s > 0.0);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v2523_copper_balance_dfm_cu_and_html_thermal_overlay() {
+    // 1. Balanced built-in board has 0 DFM-CU false alarms
+    let ldo_src = fs::read_to_string("examples/01_usbc_ldo.kirch").expect("read ldo");
+    let c_ldo = parse_kirch(&ldo_src).expect("parse ldo");
+    let mut b_ldo = auto_place_pcb(&c_ldo, 0);
+    route_pcb(&c_ldo, &mut b_ldo, 6);
+    kirch::pcb_render::generate_copper_pours(&c_ldo, &mut b_ldo);
+    let bal_ok = kirch::dfm::compute_copper_balance(&b_ldo);
+    assert!(!bal_ok.exceeds_limit, "balanced LDO board should not trigger DFM-CU: {bal_ok:?}");
+
+    // 2. Deliberately imbalanced board (F.Cu poured, B.Cu stripped) triggers DFM-CU warning!
+    b_ldo.pours.retain(|p| p.layer == kirch::pcb::CopperLayer::FCu);
+    let bal_bad = kirch::dfm::compute_copper_balance(&b_ldo);
+    assert!(
+        bal_bad.exceeds_limit && bal_bad.imbalance_pct > 25.0,
+        "expected copper imbalance > 25%, got {bal_bad:?}"
+    );
+    let ev_bad = evaluate_hardware(&c_ldo, &mut b_ldo, false);
+    assert!(
+        ev_bad.drc.iter().any(|d| d.code == "DFM-CU"),
+        "expected DFM-CU warning on imbalanced copper layers, got {:?}",
+        ev_bad.drc
+    );
+    let dfm_j = kirch::dfm::dfm_to_json(&kirch::dfm::analyze_dfm(&c_ldo, Some(&b_ldo), 10)).to_compact_string();
+    assert!(dfm_j.contains("\"copper_balance\"") && dfm_j.contains("\"imbalance_pct\""));
+
+    // 3. Zero-CDN HTML5 viewer includes toggleable Thermal IR overlay (`id="lH"` + `th` grid)
+    let tmp = std::env::temp_dir().join("kirch_v2523_html_thermal");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build_opts(&ldo_src, None, &tmp, true, true, false).expect("build html thermal");
+    let html = fs::read_to_string(out.artifacts.html_viewer.as_ref().expect("html")).expect("read html");
+    assert!(html.contains(r#"id="lH""#) && html.contains(">Thermal</label>"));
+    assert!(html.contains("\"th\":{") && html.contains("\"hx\":"));
+    assert!(!html.contains("<script src") && !html.contains("https://"));
+    let _ = fs::remove_dir_all(&tmp);
+}

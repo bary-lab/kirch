@@ -26,12 +26,12 @@
 
 Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 930 KB Rust binary** with **zero external crates, compiler-enforced `#![forbid(unsafe_code)]`, zero production `.unwrap()/.expect()`, a browser-ready `wasm32` public API (`wasm_api`), and zero runtime dependencies**:
 
-| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.22)** |
+| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.23)** |
 | :--- | :--- | :--- | :--- |
-| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **< 950 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, Browser `wasm_api`** |
+| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **< 975 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, Browser `wasm_api`** |
 | **Circuit DSL & Mech** | GUI / verbose netlists | Python / TSX boilerplate | **Parameterized `subckt` + 44 parts + `@bottom` SMT + `corner_radius` / `mounting_hole` / `cutout` + `tc1`/`tc2`** |
-| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA + `.OP`/`.SENS`/`.TF` + `tline` + `E`/`G`/`F`/`H` + RF Rollett $K$/$|\Delta|$ + MC Yield/$C_{pk}$ + PDN** |
-| **High-Speed SI & Thermal** | Manual / external tools | External handoff or partial | **2D Thermal PDE (`thermal_map.png`, `THERM-003`) + IPC-2141/2221 + Cutout `DRC-HV` + Fab CAM (`DRC-011..015`)** |
+| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA + `.OP`/`.SENS`/`.TF` + `tline` + `E`/`G`/`F`/`H` + Smith Chart + Group Delay + Rollett $K$ + MC $C_{pk}$** |
+| **High-Speed SI & Thermal** | Manual / external tools | External handoff or partial | **2D Thermal PDE (`thermal_map.png`, HTML Thermal Overlay) + `DFM-CU` Copper Balance + Cutout `DRC-HV` + Fab CAM** |
 | **Visual & 3D Interop** | GUI screenshots / STEP | Browser / headless Chrome | **6-View Sync: Gerber / KiCad / DXF / 2D PNG / 3D `.glb` / HTML5 Viewer (Top/Bottom Flip)** |
 | **AI Closed Loop** | Manual | Partial | **`kirch inspect` + `kirch bom` DFM/Cost/Mass/CoG/ICT/Stencil + `eval --autofix` + `kirch diff` + 5-tool MCP** |
 | **Manufacturing Output** | KiCad / Gerber | Via KiCad or custom | **V-Score Panelizer (`F/B.Paste`, `B.SilkS`) + `fab_gerber.zip` + Full Gerber/Excellon/IPC-D-356/BOM/CPL/KiCad/GLB** |

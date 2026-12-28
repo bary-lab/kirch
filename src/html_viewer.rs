@@ -223,6 +223,23 @@ pub fn generate_html_viewer(
         })
         .collect();
 
+    let tm = &eval.thermal_map;
+    let t_span = (tm.t_max_c - tm.t_amb_c).max(1.0);
+    let th_grid: Vec<Json> = tm
+        .temp_grid_c
+        .iter()
+        .map(|&t| Json::Number((((t - tm.t_amb_c) / t_span).clamp(0.0, 1.0) * 255.0).round()))
+        .collect();
+    let th_json = Json::obj(vec![
+        ("c", Json::Number(tm.cols as f64)),
+        ("r", Json::Number(tm.rows as f64)),
+        ("lo", Json::Number((tm.t_amb_c * 10.0).round() / 10.0)),
+        ("hi", Json::Number((tm.t_max_c * 10.0).round() / 10.0)),
+        ("hx", Json::Number(r3(tm.hotspot_mm.0))),
+        ("hy", Json::Number(r3(tm.hotspot_mm.1))),
+        ("g", Json::Array(th_grid)),
+    ]);
+
     let payload = Json::obj(vec![
         ("name", Json::str_val(&circuit.board.name)),
         ("version", Json::str_val(env!("CARGO_PKG_VERSION"))),
@@ -240,6 +257,7 @@ pub fn generate_html_viewer(
         ("drc", Json::Array(eval.drc.iter().map(diag_to_json).collect())),
         ("si", si_to_json(&eval.si)),
         ("sim", sim_to_json(sim)),
+        ("th", th_json),
         ("ac_plots", Json::Array(ac_plots)),
         ("noise_plots", Json::Array(noise_plots)),
         ("parts", Json::Array(parts_json)),
@@ -279,7 +297,7 @@ pub fn generate_html_viewer(
             r#".cd{{background:var(--b);border:1px solid var(--d);border-radius:7px;padding:8px}}#nl{{display:flex;flex-wrap:wrap;gap:4px;max-height:140px;overflow-y:auto}}.nc{{font:11px monospace;padding:2px 6px;border-radius:4px;background:#21262d;border:1px solid var(--d);cursor:pointer;color:var(--f)}}.nc.s{{background:#e4bc4433;border-color:var(--g);color:var(--g)}}"#,
             r#"table{{width:100%;border-collapse:collapse;font-size:11px}}th,td{{text-align:left;padding:3px 4px;border-bottom:1px solid #21262d}}th{{color:var(--m)}}#sw{{width:100%;height:100%;overflow:auto;background:#fff;padding:12px}}#sw svg{{max-width:100%;height:auto}}#mw{{width:100%;height:100%;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:12px;align-items:center}}.pc{{background:#0e1520;border:1px solid var(--d);border-radius:8px;max-width:96%}}</style></head><body>"#,
             r#"<header><span class="br">kirch v{ver}</span><strong>{title}</strong><div class="ts"><button class="t on" onclick="tab('pcb',this)">PCB</button><button class="t" onclick="tab('sch',this)">Schematic</button><button class="t" onclick="tab('sim',this)">SPICE</button></div><span id="hp" class="pl ok"></span></header>"#,
-            r#"<main><section class="st"><div id="v-pcb" class="v on"><div class="tb"><label><input type="checkbox" id="lF" checked>F.Cu</label><label><input type="checkbox" id="lB" checked>B.Cu</label><label><input type="checkbox" id="lI" checked>In1/2</label><label><input type="checkbox" id="lP" checked>Pour</label><label><input type="checkbox" id="lT" checked>TD</label><label><input type="checkbox" id="lS" checked>Silk</label><label><input type="checkbox" id="lK" checked>KO</label><button id="flp" onclick="flip()">Top</button><button onclick="rst()">Reset</button><button onclick="sel(null)">Clear</button></div><canvas id="pcb"></canvas><div id="hud">Scroll:zoom | Drag:pan | Click:net</div></div><div id="v-sch" class="v"><div id="sw">{sch_svg}</div></div><div id="v-sim" class="v"><div id="mw"></div></div></section>"#,
+            r#"<main><section class="st"><div id="v-pcb" class="v on"><div class="tb"><label><input type="checkbox" id="lF" checked>F.Cu</label><label><input type="checkbox" id="lB" checked>B.Cu</label><label><input type="checkbox" id="lI" checked>In1/2</label><label><input type="checkbox" id="lP" checked>Pour</label><label><input type="checkbox" id="lT" checked>TD</label><label><input type="checkbox" id="lS" checked>Silk</label><label><input type="checkbox" id="lK" checked>KO</label><label><input type="checkbox" id="lH">Thermal</label><button id="flp" onclick="flip()">Top</button><button onclick="rst()">Reset</button><button onclick="sel(null)">Clear</button></div><canvas id="pcb"></canvas><div id="hud">Scroll:zoom | Drag:pan | Click:net</div></div><div id="v-sch" class="v"><div id="sw">{sch_svg}</div></div><div id="v-sim" class="v"><div id="mw"></div></div></section>"#,
             r#"<aside><div class="cd"><h3>Stackup &amp; SI</h3><div id="si"></div></div><div class="cd"><h3>Nets</h3><div id="nl"></div></div><div class="cd"><h3>BOM ({n_parts})</h3><div style="max-height:190px;overflow:auto"><table id="bt"><thead><tr><th>Ref</th><th>Val</th><th>FP</th></tr></thead><tbody></tbody></table></div></div><div class="cd"><h3>ERC / DRC</h3><div id="db"></div></div></aside></main><script>"#,
             r#"const D={safe_json},G=i=>document.getElementById(i),Q=s=>document.querySelectorAll(s),M={{green:['#0d4224','#176638','#2ea85c'],black:['#14171c','#222830','#404a58'],blue:['#0f2a54','#184480','#3076c6'],red:['#601416','#8a1e22','#c63836'],white:['#e1e4e8','#d0d5db','#b8c0ca']}}[D.mask]||['#0d4224','#176638','#2ea85c'];"#,
             r#"let sn=null,hn=null,zm=1,px=0,py=0,dg=0,lx=0,ly=0,bot=0;"#,
@@ -304,7 +322,8 @@ pub fn generate_html_viewer(
             r#"for(const co of D.cutouts||[]){{C.fillStyle='#0a0e14';C.strokeStyle='#b4ac78';C.lineWidth=Math.max(1.2,.2*sc);C.fillRect(rx(co.x0,co.w),ty(co.y0),co.w*sc,co.h*sc);C.strokeRect(rx(co.x0,co.w),ty(co.y0),co.w*sc,co.h*sc);}}"#,
             r#"for(const p of D.pads){{if(!p.tht&&!!p.bot!=!!bot)continue;const hi=a!==null&&p.net===a;C.fillStyle=hi?'#ffe047':'#e4bc44';C.globalAlpha=a!==null&&!hi?.4:1;if(p.circ){{C.beginPath();C.arc(tx(p.x),ty(p.y),Math.max(p.w,p.h)*.5*sc,0,6.283);C.fill();}}else C.fillRect(tx(p.x)-p.w*.5*sc,ty(p.y)-p.h*.5*sc,p.w*sc,p.h*sc);if(p.drill){{C.fillStyle='#0d1117';C.beginPath();C.arc(tx(p.x),ty(p.y),Math.max(1.4,p.drill*.5*sc),0,6.283);C.fill();}}}}C.globalAlpha=1;"#,
             r#"if(G('lS').checked){{C.strokeStyle='rgba(244,247,250,.8)';C.lineWidth=Math.max(1,.14*sc);for(const p of D.parts)if(!!p.bot==!!bot)C.strokeRect(rx(p.bx0,p.bw),ty(p.by0),p.bw*sc,p.bh*sc);C.fillStyle='#f4f7fa';C.textAlign='center';C.textBaseline='middle';for(const s of D.silk)if(!!s.bot==!!bot){{C.save();C.translate(tx(s.x),ty(s.y));C.rotate(s.rot*Math.PI/180);C.font=`600 ${{Math.max(8,s.h*sc)}}px monospace`;C.fillText(s.t,0,0);C.restore();}}}}"#,
-            r#"if(G('lK').checked){{C.save();C.setLineDash([6,4]);C.strokeStyle='#f5b242';C.lineWidth=1.5;for(const k of D.keepouts){{C.fillStyle='rgba(245,178,66,.14)';C.fillRect(rx(k.x0,k.w),ty(k.y0),k.w*sc,k.h*sc);C.strokeRect(rx(k.x0,k.w),ty(k.y0),k.w*sc,k.h*sc);C.fillStyle='#f5b242';C.font='11px monospace';C.textAlign='center';C.fillText('KO:'+k.name,tx(k.x0+k.w/2),ty(k.y0+k.h/2));}}C.restore();}}}}"#,
+            r#"if(G('lK').checked){{C.save();C.setLineDash([6,4]);C.strokeStyle='#f5b242';C.lineWidth=1.5;for(const k of D.keepouts){{C.fillStyle='rgba(245,178,66,.14)';C.fillRect(rx(k.x0,k.w),ty(k.y0),k.w*sc,k.h*sc);C.strokeRect(rx(k.x0,k.w),ty(k.y0),k.w*sc,k.h*sc);C.fillStyle='#f5b242';C.font='11px monospace';C.textAlign='center';C.fillText('KO:'+k.name,tx(k.x0+k.w/2),ty(k.y0+k.h/2));}}C.restore();}}"#,
+            r#"if(G('lH').checked&&D.th&&D.th.g.length){{const th=D.th,cw=D.w/th.c,ch=D.h/th.r,ic=v=>{{const u=v/255;return u<.33?`rgba(${{14+u*290|0}},${{12+u*36|0}},${{48+u*218|0}},.62)`:u<.67?`rgba(${{110+(u-.33)*315|0}},${{24+(u-.33)*127|0}},${{120-(u-.33)*224|0}},.68)`:`rgba(${{214+(u-.67)*115|0}},${{66+(u-.67)*563|0}},${{46+(u-.67)*539|0}},.75)`;}};for(let r=0;r<th.r;r++)for(let c=0;c<th.c;c++){{C.fillStyle=ic(th.g[r*th.c+c]);C.fillRect(rx(c*cw,cw),ty(r*ch),cw*sc+.6,ch*sc+.6);}}const hx=tx(th.hx),hy=ty(th.hy);C.strokeStyle='#fff';C.lineWidth=1.6;C.beginPath();C.moveTo(hx-7,hy);C.lineTo(hx+7,hy);C.moveTo(hx,hy-7);C.lineTo(hx,hy+7);C.stroke();C.fillStyle='#fff';C.font='700 11px monospace';C.textAlign='left';C.fillText(`${{th.hi}}C`,hx+8,hy-6);}}}}"#,
             r#"function pk(x,y){{for(const p of D.pads)if(p.net!==null&&Math.abs(x-p.x)<=p.w*.6&&Math.abs(y-p.y)<=p.h*.6)return p.net;for(const t of D.traces){{const dx=t.x1-t.x0,dy=t.y1-t.y0,l=dx*dx+dy*dy||1e-9,u=Math.max(0,Math.min(1,((x-t.x0)*dx+(y-t.y0)*dy)/l));if(Math.hypot(x-(t.x0+u*dx),y-(t.y0+u*dy))<=Math.max(.35,t.w))return t.net;}}return null;}}"#,
             r#"cv.onwheel=e=>{{e.preventDefault();zm=Math.max(.4,Math.min(12,zm*(e.deltaY<0?1.15:.87)));drw();}};cv.onmousedown=e=>{{dg=1;lx=e.clientX;ly=e.clientY;}};onmouseup=()=>dg=0;"#,
             r#"cv.onmousemove=e=>{{const r=cv.getBoundingClientRect(),dp=devicePixelRatio;if(dg){{px+=(e.clientX-lx)*dp;py+=(e.clientY-ly)*dp;lx=e.clientX;ly=e.clientY;drw();return;}}const{{sc,ox,oy}}=tf(),rx=((e.clientX-r.left)*dp-ox)/sc,x=bot?D.w-rx:rx,y=((e.clientY-r.top)*dp-oy)/sc,h=pk(x,y);if(h!==hn){{hn=h;drw();}}G('hud').textContent=`${{bot?'BOT':'TOP'}} X=${{x.toFixed(2)}} Y=${{y.toFixed(2)}} ${{zm.toFixed(1)}}x${{h!==null&&D.nets[h]?'|'+D.nets[h].name:''}}`;}};"#,

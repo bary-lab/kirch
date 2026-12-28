@@ -484,3 +484,14 @@
   - `parse_eng_value` 支持 `ppm` / `ppm/C` / `ppm/K`；`netlist_at_temp` 升级为完整二阶多项式温漂 $X(T) = X_0[1 + tc_1\Delta T + tc_2\Delta T^2]$（覆盖电阻、电容 `tc1`/`tcc` 与 LDO 基准），分压器温漂解析误差 `< 0.01%`。
   - `run_sparam_analysis` 全频段自动计算 Rollett 稳定因子 $K$ 与行列式模 $|\Delta|$，输出 `min_rollett_k`、`max_delta_mag`、`unconditionally_stable` 至 `sparams` JSON，潜在不稳定有源射频放大器精准触发 **`SIM-RFSTAB`**。
 - **验证状态**：**110/110** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **968,704 B (946.0 KB <= 960 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.23` — 射频史密斯圆图 (`smith_chart.png`) 与精确群延时 ($\tau_g$) + PCB 铜平衡审计 (`DFM-CU`) 与 HTML5 热图叠加层
+- **精确群延时 $\tau_g(\omega) = -d\phi/d\omega$ 与标准射频史密斯圆图 (`src/spice.rs`, `src/spice_ac.rs`, `src/plot.rs`, `src/pipeline.rs`)**：
+  - `compute_group_delay` 采用非均匀对数频点三点二阶拉格朗日微分，精确提取 AC 传递函数及 2 端口 $S_{21}$ 群延时曲线与低频/峰值/截止点指标（一阶 RC 低通 $R=1\text{k}, C=100\text{nF}$ 实测低频 `100 µs`、截止点 `50 µs` 误差均 `< 1.0%`）。
+  - 新增 `render_smith_chart_png` 自动输出 **`smith_chart.png`**（单位圆、恒电阻圆 $r\in\{0.2,0.5,1,2,5\}$、恒电抗圆弧 $x\in\{\pm 0.5,\pm 1,\pm 2\}$、$S_{11}/S_{22}$ 复平面轨迹、起止频点标注与 Rollett $K$ 稳定徽章）。
+- **PCB 顶底层铜覆盖平衡率翘曲审计 (`DFM-CU`) + HTML5 `Thermal` 热成像叠加层 (`src/dfm.rs`, `src/check.rs`, `src/html_viewer.rs`)**：
+  - `compute_copper_balance` 在 0.5 mm 栅格上去重统计 `F.Cu`/`B.Cu` 铺铜、走线、焊盘与过孔实际铜覆率，失衡差 `> 20%` 时触发 **`DFM-CU`** 告警防回流焊翘曲，并输出 `copper_balance` 至 `dfm_summary` JSON（内置均衡工程 0 误报）。
+  - `board_viewer.html` 新增 `Thermal` 复选框开关与紧凑 0..255 热场网格叠加渲染（含热点白色十字与温度读数，支持 Top/Bottom 翻转）。
+- **验证状态**：**112/112** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **968,736 B (946.0 KB, 仅增 +32 B)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

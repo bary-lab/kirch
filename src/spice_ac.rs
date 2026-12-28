@@ -382,6 +382,52 @@ pub fn compute_bode_stability(
     }
 }
 
+/// Compute exact group delay `tau_g(w) = -d(phi)/dw` (seconds) from unwrapped phase (degrees)
+/// on logarithmic/non-uniform frequency grids using 2nd-order 3-point Lagrange differentiation.
+#[inline(never)]
+pub fn compute_group_delay(freqs_hz: &[f64], phase_deg: &[f64]) -> (Vec<f64>, f64, f64) {
+    let n = freqs_hz.len().min(phase_deg.len());
+    if n < 2 {
+        return (vec![0.0; n], 0.0, 0.0);
+    }
+    let w: Vec<f64> = freqs_hz[..n].iter().map(|&f| 2.0 * PI * f).collect();
+    let phi: Vec<f64> = phase_deg[..n].iter().map(|&p| p.to_radians()).collect();
+    let mut gd = vec![0.0_f64; n];
+    if n == 2 {
+        let d = -(phi[1] - phi[0]) / (w[1] - w[0]).max(1e-18);
+        gd[0] = d;
+        gd[1] = d;
+    } else {
+        // Interior: 2nd-order non-uniform Lagrange derivative
+        for k in 1..(n - 1) {
+            let h1 = (w[k] - w[k - 1]).max(1e-18);
+            let h2 = (w[k + 1] - w[k]).max(1e-18);
+            let h12 = h1 + h2;
+            let dphi_dw = -(h2 / (h1 * h12)) * phi[k - 1]
+                + ((h2 - h1) / (h1 * h2)) * phi[k]
+                + (h1 / (h2 * h12)) * phi[k + 1];
+            gd[k] = -dphi_dw;
+        }
+        // Left endpoint (forward 3-point)
+        let h1 = (w[1] - w[0]).max(1e-18);
+        let h2 = (w[2] - w[1]).max(1e-18);
+        let h12 = h1 + h2;
+        gd[0] = -(-((2.0 * h1 + h2) / (h1 * h12)) * phi[0]
+            + (h12 / (h1 * h2)) * phi[1]
+            - (h1 / (h2 * h12)) * phi[2]);
+        // Right endpoint (backward 3-point)
+        let h1 = (w[n - 2] - w[n - 3]).max(1e-18);
+        let h2 = (w[n - 1] - w[n - 2]).max(1e-18);
+        let h12 = h1 + h2;
+        gd[n - 1] = -((h2 / (h1 * h12)) * phi[n - 3]
+            - (h12 / (h1 * h2)) * phi[n - 2]
+            + ((h1 + 2.0 * h2) / (h2 * h12)) * phi[n - 1]);
+    }
+    let low = gd[0];
+    let max_gd = gd.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (gd, low, if max_gd.is_finite() { max_gd } else { 0.0 })
+}
+
 /// Run logarithmic AC frequency sweep linearized around the DC operating point `x_op`.
 #[inline(never)]
 pub(crate) fn run_ac_analysis(
@@ -465,6 +511,20 @@ pub(crate) fn run_ac_analysis(
         }
     }
 
+    let (group_delay_s, group_delay_low_s, group_delay_max_s) =
+        compute_group_delay(&freqs_hz, &phase_deg);
+    let group_delay_at_cutoff_s = cutoff_3db_hz.and_then(|fc| {
+        for i in 1..freqs_hz.len() {
+            if freqs_hz[i - 1] <= fc && freqs_hz[i] >= fc {
+                let lf0 = freqs_hz[i - 1].log10();
+                let lf1 = freqs_hz[i].log10();
+                let t = ((fc.log10() - lf0) / (lf1 - lf0).max(1e-12)).clamp(0.0, 1.0);
+                return Some(group_delay_s[i - 1] + t * (group_delay_s[i] - group_delay_s[i - 1]));
+            }
+        }
+        None
+    });
+
     let stability = compute_bode_stability(&freqs_hz, &mag_db, &phase_deg, passband_db);
 
     Ok(AcResult {
@@ -477,6 +537,10 @@ pub(crate) fn run_ac_analysis(
         cutoff_3db_hz,
         phase_at_cutoff_deg,
         stability,
+        group_delay_s,
+        group_delay_low_s,
+        group_delay_max_s,
+        group_delay_at_cutoff_s,
     })
 }
 
@@ -788,6 +852,27 @@ pub(crate) fn run_sparam_analysis(
         }
     }
 
+    // Unwrap S21 phase to compute 2-port transmission group delay
+    let mut sp_freqs = Vec::with_capacity(out_pts.len());
+    let mut sp_phase = Vec::with_capacity(out_pts.len());
+    let mut prev_ph = 0.0_f64;
+    for (idx, pt) in out_pts.iter().enumerate() {
+        sp_freqs.push(pt.freq_hz);
+        let mut ph = pt.s21.1.atan2(pt.s21.0).to_degrees();
+        if idx > 0 {
+            while ph - prev_ph > 180.0 {
+                ph -= 360.0;
+            }
+            while ph - prev_ph < -180.0 {
+                ph += 360.0;
+            }
+        }
+        prev_ph = ph;
+        sp_phase.push(ph);
+    }
+    let (group_delay_s, group_delay_low_s, group_delay_max_s) =
+        compute_group_delay(&sp_freqs, &sp_phase);
+
     Ok(SParamResult {
         port1_net: port1_net.to_string(),
         port2_net: port2_net.to_string(),
@@ -801,6 +886,9 @@ pub(crate) fn run_sparam_analysis(
         min_rollett_k: if min_k.is_finite() { min_k } else { 1.0 },
         max_delta_mag: max_delta,
         unconditionally_stable: uncond_stable,
+        group_delay_s,
+        group_delay_low_s,
+        group_delay_max_s,
     })
 }
 

@@ -64,6 +64,15 @@ pub struct StencilAuditReport {
     pub below_ipc7525_count: usize,
 }
 
+/// Top vs Bottom copper area balance audit (`DFM-CU` — bow & twist warpage prevention).
+#[derive(Debug, Clone)]
+pub struct CopperBalanceAudit {
+    pub top_copper_pct: f64,
+    pub bottom_copper_pct: f64,
+    pub imbalance_pct: f64,
+    pub exceeds_limit: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct DfmSummary {
     pub board_area_cm2: f64,
@@ -83,6 +92,7 @@ pub struct DfmSummary {
     pub physical: PhysicalMassReport,
     pub ict: IctCoverageReport,
     pub stencil: StencilAuditReport,
+    pub copper_balance: Option<CopperBalanceAudit>,
     pub min_annular_ring_mm: Option<f64>,
     pub min_mask_dam_mm: Option<f64>,
     pub dead_copper_islands_removed: usize,
@@ -488,6 +498,7 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
         physical,
         ict,
         stencil,
+        copper_balance: board.map(compute_copper_balance),
         min_annular_ring_mm,
         min_mask_dam_mm,
         dead_copper_islands_removed: board
@@ -510,6 +521,92 @@ pub fn ipc7525_area_ratio(w_mm: f64, h_mm: f64, is_circle: bool, stencil_t_mm: f
         l.max(w) / (4.0 * t)
     } else {
         (l * w) / (2.0 * t * (l + w))
+    }
+}
+
+/// Rasterized deduplicated copper coverage audit on `F.Cu` vs `B.Cu` (0.5 mm grid) for warpage (`DFM-CU`).
+#[inline(never)]
+pub fn compute_copper_balance(board: &PcbBoard) -> CopperBalanceAudit {
+    use crate::pcb::CopperLayer;
+    let res = 0.5_f64;
+    let cols = ((board.width_mm / res).ceil() as usize).clamp(8, 240);
+    let rows = ((board.height_mm / res).ceil() as usize).clamp(8, 240);
+    let dx = board.width_mm / (cols as f64);
+    let dy = board.height_mm / (rows as f64);
+    let mut top = vec![false; rows * cols];
+    let mut bot = vec![false; rows * cols];
+
+    let mark_rect = |grid: &mut [bool], min_x: f64, min_y: f64, max_x: f64, max_y: f64| {
+        let c0 = (min_x / dx).floor().clamp(0.0, (cols - 1) as f64) as usize;
+        let c1 = (max_x / dx).floor().clamp(0.0, (cols - 1) as f64) as usize;
+        let r0 = (min_y / dy).floor().clamp(0.0, (rows - 1) as f64) as usize;
+        let r1 = (max_y / dy).floor().clamp(0.0, (rows - 1) as f64) as usize;
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                grid[r * cols + c] = true;
+            }
+        }
+    };
+
+    for pour in &board.pours {
+        let target = match pour.layer {
+            CopperLayer::FCu => &mut top,
+            CopperLayer::BCu => &mut bot,
+            _ => continue,
+        };
+        for r in 0..rows {
+            let py = (r as f64 + 0.5) * dy;
+            let pr = ((py / pour.resolution_mm).floor() as usize).min(pour.rows.saturating_sub(1));
+            for c in 0..cols {
+                let px = (c as f64 + 0.5) * dx;
+                let pc = ((px / pour.resolution_mm).floor() as usize).min(pour.cols.saturating_sub(1));
+                if pour.cells.get(pr * pour.cols + pc).copied().unwrap_or(false) {
+                    target[r * cols + c] = true;
+                }
+            }
+        }
+    }
+
+    for tr in &board.traces {
+        let target = match tr.layer {
+            CopperLayer::FCu => &mut top,
+            CopperLayer::BCu => &mut bot,
+            _ => continue,
+        };
+        let hw = tr.width * 0.5;
+        let steps = ((tr.length() / (res * 0.6)).ceil() as usize).max(1);
+        for s in 0..=steps {
+            let t = (s as f64) / (steps as f64);
+            let x = tr.x0 + (tr.x1 - tr.x0) * t;
+            let y = tr.y0 + (tr.y1 - tr.y0) * t;
+            mark_rect(target, x - hw, y - hw, x + hw, y + hw);
+        }
+    }
+
+    for pad in &board.pads {
+        let r = pad.rect();
+        if pad.is_through_hole() || !pad.on_bottom {
+            mark_rect(&mut top, r.min_x, r.min_y, r.max_x, r.max_y);
+        }
+        if pad.is_through_hole() || pad.on_bottom {
+            mark_rect(&mut bot, r.min_x, r.min_y, r.max_x, r.max_y);
+        }
+    }
+    for v in &board.vias {
+        let hr = v.size * 0.5;
+        mark_rect(&mut top, v.x - hr, v.y - hr, v.x + hr, v.y + hr);
+        mark_rect(&mut bot, v.x - hr, v.y - hr, v.x + hr, v.y + hr);
+    }
+
+    let total = (rows * cols) as f64;
+    let top_pct = (top.iter().filter(|&&b| b).count() as f64 / total) * 100.0;
+    let bot_pct = (bot.iter().filter(|&&b| b).count() as f64 / total) * 100.0;
+    let imb = (top_pct - bot_pct).abs();
+    CopperBalanceAudit {
+        top_copper_pct: top_pct,
+        bottom_copper_pct: bot_pct,
+        imbalance_pct: imb,
+        exceeds_limit: imb > 20.0,
     }
 }
 
@@ -721,6 +818,20 @@ pub fn dfm_to_json(dfm: &DfmSummary) -> Json {
                 ("worst_pad", Json::str_val(&dfm.stencil.worst_pad_ref)),
                 ("below_ipc7525_count", Json::Number(dfm.stencil.below_ipc7525_count as f64)),
             ]),
+        ),
+        (
+            "copper_balance",
+            dfm.copper_balance
+                .as_ref()
+                .map(|cb| {
+                    Json::obj(vec![
+                        ("top_copper_pct", Json::Number(r2(cb.top_copper_pct))),
+                        ("bottom_copper_pct", Json::Number(r2(cb.bottom_copper_pct))),
+                        ("imbalance_pct", Json::Number(r2(cb.imbalance_pct))),
+                        ("exceeds_limit", Json::Bool(cb.exceeds_limit)),
+                    ])
+                })
+                .unwrap_or(Json::Null),
         ),
         ("requested_quote", quote_to_json(&dfm.requested_quote)),
         ("price_breaks", Json::Array(dfm.price_breaks.iter().map(quote_to_json).collect())),

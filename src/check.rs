@@ -1126,6 +1126,15 @@ pub fn evaluate_hardware(
             ));
     }
 
+    // Top vs Bottom copper balance warpage audit (`DFM-CU` when |F.Cu% - B.Cu%| > 20%)
+    let cu_bal = crate::dfm::compute_copper_balance(board);
+    if cu_bal.exceeds_limit {
+        push_diag(&mut drc, "DFM-CU", Severity::Warning, format!(
+            "Copper balance asymmetry |F.Cu {:.1}% - B.Cu {:.1}%| = {:.1}% > 20% — balance copper pours to prevent reflow warpage",
+            cu_bal.top_copper_pct, cu_bal.bottom_copper_pct, cu_bal.imbalance_pct
+        ));
+    }
+
     // 2D steady-state board thermal conduction PDE solver & hotspot coupling audit (`THERM-003`)
     let thermal_map = solve_board_thermal_map(circuit, board, &part_powers);
     if thermal_map.t_max_c > 85.0 {

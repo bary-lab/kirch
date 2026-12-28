@@ -47,7 +47,7 @@ use crate::pcb_render::{
 };
 use crate::plot::{
     render_bode_png, render_dc_sweep_png, render_fft_png, render_mc_hist_png, render_noise_png,
-    render_pdn_png, render_transient_png,
+    render_pdn_png, render_smith_chart_png, render_transient_png,
 };
 use crate::router::route_pcb;
 use crate::schematic::{SchematicLayout, layout_schematic, render_schematic_png, render_schematic_svg};
@@ -75,6 +75,7 @@ pub struct BuildArtifacts {
     pub fft_pngs: Vec<PathBuf>,
     pub pdn_pngs: Vec<PathBuf>,
     pub mc_pngs: Vec<PathBuf>,
+    pub smith_pngs: Vec<PathBuf>,
     pub pcb_top_png: PathBuf,
     pub pcb_bottom_png: PathBuf,
     pub thermal_map_png: PathBuf,
@@ -104,6 +105,7 @@ pub struct SimPlotPaths {
     pub fft_pngs: Vec<PathBuf>,
     pub pdn_pngs: Vec<PathBuf>,
     pub mc_pngs: Vec<PathBuf>,
+    pub smith_pngs: Vec<PathBuf>,
 }
 
 /// Render all SPICE simulation plots (Transient, Bode, DC, Noise, FFT, PDN, MC Histogram) into `out_dir`.
@@ -148,6 +150,11 @@ pub fn render_all_sim_plots(
         let p = indexed_png_path(out_dir, "mc_hist", i);
         render_mc_hist_png(board_name, mc, &p)?;
         out.mc_pngs.push(p);
+    }
+    for (i, sp) in sim.sparams.iter().enumerate() {
+        let p = indexed_png_path(out_dir, "smith_chart", i);
+        render_smith_chart_png(board_name, sp, &p)?;
+        out.smith_pngs.push(p);
     }
     Ok(out)
 }
@@ -325,6 +332,7 @@ pub fn run_full_build_opts(
             fft_pngs: sim_plots.fft_pngs,
             pdn_pngs: sim_plots.pdn_pngs,
             mc_pngs: sim_plots.mc_pngs,
+            smith_pngs: sim_plots.smith_pngs,
             pcb_top_png,
             pcb_bottom_png,
             thermal_map_png,
@@ -574,6 +582,12 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                         ("resonant_peaking_db", j_r2(a.stability.resonant_peaking_db)),
                     ]),
                 ),
+                ("group_delay_low_s", Json::Number(a.group_delay_low_s)),
+                ("group_delay_max_s", Json::Number(a.group_delay_max_s)),
+                (
+                    "group_delay_at_cutoff_s",
+                    a.group_delay_at_cutoff_s.map(Json::Number).unwrap_or(Json::Null),
+                ),
             ])
         })
         .collect();
@@ -793,6 +807,8 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                 ("min_rollett_k", j_r4(sp.min_rollett_k)),
                 ("max_delta_mag", j_r4(sp.max_delta_mag)),
                 ("unconditionally_stable", Json::Bool(sp.unconditionally_stable)),
+                ("group_delay_low_s", Json::Number(sp.group_delay_low_s)),
+                ("group_delay_max_s", Json::Number(sp.group_delay_max_s)),
             ])
         })
         .collect();

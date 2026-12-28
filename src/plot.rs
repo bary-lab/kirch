@@ -5,7 +5,8 @@ use std::path::Path;
 use crate::canvas::{Canvas, Color, TextAlign};
 use crate::math::format_eng;
 use crate::spice::{
-    AcResult, DcSweepResult, FftResult, MonteCarloResult, NoiseResult, PdnResult, TransientResult,
+    AcResult, DcSweepResult, FftResult, MonteCarloResult, NoiseResult, PdnResult, SParamResult,
+    TransientResult,
 };
 
 const BG_OUTER: Color = Color::rgb(10, 15, 24);
@@ -1014,6 +1015,100 @@ pub fn render_mc_hist_png(title: &str, mc: &MonteCarloResult, path: &Path) -> Re
     c.draw_text(&format!("Mean {}", format_eng(mean, unit)), mx + 6.0, py + 28.0, 11.5, 1.3, CH_COLORS[0], TextAlign::Left);
     c.draw_text("Sample Count", px + 14.0, py + 12.0, 12.0, 1.4, TEXT_MUTED, TextAlign::Left);
     c.draw_text(&format!("{metric} ({unit})"), px + pw * 0.5, py + ph + 38.0, 13.0, 1.4, TEXT_MUTED, TextAlign::Center);
+    c.save_png(path)
+}
+
+/// Render an RF Smith Chart PNG (`smith_chart.png`) showing constant-resistance circles,
+/// constant-reactance arcs, S11/S22 complex reflection trajectories, frequency endpoints & Rollett K badge.
+#[inline(never)]
+pub fn render_smith_chart_png(title: &str, sp: &SParamResult, path: &Path) -> Result<(), String> {
+    let w = 820u32;
+    let h = 760u32;
+    let mut c = Canvas::new(w, h, BG_OUTER);
+
+    let stab_lbl = if sp.unconditionally_stable { "STABLE" } else { "UNSTABLE" };
+    let badge = format!(
+        "Z0={:.0}Ω | Kmin={:.2} | |Δ|max={:.2} [{stab_lbl}]",
+        sp.z0_ohm, sp.min_rollett_k, sp.max_delta_mag
+    );
+    let badge_col = if sp.unconditionally_stable {
+        CH_COLORS[2]
+    } else {
+        Color::rgb(248, 81, 73)
+    };
+    draw_plot_header(
+        &mut c,
+        w,
+        "RF SMITH CHART",
+        Color::rgb(26, 98, 168),
+        &format!("{title} ({} -> {})", sp.port1_net, sp.port2_net),
+        Some((&badge, badge_col)),
+    );
+
+    let cx = 410.0_f32;
+    let cy = 396.0_f32;
+    let rad = 286.0_f32;
+    let to_px = |u: f64, v: f64| -> (f32, f32) { (cx + (u as f32) * rad, cy - (v as f32) * rad) };
+
+    c.fill_circle(cx, cy, rad, BG_PLOT);
+
+    // Constant-resistance circles: center (r/(1+r), 0), radius 1/(1+r)
+    for r in [0.2_f64, 0.5, 1.0, 2.0, 5.0] {
+        let rc_x = cx + ((r / (1.0 + r)) as f32) * rad;
+        let rr = (rad as f64 / (1.0 + r)) as f32;
+        c.stroke_circle(rc_x, cy, rr, if (r - 1.0).abs() < 0.01 { 1.5 } else { 1.0 }, GRID_MAJOR);
+        let (lx, ly) = to_px((r - 1.0) / (r + 1.0), 0.0);
+        c.draw_text(&format!("{r:.1}"), lx + 2.0, ly + 6.0, 10.0, 1.1, TEXT_MUTED, TextAlign::Left);
+    }
+
+    // Constant-reactance arcs: center (1, 1/x), radius 1/|x|, clipped to unit disk |Gamma| <= 1
+    for x in [-2.0_f64, -1.0, -0.5, 0.5, 1.0, 2.0] {
+        let r_arc = 1.0 / x.abs();
+        let a_cy = 1.0 / x;
+        let steps = 96usize;
+        let mut prev: Option<(f32, f32)> = None;
+        for s in 0..=steps {
+            let ang = (s as f64 / steps as f64) * std::f64::consts::TAU;
+            let u = 1.0 + r_arc * ang.cos();
+            let v = a_cy + r_arc * ang.sin();
+            if u * u + v * v <= 1.002 {
+                let p = to_px(u, v);
+                if let Some(pp) = prev {
+                    c.draw_line(pp.0, pp.1, p.0, p.1, 1.0, GRID_MAJOR);
+                }
+                prev = Some(p);
+            } else {
+                prev = None;
+            }
+        }
+    }
+
+    // Real axis & unit outer circle
+    c.draw_line(cx - rad, cy, cx + rad, cy, 1.2, ZERO_LINE);
+    c.stroke_circle(cx, cy, rad, 2.0, BORDER_COL);
+
+    // S11 (Cyan) and S22 (Violet) trajectories
+    let s11_pts: Vec<(f32, f32)> = sp.points.iter().map(|p| to_px(p.s11.0, p.s11.1)).collect();
+    let s22_pts: Vec<(f32, f32)> = sp.points.iter().map(|p| to_px(p.s22.0, p.s22.1)).collect();
+    draw_glow_polyline(&mut c, &s22_pts, CH_COLORS[4], 2.0);
+    draw_glow_polyline(&mut c, &s11_pts, CH_COLORS[1], 2.5);
+    if let (Some(&p0), Some(&p1)) = (s11_pts.first(), s11_pts.last()) {
+        c.fill_circle(p0.0, p0.1, 5.0, CH_COLORS[2]);
+        c.fill_circle(p1.0, p1.1, 5.0, CH_COLORS[3]);
+    }
+
+    // Legend & frequency endpoints footer
+    let f0 = sp.points.first().map(|p| format_eng(p.freq_hz, "Hz")).unwrap_or_default();
+    let f1 = sp.points.last().map(|p| format_eng(p.freq_hz, "Hz")).unwrap_or_default();
+    c.draw_text(
+        &format!("S11 (Cyan)  |  S22 (Violet)  |  Start(Green): {f0}  ->  Stop(Coral): {f1}  |  GD0={}", format_eng(sp.group_delay_low_s, "s")),
+        cx,
+        (h as f32) - 24.0,
+        11.5,
+        1.2,
+        TEXT_MUTED,
+        TextAlign::Center,
+    );
     c.save_png(path)
 }
 

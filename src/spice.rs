@@ -302,6 +302,14 @@ pub struct AcResult {
     pub cutoff_3db_hz: Option<f64>,
     pub phase_at_cutoff_deg: Option<f64>,
     pub stability: StabilityMetrics,
+    /// Group delay `tau_g(w) = -d(phi)/dw` in seconds at each frequency point.
+    pub group_delay_s: Vec<f64>,
+    /// Low-frequency passband group delay in seconds.
+    pub group_delay_low_s: f64,
+    /// Peak group delay across the swept band in seconds.
+    pub group_delay_max_s: f64,
+    /// Interpolated group delay at `-3 dB` cutoff frequency in seconds.
+    pub group_delay_at_cutoff_s: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -464,6 +472,10 @@ pub struct SParamResult {
     pub max_delta_mag: f64,
     /// `true` when unconditionally stable across the entire swept band (`K >= 1, |Δ| <= 1, |S11|,|S22| <= 1`).
     pub unconditionally_stable: bool,
+    /// Transmission (`S21`) group delay `tau_g = -d(arg S21)/dw` in seconds.
+    pub group_delay_s: Vec<f64>,
+    pub group_delay_low_s: f64,
+    pub group_delay_max_s: f64,
 }
 
 #[derive(Debug, Clone)]
