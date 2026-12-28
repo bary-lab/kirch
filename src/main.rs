@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 
-use kirch::check::{autofix_high_current_net_widths, evaluate_hardware, run_erc};
+use kirch::check::{audit_ac_stability, autofix_high_current_net_widths, evaluate_hardware, run_erc};
 use kirch::dfm::{analyze_dfm, dfm_to_json, format_bom_table};
 use kirch::diff::{diff_circuits, diff_to_json, format_diff_text};
 use kirch::dsl::parse_kirch_with_base_dir;
@@ -724,6 +724,17 @@ fn run() -> Result<(), String> {
                         );
                     }
                 }
+                for ac in &out.sim.ac {
+                    let st = &ac.stability;
+                    if let Some(pm) = st.phase_margin_deg {
+                        let ugf = st.unity_gain_hz.map(|f| format_eng(f, "Hz")).unwrap_or_default();
+                        let gm = st.gain_margin_db.map(|g| format!("{g:.1}dB")).unwrap_or_else(|| "inf".to_string());
+                        println!(
+                            "SPICE Stability ({}): UGF={ugf} | PM={pm:.1}° | GM={gm} | Peak=+{:.2}dB",
+                            ac.output_net, st.resonant_peaking_db
+                        );
+                    }
+                }
                 for a in &out.sim.assertions {
                     println!(
                         "Assert [{}]: {} (actual={:.4})",
@@ -846,10 +857,21 @@ fn run() -> Result<(), String> {
                 fs::write(&p, generate_touchstone_s2p(&circuit.board.name, sp))
                     .map_err(|e| format!("write {}: {e}", p.display()))?;
             }
+            let stab_diags = audit_ac_stability(&circuit, &rep);
             if opts.json {
-                println!("{}", sim_to_json(&rep).to_pretty_string());
+                let mut sim_j = sim_to_json(&rep);
+                if let Json::Object(ref mut kvs) = sim_j {
+                    kvs.push((
+                        "stability_diagnostics".to_string(),
+                        Json::Array(stab_diags.iter().map(diag_to_json).collect()),
+                    ));
+                }
+                println!("{}", sim_j.to_pretty_string());
             } else {
                 println!("Simulated {} successfully -> {}", circuit.board.name, opts.out_dir.display());
+                for d in &stab_diags {
+                    println!("  [{} {}] {}", d.severity.as_str().to_uppercase(), d.code, d.message);
+                }
                 for ps in &rep.param_sweeps {
                     println!("SPICE ParamSweep ({}, {} pts):", ps.target, ps.points.len());
                     for pt in &ps.points {
@@ -918,6 +940,15 @@ fn run() -> Result<(), String> {
             generate_copper_pours(&circuit, &mut board);
             place_silkscreen_labels(&circuit, &mut board);
             let mut ev = evaluate_hardware(&circuit, &mut board, opts.autofix);
+            if circuit
+                .sim
+                .analyses
+                .iter()
+                .any(|a| matches!(a, kirch::circuit::AnalysisSpec::Ac { .. }))
+                && let Ok(sim_r) = run_all_simulations(&circuit)
+            {
+                ev.si_diags.extend(audit_ac_stability(&circuit, &sim_r));
+            }
             if !ampacity_notes.is_empty() {
                 ev.autofix_attempts += ampacity_notes.len();
                 ev.autofix_applied.extend(ampacity_notes);
@@ -981,8 +1012,13 @@ fn run() -> Result<(), String> {
             } else {
                 String::new()
             };
+            let bot_note = if manifest.assembly_bot_svg.is_some() {
+                " + assembly_top/bot.svg"
+            } else {
+                " + assembly_top.svg"
+            };
             println!(
-                "Exported {} Gerbers + Excellon + BOM/CPL + KiCad + 3D GLB{zip_note} (DRC errors={}) -> {}",
+                "Exported {} Gerbers + Excellon + BOM/CPL + KiCad + 3D GLB{bot_note}{zip_note} (DRC errors={}) -> {}",
                 manifest.gerber_files.len(),
                 ev.drc_errors(),
                 opts.out_dir.display()

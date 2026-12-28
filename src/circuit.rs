@@ -135,6 +135,8 @@ pub struct PartInstance {
     pub params: BTreeMap<String, f64>,
     /// Optional fixed PCB placement `(x_mm, y_mm, rot_deg)`.
     pub fixed_placement: Option<(f64, f64, f64)>,
+    /// True if placed on the bottom side (`B.Cu` / `B.Fab`) for double-sided SMT assembly.
+    pub on_bottom: bool,
 }
 
 impl PartInstance {
@@ -446,6 +448,12 @@ pub enum AnalysisSpec {
         t_max_c: f64,
         tol_override: Option<f64>,
         probes: Vec<String>,
+    },
+    Stability {
+        min_pm_deg: f64,
+        min_gm_db: f64,
+        max_peaking_db: f64,
+        output_net: Option<String>,
     },
 }
 

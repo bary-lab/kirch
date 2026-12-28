@@ -6,7 +6,9 @@ use crate::circuit::{AnalysisSpec, NetClass};
 use crate::dfm::{analyze_dfm, dfm_to_json};
 use crate::diff::{diff_circuits, diff_to_json};
 use crate::dsl::parse_kirch;
-use crate::export::{generate_ipc_d356, generate_spice_netlist, generate_touchstone_s2p};
+use crate::export::{
+    generate_assembly_svg, generate_ipc_d356, generate_spice_netlist, generate_touchstone_s2p,
+};
 use crate::json::Json;
 use crate::kicad_sch::import_kicad_sch_to_dsl;
 use crate::library::PartKind;
@@ -220,6 +222,7 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
                 AnalysisSpec::ParamSweep { .. } => "param_sweep",
                 AnalysisSpec::SParam { .. } => "sparam",
                 AnalysisSpec::WorstCaseCorner { .. } => "corner",
+                AnalysisSpec::Stability { .. } => "stability",
             };
             Json::str_val(tag)
         })
@@ -303,4 +306,11 @@ pub fn bom_dsl_json(dsl: &str, qty: usize) -> Result<String, String> {
     let circuit = parse_kirch(dsl)?;
     let dfm = analyze_dfm(&circuit, None, qty);
     Ok(dfm_to_json(&dfm).to_pretty_string())
+}
+
+/// Generate a factory-ready SMT Assembly Drawing SVG (`bottom_side=false` for top, `true` for bottom, WASM-safe).
+pub fn export_assembly_svg(dsl: &str, bottom_side: bool) -> Result<String, String> {
+    let circuit = parse_kirch(dsl)?;
+    let board = auto_place_pcb(&circuit, 0);
+    Ok(generate_assembly_svg(&circuit, &board, bottom_side))
 }

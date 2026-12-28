@@ -28,6 +28,8 @@ pub struct ExportManifest {
     pub model_3d_glb: PathBuf,
     pub spice_cir: PathBuf,
     pub ipc_d356: PathBuf,
+    pub assembly_top_svg: PathBuf,
+    pub assembly_bot_svg: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -213,6 +215,19 @@ pub fn export_all_manufacturing(
     fs::write(&ipc_d356, generate_ipc_d356(circuit, board))
         .map_err(|e| format!("write ipc_d356: {e}"))?;
 
+    // 11. Factory-ready SMT Assembly Drawings (assembly_top.svg + optional assembly_bot.svg)
+    let assembly_top_svg = out_dir.join("assembly_top.svg");
+    fs::write(&assembly_top_svg, generate_assembly_svg(circuit, board, false))
+        .map_err(|e| format!("write assembly_top.svg: {e}"))?;
+    let assembly_bot_svg = if board.placements.iter().any(|p| p.bottom) {
+        let p = out_dir.join("assembly_bot.svg");
+        fs::write(&p, generate_assembly_svg(circuit, board, true))
+            .map_err(|e| format!("write assembly_bot.svg: {e}"))?;
+        Some(p)
+    } else {
+        None
+    };
+
     Ok(ExportManifest {
         out_dir: out_dir.to_path_buf(),
         gerber_files,
@@ -225,6 +240,8 @@ pub fn export_all_manufacturing(
         model_3d_glb,
         spice_cir,
         ipc_d356,
+        assembly_top_svg,
+        assembly_bot_svg,
     })
 }
 
@@ -590,13 +607,14 @@ pub fn generate_cpl_csv(circuit: &Circuit, board: &PcbBoard) -> String {
         let p = &circuit.parts[pl.part_idx];
         let _ = writeln!(
             out,
-            "{},\"{}\",\"{}\",{:.4}mm,{:.4}mm,{:.1},top",
+            "{},\"{}\",\"{}\",{:.4}mm,{:.4}mm,{:.1},{}",
             p.designator,
             p.value_str,
             p.spec.footprint_name,
             pl.x,
             board.height_mm - pl.y,
-            pl.rot_deg
+            pl.rot_deg,
+            if pl.bottom { "bottom" } else { "top" }
         );
     }
     out
@@ -1458,6 +1476,9 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
                 let tol = tol_override.unwrap_or(0.05) * 100.0;
                 let _ = writeln!(s, "* worst-case corner temp={t_min_c:.1}C..{t_max_c:.1}C tol={tol:.2}%");
             }
+            AnalysisSpec::Stability { min_pm_deg, min_gm_db, .. } => {
+                let _ = writeln!(s, "* stability audit min_pm={min_pm_deg:.1}deg min_gm={min_gm_db:.1}dB");
+            }
         }
     }
 
@@ -1626,6 +1647,240 @@ pub fn validate_ipc_d356_syntax(content: &str) -> Result<usize, String> {
         return Err("IPC-D-356 missing '999' end-of-file record".to_string());
     }
     Ok(test_records)
+}
+
+fn svg_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Generate a factory-ready SMT Assembly Drawing SVG (`assembly_top.svg` / `assembly_bot.svg`)
+/// with board outline, mounting/THT holes, optical fiducials, Pin-1 polarity dots & corner chamfers,
+/// auto-centered/rotated RefDes labels, and an engineering title block.
+pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: bool) -> String {
+    let bw = board.width_mm;
+    let bh = board.height_mm;
+    let pad_l = 8.0_f64;
+    let pad_t = 8.0_f64;
+    let pad_r = 8.0_f64;
+    let title_h = 12.0_f64;
+    let pad_b = 4.0 + title_h;
+    let vw = bw + pad_l + pad_r;
+    let vh = bh + pad_t + pad_b;
+    let scale_px = 7.0_f64;
+
+    let top_cnt = board.placements.iter().filter(|p| !p.bottom).count();
+    let bot_cnt = board.placements.iter().filter(|p| p.bottom).count();
+    let side_cnt = if bottom_side { bot_cnt } else { top_cnt };
+    let side_lbl = if bottom_side {
+        "BOTTOM SIDE (B.Fab, MIRRORED)"
+    } else {
+        "TOP SIDE (F.Fab)"
+    };
+
+    let map_x = |x_mm: f64| -> f64 {
+        if bottom_side {
+            pad_l + (bw - x_mm)
+        } else {
+            pad_l + x_mm
+        }
+    };
+    let map_y = |y_mm: f64| -> f64 { pad_t + y_mm };
+
+    let mut s = String::with_capacity(8192);
+    let _ = writeln!(
+        s,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vw:.2} {vh:.2}" width="{:.0}" height="{:.0}">"##,
+        vw * scale_px,
+        vh * scale_px
+    );
+    let _ = writeln!(
+        s,
+        r##"<style>text{{font-family:monospace;fill:#111827}}.edge{{fill:#ffffff;stroke:#111827;stroke-width:0.35}}.dim{{stroke:#64748b;stroke-width:0.15}}.cy{{fill:none;stroke:#94a3b8;stroke-width:0.10;stroke-dasharray:0.5 0.35}}.body{{fill:#f8fafc;stroke:#1e293b;stroke-width:0.22}}.pin1-dot{{fill:#dc2626}}.fid{{fill:#0284c7}}.fid-r{{fill:none;stroke:#0284c7;stroke-width:0.16}}.hole{{fill:#e2e8f0;stroke:#334155;stroke-width:0.18}}.refdes{{font-weight:700;text-anchor:middle;dominant-baseline:central}}.tb{{fill:#f1f5f9;stroke:#334155;stroke-width:0.25}}</style>"##
+    );
+    let _ = writeln!(s, r##"<rect x="0" y="0" width="{vw:.2}" height="{vh:.2}" fill="#ffffff"/>"##);
+
+    // 1. Board outline + dimension ticks
+    let _ = writeln!(
+        s,
+        r##"<rect class="edge" x="{pad_l:.2}" y="{pad_t:.2}" width="{bw:.2}" height="{bh:.2}" rx="0.6"/>"##
+    );
+    let dim_y = pad_t - 3.0;
+    let _ = writeln!(
+        s,
+        r##"<line class="dim" x1="{pad_l:.2}" y1="{dim_y:.2}" x2="{:.2}" y2="{dim_y:.2}"/><text x="{:.2}" y="{:.2}" font-size="2.0" text-anchor="middle">{bw:.1} mm</text>"##,
+        pad_l + bw,
+        pad_l + bw * 0.5,
+        dim_y - 0.8
+    );
+    let dim_x = pad_l + bw + 3.0;
+    let _ = writeln!(
+        s,
+        r##"<line class="dim" x1="{dim_x:.2}" y1="{pad_t:.2}" x2="{dim_x:.2}" y2="{:.2}"/><text x="{:.2}" y="{:.2}" font-size="2.0" text-anchor="middle" transform="rotate(90 {:.2} {:.2})">{bh:.1} mm</text>"##,
+        pad_t + bh,
+        dim_x + 1.8,
+        pad_t + bh * 0.5,
+        dim_x + 1.8,
+        pad_t + bh * 0.5
+    );
+
+    // 2. Optical Fiducial targets (3 asymmetric corners)
+    let fm = 2.6_f64.min(bw * 0.12).min(bh * 0.12);
+    for (fx, fy) in [(fm, fm), (bw - fm, fm), (fm, bh - fm)] {
+        let cx = map_x(fx);
+        let cy = map_y(fy);
+        let _ = writeln!(
+            s,
+            r##"<g class="fiducial"><circle class="fid-r" cx="{cx:.2}" cy="{cy:.2}" r="1.0"/><circle class="fid" cx="{cx:.2}" cy="{cy:.2}" r="0.45"/><line class="fid-r" x1="{:.2}" y1="{cy:.2}" x2="{:.2}" y2="{cy:.2}"/><line class="fid-r" x1="{cx:.2}" y1="{:.2}" x2="{cx:.2}" y2="{:.2}"/></g>"##,
+            cx - 1.35,
+            cx + 1.35,
+            cy - 1.35,
+            cy + 1.35
+        );
+    }
+
+    // 3. Through-hole / Mounting drill holes
+    for pad in &board.pads {
+        if let Some(d) = pad.drill {
+            let cx = map_x(pad.x);
+            let cy = map_y(pad.y);
+            let r = (d * 0.5).max(0.25);
+            let _ = writeln!(
+                s,
+                r##"<g class="drill-hole"><circle class="hole" cx="{cx:.2}" cy="{cy:.2}" r="{r:.2}"/><line class="dim" x1="{:.2}" y1="{cy:.2}" x2="{:.2}" y2="{cy:.2}"/><line class="dim" x1="{cx:.2}" y1="{:.2}" x2="{cx:.2}" y2="{:.2}"/></g>"##,
+                cx - r - 0.3,
+                cx + r + 0.3,
+                cy - r - 0.3,
+                cy + r + 0.3
+            );
+        }
+    }
+
+    // 4. Components on requested side: courtyard, body outline with Pin-1 chamfer, Pin-1 dot, auto-rotated RefDes
+    for pl in &board.placements {
+        if pl.bottom != bottom_side {
+            continue;
+        }
+        let part = &circuit.parts[pl.part_idx];
+        let cy_r = pl.courtyard(circuit);
+        let br = pl.body_rect(circuit);
+        let x0 = map_x(if bottom_side { br.max_x } else { br.min_x });
+        let y0 = map_y(br.min_y);
+        let w = br.width().max(0.8);
+        let h = br.height().max(0.8);
+
+        let cx0 = map_x(if bottom_side { cy_r.max_x } else { cy_r.min_x });
+        let cy0 = map_y(cy_r.min_y);
+        let _ = writeln!(
+            s,
+            r##"<rect class="cy" x="{cx0:.2}" y="{cy0:.2}" width="{:.2}" height="{:.2}"/>"##,
+            cy_r.width(),
+            cy_r.height()
+        );
+
+        // Locate physical Pin-1 position on this side
+        let (p1x, p1y) = if let Some(pin0) = part.spec.pins.first() {
+            let off = Point::new(pin0.pad_x, pin0.pad_y).rotate_deg(pl.rot_deg);
+            (map_x(pl.x + off.x), map_y(pl.y + off.y))
+        } else {
+            (x0 + 0.3, y0 + 0.3)
+        };
+
+        // Draw body outline with 45° Pin-1 corner chamfer when large enough
+        if w >= 1.4 && h >= 1.4 {
+            let ch = (w.min(h) * 0.24).clamp(0.35, 1.2);
+            let near_left = (p1x - x0).abs() <= (p1x - (x0 + w)).abs();
+            let near_top = (p1y - y0).abs() <= (p1y - (y0 + h)).abs();
+            let pts = match (near_left, near_top) {
+                (true, true) => format!(
+                    "{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}",
+                    x0 + ch, y0, x0 + w, y0, x0 + w, y0 + h, x0, y0 + h, x0, y0 + ch
+                ),
+                (false, true) => format!(
+                    "{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}",
+                    x0, y0, x0 + w - ch, y0, x0 + w, y0 + ch, x0 + w, y0 + h, x0, y0 + h
+                ),
+                (true, false) => format!(
+                    "{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}",
+                    x0, y0, x0 + w, y0, x0 + w, y0 + h, x0 + ch, y0 + h, x0, y0 + h - ch
+                ),
+                (false, false) => format!(
+                    "{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}",
+                    x0, y0, x0 + w, y0, x0 + w, y0 + h - ch, x0 + w - ch, y0 + h, x0, y0 + h
+                ),
+            };
+            let _ = writeln!(s, r##"<polygon class="body" points="{pts}"/>"##);
+        } else {
+            let _ = writeln!(
+                s,
+                r##"<rect class="body" x="{x0:.2}" y="{y0:.2}" width="{w:.2}" height="{h:.2}"/>"##
+            );
+        }
+
+        // Pin-1 polarity dot
+        let dot_r = (w.min(h) * 0.14).clamp(0.18, 0.42);
+        let dx = p1x.clamp(x0 + dot_r + 0.1, x0 + w - dot_r - 0.1);
+        let dy = p1y.clamp(y0 + dot_r + 0.1, y0 + h - dot_r - 0.1);
+        let _ = writeln!(
+            s,
+            r##"<circle class="pin1-dot" cx="{dx:.2}" cy="{dy:.2}" r="{dot_r:.2}"/>"##
+        );
+
+        // Auto-centered & auto-rotated RefDes label
+        let bx = x0 + w * 0.5;
+        let by = y0 + h * 0.5;
+        let vertical = h > w * 1.35;
+        let span = if vertical { h } else { w };
+        let chars = part.designator.len().max(2) as f64;
+        let fs = (span / (chars * 0.72)).min((if vertical { w } else { h }) * 0.65).clamp(0.75, 2.4);
+        let ref_txt = svg_esc(&part.designator);
+        if vertical {
+            let _ = writeln!(
+                s,
+                r##"<text class="refdes" x="{bx:.2}" y="{by:.2}" font-size="{fs:.2}" transform="rotate(-90 {bx:.2} {by:.2})">{ref_txt}</text>"##
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                r##"<text class="refdes" x="{bx:.2}" y="{by:.2}" font-size="{fs:.2}">{ref_txt}</text>"##
+            );
+        }
+    }
+
+    // 5. Engineering Assembly Title Block
+    let tb_y = pad_t + bh + 2.5;
+    let tb_w = bw.max(40.0);
+    let _ = writeln!(
+        s,
+        r##"<g class="title-block"><rect class="tb" x="{pad_l:.2}" y="{tb_y:.2}" width="{tb_w:.2}" height="9.5"/>"##
+    );
+    let _ = writeln!(
+        s,
+        r##"<text x="{:.2}" y="{:.2}" font-size="2.3" font-weight="700">{} — {side_lbl}</text>"##,
+        pad_l + 1.5,
+        tb_y + 3.4,
+        svg_esc(&circuit.board.name)
+    );
+    let _ = writeln!(
+        s,
+        r##"<text x="{:.2}" y="{:.2}" font-size="1.7">Size: {bw:.1}x{bh:.1}mm ({}L) | Side: {side_cnt} | Top: {top_cnt} | Bot: {bot_cnt} | Total: {} | kirch v{}</text></g>"##,
+        pad_l + 1.5,
+        tb_y + 7.2,
+        board.layers,
+        board.placements.len(),
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = writeln!(s, "</svg>");
+    s
 }
 
 /// Deterministic RFC-4122-style UUID generator for reproducible Git-friendly KiCad files.

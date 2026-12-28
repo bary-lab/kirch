@@ -229,6 +229,20 @@ pub struct DcSweepResult {
     pub traces: BTreeMap<String, Vec<f64>>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StabilityMetrics {
+    /// Unity-gain crossover frequency (`0 dB`) interpolated in log-frequency space.
+    pub unity_gain_hz: Option<f64>,
+    /// Phase margin at `unity_gain_hz` in degrees (`180° + phase_rel(f_ugf)`).
+    pub phase_margin_deg: Option<f64>,
+    /// `-180°` phase crossover frequency interpolated in log-frequency space.
+    pub phase_180_hz: Option<f64>,
+    /// Gain margin at `phase_180_hz` in dB (`-mag_db(f_180)`).
+    pub gain_margin_db: Option<f64>,
+    /// Resonant peaking above low-frequency passband gain in dB (`>= 0.0`).
+    pub resonant_peaking_db: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct AcResult {
     pub input_source: String,
@@ -239,6 +253,7 @@ pub struct AcResult {
     pub passband_db: f64,
     pub cutoff_3db_hz: Option<f64>,
     pub phase_at_cutoff_deg: Option<f64>,
+    pub stability: StabilityMetrics,
 }
 
 #[derive(Debug, Clone)]
@@ -1941,6 +1956,9 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     probes,
                 )?;
                 report.worst_case_corners.push(wc);
+            }
+            AnalysisSpec::Stability { .. } => {
+                // Stability margins are extracted on every AC curve and audited via `audit_ac_stability`
             }
         }
     }

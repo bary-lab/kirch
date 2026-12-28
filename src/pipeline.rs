@@ -28,7 +28,9 @@ impl Timer {
     }
 }
 
-use crate::check::{Diagnostic, EvalReport, autofix_high_current_net_widths, evaluate_hardware};
+use crate::check::{
+    Diagnostic, EvalReport, audit_ac_stability, autofix_high_current_net_widths, evaluate_hardware,
+};
 use crate::circuit::Circuit;
 use crate::dfm::{analyze_dfm, dfm_to_json};
 use crate::dsl::parse_kirch_with_base_dir;
@@ -135,6 +137,7 @@ pub fn run_full_build_opts(
     generate_copper_pours(&circuit, &mut board);
     place_silkscreen_labels(&circuit, &mut board);
     let mut eval = evaluate_hardware(&circuit, &mut board, autofix);
+    eval.si_diags.extend(audit_ac_stability(&circuit, &sim));
     if !ampacity_notes.is_empty() {
         eval.autofix_attempts += ampacity_notes.len();
         eval.autofix_applied.extend(ampacity_notes);
@@ -452,6 +455,43 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                         .map(|p| Json::Number((p * 100.0).round() / 100.0))
                         .unwrap_or(Json::Null),
                 ),
+                (
+                    "stability",
+                    Json::obj(vec![
+                        (
+                            "unity_gain_hz",
+                            a.stability
+                                .unity_gain_hz
+                                .map(|f| Json::Number((f * 100.0).round() / 100.0))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "phase_margin_deg",
+                            a.stability
+                                .phase_margin_deg
+                                .map(|p| Json::Number((p * 100.0).round() / 100.0))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "phase_180_hz",
+                            a.stability
+                                .phase_180_hz
+                                .map(|f| Json::Number((f * 100.0).round() / 100.0))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "gain_margin_db",
+                            a.stability
+                                .gain_margin_db
+                                .map(|g| Json::Number((g * 100.0).round() / 100.0))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "resonant_peaking_db",
+                            Json::Number((a.stability.resonant_peaking_db * 100.0).round() / 100.0),
+                        ),
+                    ]),
+                ),
             ])
         })
         .collect();
@@ -762,6 +802,16 @@ pub fn outcome_to_json(out: &BuildOutcome) -> Json {
                 ("kicad_sch", Json::str_val(out.artifacts.export.kicad_sch.display().to_string())),
                 ("kicad_pcb", Json::str_val(out.artifacts.export.kicad_pcb.display().to_string())),
                 ("model_3d_glb", Json::str_val(out.artifacts.export.model_3d_glb.display().to_string())),
+                ("assembly_top_svg", Json::str_val(out.artifacts.export.assembly_top_svg.display().to_string())),
+                (
+                    "assembly_bot_svg",
+                    out.artifacts
+                        .export
+                        .assembly_bot_svg
+                        .as_ref()
+                        .map(|p| Json::str_val(p.display().to_string()))
+                        .unwrap_or(Json::Null),
+                ),
                 (
                     "html_viewer",
                     out.artifacts

@@ -815,6 +815,7 @@ impl Parser {
             let mut params = BTreeMap::new();
             let mut p_exprs = BTreeMap::new();
             let mut fixed_placement: Option<(f64, f64, f64)> = None;
+            let mut on_bottom = false;
 
             if matches!(self.peek().kind, TokKind::Eq) {
                 self.bump();
@@ -864,18 +865,32 @@ impl Parser {
                     self.expect_tok(&TokKind::RParen)?;
                 } else if matches!(self.peek().kind, TokKind::At) {
                     self.bump();
-                    self.expect_tok(&TokKind::LParen)?;
-                    let x = self.expect_eng()?;
-                    self.expect_tok(&TokKind::Comma)?;
-                    let y = self.expect_eng()?;
-                    let rot = if matches!(self.peek().kind, TokKind::Comma) {
+                    if let TokKind::Ident(side) = self.peek().kind.clone() {
                         self.bump();
-                        self.expect_eng()?
+                        if matches!(side.to_ascii_lowercase().as_str(), "bottom" | "bot" | "back" | "b") {
+                            on_bottom = true;
+                        }
                     } else {
-                        0.0
-                    };
-                    self.expect_tok(&TokKind::RParen)?;
-                    fixed_placement = Some((x, y, rot));
+                        self.expect_tok(&TokKind::LParen)?;
+                        let x = self.expect_eng()?;
+                        self.expect_tok(&TokKind::Comma)?;
+                        let y = self.expect_eng()?;
+                        let rot = if matches!(self.peek().kind, TokKind::Comma) {
+                            self.bump();
+                            self.expect_eng()?
+                        } else {
+                            0.0
+                        };
+                        if matches!(self.peek().kind, TokKind::Comma) {
+                            self.bump();
+                            let (side, _, _) = self.expect_atom()?;
+                            if matches!(side.to_ascii_lowercase().as_str(), "bottom" | "bot" | "back" | "b") {
+                                on_bottom = true;
+                            }
+                        }
+                        self.expect_tok(&TokKind::RParen)?;
+                        fixed_placement = Some((x, y, rot));
+                    }
                 } else {
                     break;
                 }
@@ -890,6 +905,7 @@ impl Parser {
                 numeric_value,
                 params,
                 fixed_placement,
+                on_bottom,
             });
             if let Some(ref mut expr_list) = part_param_exprs {
                 expr_list.push(p_exprs);
@@ -1329,6 +1345,44 @@ impl Parser {
                         t_max_c,
                         tol_override,
                         probes,
+                    });
+                }
+                "stability" | "stab" => {
+                    // stability [output(VOUT)] [min_pm=45] [min_gm=6] [max_peak=6]
+                    let mut min_pm_deg = 45.0_f64;
+                    let mut min_gm_db = 6.0_f64;
+                    let mut max_peaking_db = 6.0_f64;
+                    let mut output_net: Option<String> = None;
+                    loop {
+                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
+                            && let TokKind::Ident(k) = self.peek().kind.clone()
+                        {
+                            self.bump();
+                            self.expect_tok(&TokKind::Eq)?;
+                            let v = self.expect_eng()?;
+                            match k.to_ascii_lowercase().as_str() {
+                                "pm" | "min_pm" | "phase_margin" => min_pm_deg = v.clamp(0.0, 180.0),
+                                "gm" | "min_gm" | "gain_margin" => min_gm_db = v.clamp(0.0, 60.0),
+                                "peak" | "max_peak" | "peaking" => max_peaking_db = v.clamp(0.0, 40.0),
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone()
+                            && matches!(next_kw.to_ascii_lowercase().as_str(), "output" | "out" | "probe")
+                        {
+                            self.bump();
+                            let list = self.parse_name_list_parens()?;
+                            output_net = list.first().cloned();
+                            continue;
+                        }
+                        break;
+                    }
+                    sim.analyses.push(AnalysisSpec::Stability {
+                        min_pm_deg,
+                        min_gm_db,
+                        max_peaking_db,
+                        output_net,
                     });
                 }
                 "noise" => {

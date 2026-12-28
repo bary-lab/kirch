@@ -5,8 +5,8 @@ use std::f64::consts::PI;
 
 use crate::math::{Complex64, solve_linear_complex};
 use crate::spice::{
-    AcResult, NoiseResult, SParamPoint, SParamResult, SpiceElem, SpiceNetlist, diode_iv,
-    ldo_reg_eval, vswitch_eval,
+    AcResult, NoiseResult, SParamPoint, SParamResult, SpiceElem, SpiceNetlist, StabilityMetrics,
+    diode_iv, ldo_reg_eval, vswitch_eval,
 };
 
 const VT: f64 = 0.025_851_99;
@@ -250,6 +250,78 @@ fn assemble_ac_system(
     (a, b, ref_mag)
 }
 
+/// Compute Bode loop-stability margins (UGF, Phase Margin, -180° crossover, Gain Margin, Resonant Peaking)
+/// using log-frequency linear interpolation for high crossover accuracy.
+pub fn compute_bode_stability(
+    freqs_hz: &[f64],
+    mag_db: &[f64],
+    phase_deg: &[f64],
+    passband_db: f64,
+) -> StabilityMetrics {
+    let n = freqs_hz.len().min(mag_db.len()).min(phase_deg.len());
+    if n < 2 {
+        return StabilityMetrics::default();
+    }
+
+    let max_mag_db = mag_db[..n]
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let resonant_peaking_db = if max_mag_db.is_finite() {
+        (max_mag_db - passband_db).max(0.0)
+    } else {
+        0.0
+    };
+
+    // Align DC/low-frequency phase offset (handles inverting stages starting at ±180° cleanly)
+    let phase_base = (phase_deg[0] / 180.0).round() * 180.0;
+
+    let mut unity_gain_hz = None;
+    let mut phase_margin_deg = None;
+    let mut phase_180_hz = None;
+    let mut gain_margin_db = None;
+
+    // Unity-gain crossover (0 dB downward crossing when curve actually rises above 0.25 dB)
+    if max_mag_db > 0.25 {
+        for i in 1..n {
+            let m0 = mag_db[i - 1];
+            let m1 = mag_db[i];
+            if m0 >= 0.0 && m1 <= 0.0 && (m0 - m1).abs() > 1e-12 {
+                let t = ((0.0 - m0) / (m1 - m0)).clamp(0.0, 1.0);
+                let lf = freqs_hz[i - 1].log10() + t * (freqs_hz[i].log10() - freqs_hz[i - 1].log10());
+                let ph0 = phase_deg[i - 1] - phase_base;
+                let ph1 = phase_deg[i] - phase_base;
+                let ph_ugf = ph0 + t * (ph1 - ph0);
+                unity_gain_hz = Some(10.0_f64.powf(lf));
+                phase_margin_deg = Some(180.0 + ph_ugf);
+                break;
+            }
+        }
+    }
+
+    // -180° phase crossover (relative to DC phase reference)
+    for i in 1..n {
+        let p0 = phase_deg[i - 1] - phase_base;
+        let p1 = phase_deg[i] - phase_base;
+        if p0 >= -180.0 && p1 <= -180.0 && (p0 - p1).abs() > 1e-12 {
+            let t = ((-180.0 - p0) / (p1 - p0)).clamp(0.0, 1.0);
+            let lf = freqs_hz[i - 1].log10() + t * (freqs_hz[i].log10() - freqs_hz[i - 1].log10());
+            let m_180 = mag_db[i - 1] + t * (mag_db[i] - mag_db[i - 1]);
+            phase_180_hz = Some(10.0_f64.powf(lf));
+            gain_margin_db = Some(-m_180);
+            break;
+        }
+    }
+
+    StabilityMetrics {
+        unity_gain_hz,
+        phase_margin_deg,
+        phase_180_hz,
+        gain_margin_db,
+        resonant_peaking_db,
+    }
+}
+
 /// Run logarithmic AC frequency sweep linearized around the DC operating point `x_op`.
 pub(crate) fn run_ac_analysis(
     netlist: &SpiceNetlist,
@@ -332,6 +404,8 @@ pub(crate) fn run_ac_analysis(
         }
     }
 
+    let stability = compute_bode_stability(&freqs_hz, &mag_db, &phase_deg, passband_db);
+
     Ok(AcResult {
         input_source: input_source.to_string(),
         output_net: output_net.to_string(),
@@ -341,6 +415,7 @@ pub(crate) fn run_ac_analysis(
         passband_db,
         cutoff_3db_hz,
         phase_at_cutoff_deg,
+        stability,
     })
 }
 

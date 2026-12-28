@@ -558,10 +558,13 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
         }
     }
 
-    // 9. Component courtyard-to-courtyard overlap (prevents SMT pick-and-place nozzle collisions)
+    // 9. Component courtyard-to-courtyard overlap (same side only; prevents SMT pick-and-place nozzle collisions)
     for i in 0..board.placements.len() {
         let ra = board.placements[i].courtyard(circuit);
         for j in (i + 1)..board.placements.len() {
+            if board.placements[i].bottom != board.placements[j].bottom {
+                continue;
+            }
             let rb = board.placements[j].courtyard(circuit);
             let ox = ra.max_x.min(rb.max_x) - ra.min_x.max(rb.min_x);
             let oy = ra.max_y.min(rb.max_y) - ra.min_y.max(rb.min_y);
@@ -592,6 +595,9 @@ fn separate_overlapping_courtyards(circuit: &Circuit, board: &mut PcbBoard) -> u
         let n = board.placements.len();
         for i in 0..n {
             for j in (i + 1)..n {
+                if board.placements[i].bottom != board.placements[j].bottom {
+                    continue;
+                }
                 let ra = board.placements[i].courtyard(circuit);
                 let rb = board.placements[j].courtyard(circuit);
                 let ox = ra.max_x.min(rb.max_x) - ra.min_x.max(rb.min_x);
@@ -947,6 +953,73 @@ pub fn evaluate_hardware(
         autofix_attempts,
         autofix_applied,
     }
+}
+
+/// Audit AC loop-stability margins (`SIM-STAB` when Phase Margin < 45°, Gain Margin < 6 dB,
+/// or resonant peaking exceeds threshold). Honors explicit `stability` directives in `sim { ... }`.
+pub fn audit_ac_stability(circuit: &Circuit, sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let cfg = circuit.sim.analyses.iter().find_map(|a| {
+        if let crate::circuit::AnalysisSpec::Stability {
+            min_pm_deg,
+            min_gm_db,
+            max_peaking_db,
+            output_net,
+        } = a
+        {
+            Some((*min_pm_deg, *min_gm_db, *max_peaking_db, output_net.clone()))
+        } else {
+            None
+        }
+    });
+    let (min_pm, min_gm, max_peak, target_net) =
+        cfg.unwrap_or((45.0, 6.0, 6.0, None));
+
+    for ac in &sim.ac {
+        if let Some(ref tn) = target_net
+            && !ac.output_net.eq_ignore_ascii_case(tn)
+        {
+            continue;
+        }
+        let st = &ac.stability;
+        if let (Some(ugf), Some(pm)) = (st.unity_gain_hz, st.phase_margin_deg)
+            && pm < min_pm
+        {
+            diags.push(Diagnostic {
+                code: "SIM-STAB".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "Low phase margin on '{}': PM={pm:.1}° < {min_pm:.1}° at UGF={}",
+                    ac.output_net,
+                    crate::math::format_eng(ugf, "Hz")
+                ),
+            });
+        }
+        if let (Some(f180), Some(gm)) = (st.phase_180_hz, st.gain_margin_db)
+            && gm < min_gm
+        {
+            diags.push(Diagnostic {
+                code: "SIM-STAB".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "Low gain margin on '{}': GM={gm:.1}dB < {min_gm:.1}dB at f180={}",
+                    ac.output_net,
+                    crate::math::format_eng(f180, "Hz")
+                ),
+            });
+        }
+        if st.resonant_peaking_db > max_peak {
+            diags.push(Diagnostic {
+                code: "SIM-STAB".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "Excessive resonant peaking on '{}': +{:.2}dB > +{max_peak:.1}dB (underdamped response)",
+                    ac.output_net, st.resonant_peaking_db
+                ),
+            });
+        }
+    }
+    diags
 }
 
 #[cfg(test)]

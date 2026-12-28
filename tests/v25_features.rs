@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::Command;
 
-use kirch::check::{Severity, autofix_high_current_net_widths, evaluate_hardware, run_drc, run_erc};
+use kirch::check::{
+    Severity, audit_ac_stability, autofix_high_current_net_widths, evaluate_hardware, run_drc,
+    run_erc,
+};
 use kirch::dfm::analyze_dfm;
 use kirch::diff::{diff_circuits, format_diff_text};
 use kirch::dsl::parse_kirch;
@@ -24,10 +27,11 @@ use kirch::pipeline::{run_full_build, sim_to_json};
 use kirch::router::route_pcb;
 use kirch::si::{ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c, microstrip_crosstalk_kb};
 use kirch::spice::run_all_simulations;
+use kirch::spice_ac::compute_bode_stability;
 use kirch::wasm_api::{
     bom_dsl_json, compile_and_render_svg, compile_and_simulate_json, diff_dsl_json,
-    evaluate_dsl_json, export_ipc_d356, export_spice_cir, export_touchstone_s2p,
-    import_kicad_sch_dsl, inspect_dsl_json,
+    evaluate_dsl_json, export_assembly_svg, export_ipc_d356, export_spice_cir,
+    export_touchstone_s2p, import_kicad_sch_dsl, inspect_dsl_json,
 };
 
 #[test]
@@ -1566,4 +1570,220 @@ fn test_v258_tp_1mm_testpoint_and_ict_test_coverage_audit() {
         "unexpected inspect output:\n{txt}"
     );
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v259_bode_loop_stability_margins_exact_analytical_and_sim_stab() {
+    // 1. Exact analytical 3-pole loop gain: T(s) = A0 / ((1 + s/w1)(1 + s/w2)(1 + s/w3))
+    //    A0 = 100 (40 dB), f1 = 100 Hz, f2 = 2 kHz, f3 = 20 kHz
+    //    Exact -180° crossover: f180 = sqrt(f1*f2 + f2*f3 + f3*f1) = sqrt(42_200_000) = 6496.1527 Hz
+    let a0 = 100.0_f64;
+    let (f1, f2, f3) = (100.0_f64, 2000.0_f64, 20_000.0_f64);
+    let eval_mag = |f: f64| -> f64 {
+        a0 / ((1.0 + (f / f1).powi(2)).sqrt()
+            * (1.0 + (f / f2).powi(2)).sqrt()
+            * (1.0 + (f / f3).powi(2)).sqrt())
+    };
+    let eval_ph = |f: f64| -> f64 {
+        -((f / f1).atan() + (f / f2).atan() + (f / f3).atan()).to_degrees()
+    };
+
+    let f180_exact = (f1 * f2 + f2 * f3 + f3 * f1).sqrt();
+    let gm_exact_db = -20.0 * eval_mag(f180_exact).log10();
+    // Exact UGF via bisection on |T(jf)| = 1
+    let (mut lo, mut hi) = (100.0_f64, 100_000.0_f64);
+    for _ in 0..80 {
+        let mid = (lo * hi).sqrt();
+        if eval_mag(mid) > 1.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let ugf_exact = (lo * hi).sqrt();
+    let pm_exact_deg = 180.0 + eval_ph(ugf_exact);
+
+    let pts = 300usize;
+    let mut freqs = Vec::with_capacity(pts);
+    let mut mags = Vec::with_capacity(pts);
+    let mut phases = Vec::with_capacity(pts);
+    for k in 0..pts {
+        let f = 10.0_f64.powf(1.0 + (k as f64 / (pts - 1) as f64) * 5.0);
+        freqs.push(f);
+        mags.push(20.0 * eval_mag(f).log10());
+        phases.push(eval_ph(f));
+    }
+    let st = compute_bode_stability(&freqs, &mags, &phases, mags[0]);
+    let ugf = st.unity_gain_hz.expect("ugf");
+    let pm = st.phase_margin_deg.expect("pm");
+    let f180 = st.phase_180_hz.expect("f180");
+    let gm = st.gain_margin_db.expect("gm");
+
+    assert!(
+        ((ugf - ugf_exact) / ugf_exact).abs() * 100.0 < 0.5,
+        "UGF={ugf:.2}Hz vs exact {ugf_exact:.2}Hz"
+    );
+    assert!(
+        (pm - pm_exact_deg).abs() < 0.5,
+        "PM={pm:.2}° vs exact {pm_exact_deg:.2}°"
+    );
+    assert!(
+        ((f180 - f180_exact) / f180_exact).abs() * 100.0 < 0.5,
+        "f180={f180:.2}Hz vs exact {f180_exact:.2}Hz"
+    );
+    assert!(
+        (gm - gm_exact_db).abs() < 0.2,
+        "GM={gm:.3}dB vs exact {gm_exact_db:.3}dB"
+    );
+
+    // 2. Real SPICE AC simulation on underdamped RLC resonator (Q = 10 => ~20 dB peaking)
+    //    AND 3-pole high-gain amplifier (PM < 45°, GM < 6 dB) must trigger `SIM-STAB`
+    let unstable_dsl = r#"
+        board "Underdamped Resonator & 3-Pole Loop" { size: 40mm x 30mm }
+        parts {
+            R1: res_0603 = 10
+            L1: ind_0805 = 10mH
+            C1: cap_0603 = 1uF
+            U1: opamp_soic8 = OPA_LOW_PM (aol=1000, gbw=100kHz)
+            RA: res_0603 = 1k
+            RB: res_0603 = 10k
+            RF1: res_0603 = 10k
+            CF1: cap_0603 = 10nF
+            RF2: res_0603 = 10k
+            CF2: cap_0603 = 10nF
+        }
+        nets {
+            VIN   { R1.1, U1.INP }
+            N_RL  { R1.2, L1.1 }
+            VRES  { L1.2, C1.1 }
+            VCC   { U1.VCC }
+            VEE   { U1.VEE }
+            VFB   { U1.INM, RA.1, RB.1 }
+            VAMP  { U1.OUT, RB.2, RF1.1 }
+            VP1   { RF1.2, CF1.1, RF2.1 }
+            VLOOP { RF2.2, CF2.1 }
+            GND   { C1.2, RA.2, CF1.2, CF2.2 } @pour
+        }
+        sim {
+            supply VCC = dc(12V)
+            supply VEE = dc(-12V)
+            supply VIN = ac(mag=1, dc=0V)
+            ac 10Hz..500kHz pts 240 input(V_VIN) output(VRES)
+            ac 10Hz..500kHz pts 240 input(V_VIN) output(VLOOP)
+            stability min_pm=45 min_gm=6 max_peak=6
+        }
+    "#;
+    let c_un = parse_kirch(unstable_dsl).expect("parse unstable");
+    let sim_un = run_all_simulations(&c_un).expect("sim unstable");
+    assert_eq!(sim_un.ac.len(), 2);
+    assert!(
+        sim_un.ac[0].stability.resonant_peaking_db > 12.0,
+        "expected >12dB RLC resonant peaking, got {:.2}dB",
+        sim_un.ac[0].stability.resonant_peaking_db
+    );
+    let stab_loop = &sim_un.ac[1].stability;
+    assert!(
+        stab_loop.phase_margin_deg.is_some_and(|p| p < 45.0),
+        "expected low PM < 45° on 3-pole loop, got {stab_loop:?}"
+    );
+    let diags = audit_ac_stability(&c_un, &sim_un);
+    assert!(
+        diags.iter().filter(|d| d.code == "SIM-STAB").count() >= 2,
+        "expected >=2 SIM-STAB warnings (resonant peaking + low PM/GM), got: {diags:?}"
+    );
+
+    // 3. Clean Butterworth Sallen-Key example must have 0 SIM-STAB warnings (backward compatibility)
+    let sk_src = fs::read_to_string("examples/02_sallen_key_lpf.kirch").expect("read sk");
+    let c_sk = parse_kirch(&sk_src).expect("parse sk");
+    let sim_sk = run_all_simulations(&c_sk).expect("sim sk");
+    let sk_diags = audit_ac_stability(&c_sk, &sim_sk);
+    assert!(sk_diags.is_empty(), "Butterworth LPF should have 0 SIM-STAB warnings, got: {sk_diags:?}");
+
+    // 4. JSON serialization exposes `stability` fields
+    let j = sim_to_json(&sim_un);
+    let ac_arr = match j.get("ac") {
+        Some(Json::Array(a)) => a,
+        other => panic!("expected ac array, got {other:?}"),
+    };
+    let st_j = ac_arr[1].get("stability").expect("stability object in ac JSON");
+    assert!(st_j.get("unity_gain_hz").and_then(Json::as_f64).is_some());
+    assert!(st_j.get("phase_margin_deg").and_then(Json::as_f64).is_some());
+}
+
+#[test]
+fn test_v259_smt_assembly_svg_pin1_refdes_and_double_sided_export() {
+    // 1. Single-sided board exports `assembly_top.svg` only (`assembly_bot_svg` is None)
+    let ldo_src = fs::read_to_string("examples/01_usbc_ldo.kirch").expect("read ldo");
+    let tmp1 = std::env::temp_dir().join("kirch_v259_asm_single");
+    let _ = fs::remove_dir_all(&tmp1);
+    let out1 = run_full_build(&ldo_src, &tmp1, true).expect("build ldo");
+    assert!(out1.artifacts.export.assembly_top_svg.exists());
+    assert!(out1.artifacts.export.assembly_bot_svg.is_none());
+    let top_svg1 = fs::read_to_string(&out1.artifacts.export.assembly_top_svg).expect("read top svg");
+    assert!(top_svg1.starts_with("<svg ") && top_svg1.trim_end().ends_with("</svg>"));
+    assert!(top_svg1.contains("TOP SIDE (F.Fab)"));
+    assert!(top_svg1.contains(r#"class="pin1-dot""#));
+    assert!(top_svg1.contains(r#"class="fiducial""#));
+    assert!(top_svg1.contains(r#"class="title-block""#));
+    assert!(top_svg1.contains(">U1</text>") && top_svg1.contains(">J1</text>"));
+    let _ = fs::remove_dir_all(&tmp1);
+
+    // 2. Double-sided SMT board exports BOTH `assembly_top.svg` and `assembly_bot.svg` cleanly separated
+    let ds_dsl = r#"
+        board "Double-Sided SMT Node" {
+            size: 46mm x 30mm
+            layers: 2
+        }
+        parts {
+            U1: ldo_sot223 = AMS1117-3.3 @ (22mm, 15mm, 0deg)
+            R1: res_0805 = 1k @ (34mm, 15mm, 90deg)
+            C1: cap_0805 = 10uF @ (12mm, 15mm, 0deg, bottom)
+            R2: res_0603 = 10k @ (30mm, 22mm, 0deg) @bottom
+        }
+        nets {
+            VIN  { U1.IN, C1.1 } @power(width=0.5mm)
+            V3V3 { U1.OUT, R1.1, R2.1 } @power(width=0.4mm)
+            GND  { U1.GND, C1.2, R1.2, R2.2 } @pour
+        }
+        sim { supply VIN = dc(5V); op }
+    "#;
+    let tmp2 = std::env::temp_dir().join("kirch_v259_asm_double");
+    let _ = fs::remove_dir_all(&tmp2);
+    let out2 = run_full_build(ds_dsl, &tmp2, true).expect("build double-sided");
+    assert_eq!(out2.eval.erc_errors(), 0, "ERC errors: {:?}", out2.eval.erc);
+    assert_eq!(out2.eval.drc_errors(), 0, "DRC errors: {:?}", out2.eval.drc);
+
+    let top_p = &out2.artifacts.export.assembly_top_svg;
+    let bot_p = out2
+        .artifacts
+        .export
+        .assembly_bot_svg
+        .as_ref()
+        .expect("assembly_bot.svg must be emitted when bottom parts exist");
+    assert!(top_p.exists() && bot_p.exists());
+
+    let top_svg = fs::read_to_string(top_p).expect("read top svg");
+    let bot_svg = fs::read_to_string(bot_p).expect("read bot svg");
+
+    assert!(top_svg.contains("TOP SIDE (F.Fab)") && top_svg.contains("Top: 2 | Bot: 2 | Total: 4"));
+    assert!(top_svg.contains(">U1</text>") && top_svg.contains(">R1</text>"));
+    assert!(!top_svg.contains(">C1</text>") && !top_svg.contains(">R2</text>"));
+    // Vertical 90deg R1 gets rotated RefDes
+    assert!(top_svg.contains("rotate(-90"), "expected rotated RefDes for vertical R1");
+
+    assert!(bot_svg.contains("BOTTOM SIDE (B.Fab, MIRRORED)") && bot_svg.contains("Top: 2 | Bot: 2 | Total: 4"));
+    assert!(bot_svg.contains(">C1</text>") && bot_svg.contains(">R2</text>"));
+    assert!(!bot_svg.contains(">U1</text>") && !bot_svg.contains(">R1</text>"));
+    assert!(bot_svg.contains(r#"class="pin1-dot""#) && bot_svg.contains(r#"class="fiducial""#));
+
+    // CPL CSV marks top & bottom sides accurately
+    let cpl = fs::read_to_string(&out2.artifacts.export.cpl_file).expect("read CPL");
+    assert!(cpl.contains("U1,") && cpl.contains(",top"));
+    assert!(cpl.contains("C1,") && cpl.contains(",bottom"));
+
+    // WASM in-memory assembly SVG export matches
+    let wasm_bot = export_assembly_svg(ds_dsl, true).expect("wasm export_assembly_svg");
+    assert!(wasm_bot.contains("BOTTOM SIDE (B.Fab, MIRRORED)") && wasm_bot.contains(">C1</text>"));
+
+    let _ = fs::remove_dir_all(&tmp2);
 }

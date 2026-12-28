@@ -321,3 +321,14 @@
   - 内置第 44 种标准封装 **`tp_1mm`**（`PartKind::TestPoint`，1.0 mm 圆形 ENIG SMD 测试焊盘，无塑料 3D 壳体且质量/物料成本归零）。
   - 在 `src/dfm.rs` 新增 `IctCoverageReport`（`total_nets`, `covered_nets`, `testpoint_count`, `tht_accessible_nets`, `test_coverage_pct`, `uncovered_nets`），统计通过专用测试点或通孔引脚可触达的 ICT 针床覆盖率并同步输出至 `dfm_summary` JSON、`kirch inspect` 与 `kirch bom`。
 - **验证状态**：**79/79** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **969,120 B (946.4 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.9` — SPICE 环路稳定性与波特图裕度审计 (`SIM-STAB`) + 厂级 SMT 贴片装配图 (`assembly_top/bot.svg`)
+- **SPICE 环路稳定性与波特图裕度审计 (`src/spice_ac.rs`, `src/spice.rs`, `src/check.rs`, `src/dsl.rs`, `src/pipeline.rs`, `src/main.rs`)**：
+  - 实现 `compute_bode_stability`（自动接入所有 `AcResult.stability`），基于对数频率线性插值高精度提取 Unity-Gain Crossover ($f_{\text{ugf}}$)、Phase Margin ($\text{PM}^\circ$)、$-180^\circ$ Phase Crossover ($f_{180}$)、Gain Margin ($\text{GM dB}$) 及共振峰值（dB）；闭式三极点传递函数理论单测误差全部满足 $f_{\text{ugf}}/f_{180} < 0.5\%$、$\text{PM} < 0.5^\circ$、$\text{GM} < 0.2\text{ dB}$。
+  - 支持在 `sim { ... }` 中声明 `stability [output(NET)] [min_pm=45] [min_gm=6] [max_peak=6]`，通过 `audit_ac_stability` 在 $\text{PM} < 45^\circ$、$\text{GM} < 6\text{ dB}$ 或欠阻尼谐振峰超限时输出 **`SIM-STAB`** 告警（同步接入 `build`/`sim`/`eval` 与 JSON 报表，现有 Sallen-Key 巴特沃斯工程 0 误报）。
+- **厂级 SMT 贴片装配图导出与双面 `@bottom` 支持 (`src/export.rs`, `src/pcb.rs`, `src/circuit.rs`, `src/dsl.rs`, `src/wasm_api.rs`)**：
+  - 支持在 `.kirch` DSL 中为器件标记 `@bottom` 或 `@ (x, y, rot, bottom)` 实现双面贴装（同步贯通 `PadWorld::on_layer`、`DRC-010` 同面校验与 CPL `top`/`bottom` 标注）。
+  - 新增纯 Rust 矢量 `generate_assembly_svg`（随 `export_all_manufacturing` 自动输出 `assembly_top.svg`，若存在背面器件同步水平镜像输出 `assembly_bot.svg`，并提供 `wasm_api::export_assembly_svg`），完整绘制板框与尺寸标尺、安装/通孔十字、3 颗非对称光学 Fiducial 靶、器件外形+虚线 Courtyard、Pin-1 红点与 45° 倒角极性标记、自适应居中/旋转 RefDes 及装配信息标题栏。
+- **验证状态**：**81/81** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,696 B (962.6 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

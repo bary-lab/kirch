@@ -61,6 +61,7 @@ pub struct PadWorld {
     pub h: f64,
     pub shape: PadShape,
     pub drill: Option<f64>,
+    pub on_bottom: bool,
 }
 
 impl PadWorld {
@@ -73,7 +74,9 @@ impl PadWorld {
     }
 
     pub fn on_layer(&self, layer: CopperLayer) -> bool {
-        self.is_through_hole() || layer == CopperLayer::FCu
+        self.is_through_hole()
+            || (!self.on_bottom && layer == CopperLayer::FCu)
+            || (self.on_bottom && layer == CopperLayer::BCu)
     }
 }
 
@@ -85,6 +88,7 @@ pub struct PlacedPart {
     /// Rotation in degrees (normalized to 0, 90, 180, 270).
     pub rot_deg: f64,
     pub fixed: bool,
+    pub bottom: bool,
 }
 
 impl PlacedPart {
@@ -233,6 +237,7 @@ impl PcbBoard {
                     h: ph,
                     shape: pin.pad_shape,
                     drill: pin.drill,
+                    on_bottom: pl.bottom,
                 });
             }
         }
@@ -464,6 +469,7 @@ pub fn auto_place_pcb(circuit: &Circuit, seed_offset: u64) -> PcbBoard {
                 y: fy,
                 rot_deg: norm_rot,
                 fixed: true,
+                bottom: part.on_bottom,
             });
         } else {
             let col = m_idx % cols;
@@ -482,6 +488,7 @@ pub fn auto_place_pcb(circuit: &Circuit, seed_offset: u64) -> PcbBoard {
                 y: snap_grid(y, 0.5),
                 rot_deg: 0.0,
                 fixed: false,
+                bottom: part.on_bottom,
             };
             clamp_inside_board(circuit, &mut pl, bw, bh, edge_m);
             placements.push(pl);
