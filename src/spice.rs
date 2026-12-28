@@ -331,6 +331,22 @@ pub struct FftResult {
     pub enob_bits: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ParamSweepPoint {
+    pub param_value: f64,
+    pub op_voltages: BTreeMap<String, f64>,
+    pub ac_cutoff_hz: Option<f64>,
+    pub ac_passband_db: Option<f64>,
+    pub tran_summary: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParamSweepResult {
+    pub target: String,
+    pub log_scale: bool,
+    pub points: Vec<ParamSweepPoint>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -341,6 +357,7 @@ pub struct SimReport {
     pub monte_carlo: Vec<MonteCarloResult>,
     pub noise: Vec<NoiseResult>,
     pub fft: Vec<FftResult>,
+    pub param_sweeps: Vec<ParamSweepResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -1481,6 +1498,163 @@ pub fn run_dc_op(circuit: &Circuit) -> Result<OpResult, String> {
     Ok(build_op_result(circuit, &netlist, &x, iters))
 }
 
+fn apply_param_sweep_value(circuit: &mut Circuit, target: &str, val: f64) -> Result<(), String> {
+    if let Some((part_des, param_key)) = target.split_once('.') {
+        if let Some(p) = circuit
+            .parts
+            .iter_mut()
+            .find(|p| p.designator.eq_ignore_ascii_case(part_des))
+        {
+            p.params.insert(param_key.to_ascii_lowercase(), val);
+            return Ok(());
+        }
+        return Err(format!("param_sweep target part '{part_des}' not found"));
+    }
+
+    if let Some(p) = circuit
+        .parts
+        .iter_mut()
+        .find(|p| p.designator.eq_ignore_ascii_case(target))
+    {
+        p.numeric_value = Some(val);
+        return Ok(());
+    }
+
+    let v_alias = format!("V_{target}");
+    if let Some(src) = circuit.sim.sources.iter_mut().find(|s| {
+        s.name.eq_ignore_ascii_case(target)
+            || s.name.eq_ignore_ascii_case(&v_alias)
+            || s.pos_net.eq_ignore_ascii_case(target)
+    }) {
+        match &mut src.waveform {
+            Waveform::Dc(v) => *v = val,
+            Waveform::Ac { dc, .. } => *dc = val,
+            Waveform::Sin { offset, .. } => *offset = val,
+            Waveform::TwoTone { offset, .. } => *offset = val,
+            Waveform::Step { v2, .. } => *v2 = val,
+            Waveform::Pulse { v2, .. } => *v2 = val,
+            Waveform::Pwl(pts) => {
+                for (_, y) in pts {
+                    *y = val;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    Err(format!("param_sweep target '{target}' not found in parts or sources"))
+}
+
+fn run_param_sweep(
+    circuit: &Circuit,
+    target: &str,
+    start: f64,
+    stop: f64,
+    points: usize,
+    log_scale: bool,
+    probes: &[String],
+) -> Result<ParamSweepResult, String> {
+    let n_pts = points.clamp(2, 100);
+    let probe_nets: Vec<String> = if probes.is_empty() {
+        circuit
+            .nets
+            .iter()
+            .filter(|n| !n.is_ground)
+            .take(4)
+            .map(|n| n.name.clone())
+            .collect()
+    } else {
+        probes.to_vec()
+    };
+
+    let ac_cfg = circuit.sim.analyses.iter().find_map(|a| {
+        if let AnalysisSpec::Ac {
+            f_start,
+            f_stop,
+            points,
+            input_source,
+            output_net,
+        } = a
+        {
+            Some((*f_start, *f_stop, *points, input_source.clone(), output_net.clone()))
+        } else {
+            None
+        }
+    });
+
+    let tran_cfg = circuit.sim.analyses.iter().find_map(|a| {
+        if let AnalysisSpec::Transient {
+            t_start,
+            t_stop,
+            t_step,
+            uic,
+            probes,
+        } = a
+        {
+            Some((*t_start, *t_stop, *t_step, *uic, probes.clone()))
+        } else {
+            None
+        }
+    });
+
+    let mut out_points = Vec::with_capacity(n_pts);
+    for k in 0..n_pts {
+        let frac = (k as f64) / ((n_pts - 1) as f64);
+        let val = if log_scale {
+            let ls = start.log10();
+            let le = stop.log10();
+            10.0_f64.powf(ls + frac * (le - ls))
+        } else {
+            start + frac * (stop - start)
+        };
+
+        let mut c_mod = circuit.clone();
+        apply_param_sweep_value(&mut c_mod, target, val)?;
+        let nl = compile_spice(&c_mod)?;
+        let (x_op, _) = if !c_mod.sim.sources.is_empty() {
+            solve_dc_point(&nl, None, None)?
+        } else {
+            (vec![0.0; nl.dim()], 0)
+        };
+
+        let mut op_voltages = BTreeMap::new();
+        for p in &probe_nets {
+            if let Some(nid) = nl.node_id(p) {
+                op_voltages.insert(p.clone(), node_v(&x_op, nid));
+            }
+        }
+
+        let (ac_cutoff_hz, ac_passband_db) = if let Some((f0, f1, pts, ref inp, ref out_net)) = ac_cfg {
+            let ac_res = crate::spice_ac::run_ac_analysis(&nl, &x_op, f0, f1, pts, inp, out_net)?;
+            (ac_res.cutoff_3db_hz, Some(ac_res.passband_db))
+        } else {
+            (None, None)
+        };
+
+        let mut tran_summary = BTreeMap::new();
+        if let Some((t0, t1, ts, uic, ref tprobes)) = tran_cfg {
+            let tr = crate::spice_tran::run_transient_analysis(&c_mod, &nl, &x_op, t0, t1, ts, uic, tprobes)?;
+            for (ch, st) in tr.stats {
+                tran_summary.insert(ch, st.avg);
+            }
+        }
+
+        out_points.push(ParamSweepPoint {
+            param_value: val,
+            op_voltages,
+            ac_cutoff_hz,
+            ac_passband_db,
+            tran_summary,
+        });
+    }
+
+    Ok(ParamSweepResult {
+        target: target.to_string(),
+        log_scale,
+        points: out_points,
+    })
+}
+
 /// Run all analyses configured inside `circuit.sim` (DC OP, DC Sweep, AC, Transient) and evaluate assertions.
 pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
     let netlist = compile_spice(circuit)?;
@@ -1671,6 +1845,17 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     let fft_res = crate::spice_tran::compute_transient_fft(tr, &net_name, *points)?;
                     report.fft.push(fft_res);
                 }
+            }
+            AnalysisSpec::ParamSweep {
+                target,
+                start,
+                stop,
+                points,
+                log_scale,
+                probes,
+            } => {
+                let ps = run_param_sweep(circuit, target, *start, *stop, *points, *log_scale, probes)?;
+                report.param_sweeps.push(ps);
             }
         }
     }

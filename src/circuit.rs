@@ -422,6 +422,14 @@ pub enum AnalysisSpec {
         probes: Vec<String>,
         points: usize,
     },
+    ParamSweep {
+        target: String,
+        start: f64,
+        stop: f64,
+        points: usize,
+        log_scale: bool,
+        probes: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]

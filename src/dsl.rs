@@ -1333,6 +1333,62 @@ impl Parser {
                         points: points.clamp(256, 4096),
                     });
                 }
+                "sweep" | "param_sweep" => {
+                    // sweep R1 1k..10k pts 5 [log|lin] [probe(VOUT)]
+                    let (mut target, _, _) = self.expect_atom()?;
+                    if matches!(self.peek().kind, TokKind::Dot) {
+                        self.bump();
+                        let (sub, _, _) = self.expect_atom()?;
+                        target = format!("{target}.{sub}");
+                    }
+                    let start = self.expect_eng()?;
+                    self.expect_tok(&TokKind::DotDot)?;
+                    let stop = self.expect_eng()?;
+                    let mut points = 5usize;
+                    let mut log_scale = false;
+                    let mut probes = Vec::new();
+                    loop {
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
+                            match next_kw.to_ascii_lowercase().as_str() {
+                                "pts" | "points" | "steps" => {
+                                    self.bump();
+                                    points = self.expect_eng()?.round() as usize;
+                                    continue;
+                                }
+                                "log" | "dec" => {
+                                    self.bump();
+                                    log_scale = true;
+                                    continue;
+                                }
+                                "lin" | "linear" => {
+                                    self.bump();
+                                    log_scale = false;
+                                    continue;
+                                }
+                                "probe" | "output" | "out" => {
+                                    self.bump();
+                                    probes = self.parse_name_list_parens()?;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    if log_scale && (start <= 0.0 || stop <= 0.0) {
+                        return Err(format!(
+                            "line {line}:{col}: log param_sweep requires positive start/stop values"
+                        ));
+                    }
+                    sim.analyses.push(AnalysisSpec::ParamSweep {
+                        target,
+                        start,
+                        stop,
+                        points: points.clamp(2, 100),
+                        log_scale,
+                        probes,
+                    });
+                }
                 "assert" => {
                     let (mode, mline, mcol) = self.expect_atom()?;
                     match mode.to_ascii_lowercase().as_str() {

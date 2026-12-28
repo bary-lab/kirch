@@ -9,6 +9,49 @@ use crate::pcb::{CopperLayer, PcbBoard};
 
 const ETA0: f64 = 376.730_313_668; // Free-space wave impedance (Ohms)
 const C0_MM_PER_NS: f64 = 299.792_458; // Speed of light in mm/ns
+const MM_PER_MIL: f64 = 0.0254;
+const IPC2221_K_OUTER: f64 = 0.048;
+const IPC2221_K_INNER: f64 = 0.024;
+const IPC2221_B: f64 = 0.44;
+const IPC2221_C: f64 = 0.725;
+
+/// IPC-2221 copper trace temperature rise `ΔT` (°C) for current `current_a` (A),
+/// trace width `width_mm` (mm), copper weight `copper_oz` (oz/ft²), and layer position.
+pub fn ipc2221_temp_rise_c(current_a: f64, width_mm: f64, copper_oz: f64, is_inner: bool) -> f64 {
+    let i = current_a.abs();
+    if i <= 1e-9 {
+        return 0.0;
+    }
+    let k = if is_inner { IPC2221_K_INNER } else { IPC2221_K_OUTER };
+    let t_mil = (copper_oz.max(0.25) * 0.035) / MM_PER_MIL;
+    let w_mil = width_mm.max(0.02) / MM_PER_MIL;
+    let area_mil2 = w_mil * t_mil;
+    let ratio = i / (k * area_mil2.powf(IPC2221_C));
+    ratio.powf(1.0 / IPC2221_B)
+}
+
+/// IPC-2221 maximum continuous current capacity (A) for given trace width, copper weight, and target `ΔT` (°C).
+pub fn ipc2221_ampacity_a(width_mm: f64, copper_oz: f64, delta_t_c: f64, is_inner: bool) -> f64 {
+    let dt = delta_t_c.max(0.1);
+    let k = if is_inner { IPC2221_K_INNER } else { IPC2221_K_OUTER };
+    let t_mil = (copper_oz.max(0.25) * 0.035) / MM_PER_MIL;
+    let w_mil = width_mm.max(0.02) / MM_PER_MIL;
+    let area_mil2 = w_mil * t_mil;
+    k * dt.powf(IPC2221_B) * area_mil2.powf(IPC2221_C)
+}
+
+/// IPC-2221 minimum required trace width (mm) to carry `current_a` (A) within `max_delta_t_c` (°C).
+pub fn ipc2221_min_width_mm(current_a: f64, copper_oz: f64, max_delta_t_c: f64, is_inner: bool) -> f64 {
+    let i = current_a.abs();
+    if i <= 1e-9 {
+        return 0.0;
+    }
+    let dt = max_delta_t_c.max(0.5);
+    let k = if is_inner { IPC2221_K_INNER } else { IPC2221_K_OUTER };
+    let t_mil = (copper_oz.max(0.25) * 0.035) / MM_PER_MIL;
+    let area_mil2 = (i / (k * dt.powf(IPC2221_B))).powf(1.0 / IPC2221_C);
+    (area_mil2 / t_mil) * MM_PER_MIL
+}
 
 /// Single-ended microstrip impedance & effective permittivity (Hammerstad-Jensen 1980).
 /// All dimensions in mm (`w` = trace width, `h` = dielectric height, `t` = copper thickness).
@@ -213,10 +256,23 @@ pub struct DiffPairSkewReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct TraceAmpacityReport {
+    pub net_name: String,
+    pub current_a: f64,
+    pub trace_width_mm: f64,
+    pub is_inner: bool,
+    pub delta_t_c: f64,
+    pub ampacity_10c_a: f64,
+    pub recommended_width_10c_mm: f64,
+    pub recommended_width_20c_mm: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct SignalIntegrityReport {
     pub stackup: StackupSummary,
     pub nets: Vec<NetImpedanceReport>,
     pub diff_pairs: Vec<DiffPairSkewReport>,
+    pub ampacity: Vec<TraceAmpacityReport>,
 }
 
 /// Compute stackup impedance summary from `BoardSpec`.
@@ -362,6 +418,7 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
         stackup,
         nets: net_reports,
         diff_pairs,
+        ampacity: Vec::new(),
     }
 }
 

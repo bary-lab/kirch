@@ -1,7 +1,7 @@
 //! Browser WASM & in-memory public API (zero external dependencies, zero filesystem I/O).
 //! Compiles cleanly on both native targets and `wasm32-unknown-unknown`.
 
-use crate::check::evaluate_hardware;
+use crate::check::{autofix_high_current_net_widths, evaluate_hardware};
 use crate::dsl::parse_kirch;
 use crate::json::Json;
 use crate::kicad_sch::import_kicad_sch_to_dsl;
@@ -42,8 +42,11 @@ pub fn compile_and_render_svg(dsl: &str) -> Result<String, String> {
 /// Run full in-memory closed-loop hardware evaluation (compile -> SPICE -> place -> route -> pour -> ERC/DRC/SI),
 /// returning a comprehensive JSON report with zero filesystem I/O.
 pub fn evaluate_dsl_json(dsl: &str, autofix: bool) -> Result<String, String> {
-    let circuit = parse_kirch(dsl)?;
+    let mut circuit = parse_kirch(dsl)?;
     let sim = run_all_simulations(&circuit)?;
+    if autofix {
+        let _ = autofix_high_current_net_widths(&mut circuit);
+    }
     let mut board = auto_place_pcb(&circuit, 0);
     route_pcb(&circuit, &mut board, 8);
     generate_copper_pours(&circuit, &mut board);

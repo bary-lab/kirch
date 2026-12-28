@@ -7,11 +7,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::Command;
 
-use kirch::check::{Severity, run_erc};
+use kirch::check::{Severity, autofix_high_current_net_widths, evaluate_hardware, run_erc};
 use kirch::dsl::parse_kirch;
 use kirch::json::Json;
 use kirch::kicad_sch::{import_kicad_sch_to_dsl, parse_kicad_sch};
-use kirch::pipeline::run_full_build;
+use kirch::pcb::auto_place_pcb;
+use kirch::pcb_render::{generate_copper_pours, place_silkscreen_labels};
+use kirch::pipeline::{run_full_build, sim_to_json};
+use kirch::router::route_pcb;
+use kirch::si::{ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c};
 use kirch::spice::run_all_simulations;
 use kirch::wasm_api::{
     compile_and_render_svg, compile_and_simulate_json, evaluate_dsl_json, import_kicad_sch_dsl,
@@ -469,4 +473,143 @@ fn test_v251_erc_006_shorted_supplies_and_erc_007_missing_decoupling() {
         let err_cnt = erc.iter().filter(|d| d.severity == Severity::Error).count();
         assert_eq!(err_cnt, 0, "{path} had ERC errors: {erc:?}");
     }
+}
+
+#[test]
+fn test_v252_ipc2221_ampacity_analytical_audit_and_autofix() {
+    // 1. Analytical IPC-2221 verification: 1 oz outer layer carrying 2.0 A at ΔT = 10°C -> ~0.77 mm (< 5% error)
+    let w_10c = ipc2221_min_width_mm(2.0, 1.0, 10.0, false);
+    let err_pct = ((w_10c - 0.77) / 0.77).abs() * 100.0;
+    assert!(
+        err_pct < 5.0,
+        "IPC-2221 1oz outer 2A @ 10C width={w_10c:.4}mm vs ~0.77mm (err={err_pct:.2}%)"
+    );
+
+    // Self-consistency of inverse formulas
+    let dt_back = ipc2221_temp_rise_c(2.0, w_10c, 1.0, false);
+    assert!((dt_back - 10.0).abs() < 1e-6, "expected 10.0C, got {dt_back}");
+    let amp_back = ipc2221_ampacity_a(w_10c, 1.0, 10.0, false);
+    assert!((amp_back - 2.0).abs() < 1e-6, "expected 2.0A, got {amp_back}");
+
+    // Inner layer k = 0.024 = 0.5 * k_outer => required area ratio = 2^(1/0.725) ≈ 2.601
+    let w_inner = ipc2221_min_width_mm(2.0, 1.0, 10.0, true);
+    let ratio = w_inner / w_10c;
+    assert!((ratio - 2.0_f64.powf(1.0 / 0.725)).abs() < 1e-4);
+
+    // 2. End-to-end audit + autofix on a 2.0 A high-current board (12V across 6 Ohm)
+    let dsl = r#"
+        board "High Current 2A Load" {
+            size: 46mm x 30mm
+            layers: 2
+            copper_oz: 1oz
+            rules { trace: 0.25mm; power_trace: 0.25mm; clearance: 0.20mm }
+        }
+        parts {
+            J1: header_1x2 = PWR_IN @ (6mm, 15mm, 0)
+            R1: res_1206   = 6
+            J2: header_1x2 = LOAD   @ (40mm, 15mm, 0)
+        }
+        nets {
+            V12 { J1.1, R1.1, J2.1 }
+            GND { J1.2, R1.2, J2.2 } @pour
+        }
+        sim {
+            supply V12 = dc(12V)
+            op
+        }
+    "#;
+
+    // Without autofix: 0.25 mm trace carrying 2 A exceeds ΔT > 20°C -> triggers THERM-002
+    let c_thin = parse_kirch(dsl).expect("parse 2A board");
+    let mut b_thin = auto_place_pcb(&c_thin, 0);
+    route_pcb(&c_thin, &mut b_thin, 8);
+    generate_copper_pours(&c_thin, &mut b_thin);
+    place_silkscreen_labels(&c_thin, &mut b_thin);
+    let ev_thin = evaluate_hardware(&c_thin, &mut b_thin, false);
+    assert!(
+        ev_thin.thermal.iter().any(|d| d.code == "THERM-002"),
+        "expected THERM-002 on undersized 0.25mm 2A trace, got thermal={:?} si={:?}",
+        ev_thin.thermal,
+        ev_thin.si_diags
+    );
+    let amp_rep = ev_thin.si.ampacity.iter().find(|a| a.net_name == "V12").expect("V12 ampacity");
+    assert!((amp_rep.current_a - 2.0).abs() < 0.05);
+    assert!(amp_rep.delta_t_c > 20.0);
+
+    // With autofix: net class automatically widened to >= 0.80 mm so ΔT <= 10°C and THERM-002/SI-003 vanish
+    let mut c_fix = parse_kirch(dsl).expect("parse 2A board");
+    let notes = autofix_high_current_net_widths(&mut c_fix);
+    assert!(!notes.is_empty(), "expected IPC-2221 autofix widening note");
+    let mut b_fix = auto_place_pcb(&c_fix, 0);
+    route_pcb(&c_fix, &mut b_fix, 8);
+    generate_copper_pours(&c_fix, &mut b_fix);
+    place_silkscreen_labels(&c_fix, &mut b_fix);
+    let ev_fix = evaluate_hardware(&c_fix, &mut b_fix, true);
+    let amp_fix = ev_fix.si.ampacity.iter().find(|a| a.net_name == "V12").expect("V12 fixed ampacity");
+    assert!(amp_fix.trace_width_mm >= 0.78, "widened width={}", amp_fix.trace_width_mm);
+    assert!(amp_fix.delta_t_c <= 10.0, "expected ΔT <= 10°C after autofix, got {:.2}°C", amp_fix.delta_t_c);
+    assert!(!ev_fix.thermal.iter().any(|d| d.code == "THERM-002"));
+    assert!(!ev_fix.si_diags.iter().any(|d| d.code == "SI-003"));
+}
+
+#[test]
+fn test_v252_spice_param_sweep_rc_filter_cutoff_and_json() {
+    let dsl = r#"
+        board "Param Sweep RC Filter" {
+            size: 40mm x 26mm
+            layers: 2
+        }
+        parts {
+            R1: res_0603 = 1k
+            C1: cap_0603 = 100nF
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, C1.1 }
+            GND  { C1.2 } @pour
+        }
+        sim {
+            supply VIN = ac(mag=1, dc=1V)
+            op
+            ac 10Hz..1MHz pts 160 input(V_VIN) output(VOUT)
+            sweep R1 1k..10k pts 5 probe(VOUT)
+        }
+    "#;
+
+    let c = parse_kirch(dsl).expect("parse param sweep");
+    let sim = run_all_simulations(&c).expect("run param sweep");
+    assert_eq!(sim.param_sweeps.len(), 1);
+    let ps = &sim.param_sweeps[0];
+    assert_eq!(ps.target, "R1");
+    assert_eq!(ps.points.len(), 5);
+
+    let mut prev_fc = f64::INFINITY;
+    for pt in &ps.points {
+        let fc_sim = pt.ac_cutoff_hz.expect("cutoff_3db_hz at sweep point");
+        let fc_exact = 1.0 / (2.0 * std::f64::consts::PI * pt.param_value * 100e-9);
+        let rel_err = ((fc_sim - fc_exact) / fc_exact).abs();
+        assert!(
+            rel_err < 0.01,
+            "R1={:.0}Ω: sim fc={fc_sim:.2}Hz vs exact={fc_exact:.2}Hz (err={:.2}%)",
+            pt.param_value,
+            rel_err * 100.0
+        );
+        assert!(fc_sim < prev_fc, "fc must decrease monotonically with increasing R1");
+        prev_fc = fc_sim;
+    }
+
+    // Verify JSON & WASM API serialization include structured param_sweeps
+    let sim_j = sim_to_json(&sim);
+    let ps_len = match sim_j.get("param_sweeps") {
+        Some(Json::Array(arr)) => arr.len(),
+        other => panic!("expected param_sweeps array, got {other:?}"),
+    };
+    assert_eq!(ps_len, 1);
+    let wasm_str = compile_and_simulate_json(dsl).expect("wasm compile_and_simulate_json");
+    let wasm_j = Json::parse(&wasm_str).expect("valid JSON");
+    let wasm_ps_len = match wasm_j.get("simulation").and_then(|s| s.get("param_sweeps")) {
+        Some(Json::Array(arr)) => arr.len(),
+        other => panic!("expected wasm param_sweeps array, got {other:?}"),
+    };
+    assert_eq!(wasm_ps_len, 1);
 }

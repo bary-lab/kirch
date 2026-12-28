@@ -28,7 +28,7 @@ impl Timer {
     }
 }
 
-use crate::check::{Diagnostic, EvalReport, evaluate_hardware};
+use crate::check::{Diagnostic, EvalReport, autofix_high_current_net_widths, evaluate_hardware};
 use crate::circuit::Circuit;
 use crate::dsl::parse_kirch_with_base_dir;
 use crate::export::{ExportManifest, export_all_manufacturing, export_fab_gerber_zip};
@@ -110,22 +110,31 @@ pub fn run_full_build_opts(
 
     // 1. Compile DSL & Schematic layout
     let t0 = Timer::now();
-    let circuit = parse_kirch_with_base_dir(src, base_dir)?;
+    let mut circuit = parse_kirch_with_base_dir(src, base_dir)?;
     let schematic = layout_schematic(&circuit);
     let compile_ms = t0.elapsed_ms();
 
-    // 2. SPICE Simulation (DC OP / DC Sweep / AC Bode / Transient / Temp / MC / Noise / FFT)
+    // 2. SPICE Simulation (DC OP / DC Sweep / AC Bode / Transient / Temp / MC / Noise / FFT / ParamSweep)
     let t1 = Timer::now();
     let sim = run_all_simulations(&circuit)?;
     let sim_ms = t1.elapsed_ms();
 
-    // 3. Auto PCB Placement, Multi-layer Routing, Copper Pour, Silkscreen & Eval/Autofix
+    // 3. Auto PCB Placement, IPC-2221 Ampacity Autofix, Multi-layer Routing, Copper Pour, Silkscreen & Eval/Autofix
     let t2 = Timer::now();
+    let ampacity_notes = if autofix {
+        autofix_high_current_net_widths(&mut circuit)
+    } else {
+        Vec::new()
+    };
     let mut board = auto_place_pcb(&circuit, 0);
     route_pcb(&circuit, &mut board, 8);
     generate_copper_pours(&circuit, &mut board);
     place_silkscreen_labels(&circuit, &mut board);
-    let eval = evaluate_hardware(&circuit, &mut board, autofix);
+    let mut eval = evaluate_hardware(&circuit, &mut board, autofix);
+    if !ampacity_notes.is_empty() {
+        eval.autofix_attempts += ampacity_notes.len();
+        eval.autofix_applied.extend(ampacity_notes);
+    }
     let layout_route_ms = t2.elapsed_ms();
 
     // 4. Visual Renderings (Schematic SVG/PNG, Waveforms/Bode/Noise/FFT PNG, PCB Top/Bottom PNG)
@@ -322,10 +331,28 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         })
         .collect();
 
+    let ampacity: Vec<Json> = si
+        .ampacity
+        .iter()
+        .map(|a| {
+            Json::obj(vec![
+                ("net", Json::str_val(&a.net_name)),
+                ("current_a", Json::Number(r3(a.current_a))),
+                ("trace_width_mm", Json::Number(r3(a.trace_width_mm))),
+                ("is_inner", Json::Bool(a.is_inner)),
+                ("delta_t_c", Json::Number(r2(a.delta_t_c))),
+                ("ampacity_10c_a", Json::Number(r3(a.ampacity_10c_a))),
+                ("recommended_width_10c_mm", Json::Number(r3(a.recommended_width_10c_mm))),
+                ("recommended_width_20c_mm", Json::Number(r3(a.recommended_width_20c_mm))),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("stackup", stackup),
         ("controlled_nets", Json::Array(nets)),
         ("diff_pairs", Json::Array(diff_pairs)),
+        ("ampacity", Json::Array(ampacity)),
     ])
 }
 
@@ -528,6 +555,51 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let param_sweeps: Vec<Json> = sim
+        .param_sweeps
+        .iter()
+        .map(|ps| {
+            let pts: Vec<Json> = ps
+                .points
+                .iter()
+                .map(|pt| {
+                    let op_v: Vec<(String, Json)> = pt
+                        .op_voltages
+                        .iter()
+                        .map(|(k, &v)| (k.clone(), Json::Number((v * 1e5).round() / 1e5)))
+                        .collect();
+                    let tran_s: Vec<(String, Json)> = pt
+                        .tran_summary
+                        .iter()
+                        .map(|(k, &v)| (k.clone(), Json::Number((v * 1e5).round() / 1e5)))
+                        .collect();
+                    Json::obj(vec![
+                        ("value", Json::Number(pt.param_value)),
+                        ("op_voltages_v", Json::Object(op_v)),
+                        (
+                            "ac_cutoff_hz",
+                            pt.ac_cutoff_hz
+                                .map(|f| Json::Number((f * 100.0).round() / 100.0))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "ac_passband_db",
+                            pt.ac_passband_db
+                                .map(|d| Json::Number((d * 100.0).round() / 100.0))
+                                .unwrap_or(Json::Null),
+                        ),
+                        ("tran_avg", Json::Object(tran_s)),
+                    ])
+                })
+                .collect();
+            Json::obj(vec![
+                ("target", Json::str_val(&ps.target)),
+                ("log_scale", Json::Bool(ps.log_scale)),
+                ("points", Json::Array(pts)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -536,6 +608,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("monte_carlo", Json::Array(monte_carlo)),
         ("noise", Json::Array(noise_json)),
         ("fft", Json::Array(fft_json)),
+        ("param_sweeps", Json::Array(param_sweeps)),
         ("assertions", Json::Array(assertions)),
     ])
 }

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 
-use kirch::check::evaluate_hardware;
+use kirch::check::{autofix_high_current_net_widths, evaluate_hardware};
 use kirch::dsl::parse_kirch_with_base_dir;
 use kirch::export::{
     export_all_manufacturing, export_fab_gerber_zip, validate_excellon_syntax, validate_gerber_syntax,
@@ -508,6 +508,27 @@ fn run() -> Result<(), String> {
                         ff.enob_bits
                     );
                 }
+                for ps in &out.sim.param_sweeps {
+                    println!(
+                        "SPICE ParamSweep ({}, {} pts, {}):",
+                        ps.target,
+                        ps.points.len(),
+                        if ps.log_scale { "log" } else { "lin" }
+                    );
+                    for pt in &ps.points {
+                        let fc_s = pt
+                            .ac_cutoff_hz
+                            .map(|f| format!(" fc={}", format_eng(f, "Hz")))
+                            .unwrap_or_default();
+                        let ops: Vec<String> = pt
+                            .op_voltages
+                            .iter()
+                            .take(3)
+                            .map(|(k, v)| format!("{k}={v:+.3}V"))
+                            .collect();
+                        println!("  {}={:<10} | {}{}", ps.target, format_eng(pt.param_value, ""), ops.join(" "), fc_s);
+                    }
+                }
                 for a in &out.sim.assertions {
                     println!(
                         "Assert [{}]: {} (actual={:.4})",
@@ -625,6 +646,16 @@ fn run() -> Result<(), String> {
                 println!("{}", sim_to_json(&rep).to_pretty_string());
             } else {
                 println!("Simulated {} successfully -> {}", circuit.board.name, opts.out_dir.display());
+                for ps in &rep.param_sweeps {
+                    println!("SPICE ParamSweep ({}, {} pts):", ps.target, ps.points.len());
+                    for pt in &ps.points {
+                        let fc_s = pt
+                            .ac_cutoff_hz
+                            .map(|f| format!(" fc={}", format_eng(f, "Hz")))
+                            .unwrap_or_default();
+                        println!("  {}={:<10}{}", ps.target, format_eng(pt.param_value, ""), fc_s);
+                    }
+                }
             }
             Ok(())
         }
@@ -654,12 +685,21 @@ fn run() -> Result<(), String> {
             let opts = parse_opts(&args[2..], false)?;
             let src = fs::read_to_string(&opts.file)
                 .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
+            let mut circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
+            let ampacity_notes = if opts.autofix {
+                autofix_high_current_net_widths(&mut circuit)
+            } else {
+                Vec::new()
+            };
             let mut board = auto_place_pcb(&circuit, 0);
             route_pcb(&circuit, &mut board, 8);
             generate_copper_pours(&circuit, &mut board);
             place_silkscreen_labels(&circuit, &mut board);
-            let ev = evaluate_hardware(&circuit, &mut board, opts.autofix);
+            let mut ev = evaluate_hardware(&circuit, &mut board, opts.autofix);
+            if !ampacity_notes.is_empty() {
+                ev.autofix_attempts += ampacity_notes.len();
+                ev.autofix_applied.extend(ampacity_notes);
+            }
             if opts.json {
                 let j = Json::obj(vec![
                     ("erc_errors", Json::Number(ev.erc_errors() as f64)),

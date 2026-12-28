@@ -188,7 +188,7 @@ fn slim_tool_defs() -> Json {
         ]),
         Json::obj(vec![
             ("name", Json::str_val("kirch_simulate")),
-            ("description", Json::str_val("Run pure-Rust MNA SPICE simulation (DC OP, DC Sweep, AC Bode, Transient) and render oscilloscope/Bode PNG plots.")),
+            ("description", Json::str_val("Run pure-Rust MNA SPICE simulation (DC OP, DC Sweep, AC Bode, Transient, Temp, Monte Carlo, Noise, FFT, ParamSweep) and render oscilloscope/Bode PNG plots.")),
             ("inputSchema", common_props(vec![])),
         ]),
         Json::obj(vec![

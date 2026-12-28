@@ -250,3 +250,14 @@
   - 新增 **`ERC-007` (Warning)**：检测有源 IC（`OpAmp`/`Ldo`/`Mcu`/`Sensor`/`Timer555`）`PowerIn` 引脚所在电源网络是否缺失去耦电容。
   - 全部 5 个内置真实硬件工程维持 **0 ERC 错误**。
 - **验证状态**：**65/65** 全部测试 + `clippy --all-targets -- -D warnings` + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **852,816 B (832.8 KB <= 920 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.2` — IPC-2221 铜箔载流温升审计与自动加宽 + SPICE 器件参数扫描 (`sweep`)
+- **IPC-2221 铜箔载流与温升审计 + `--autofix` (`src/si.rs`, `src/check.rs`, `src/pipeline.rs`, `src/wasm_api.rs`, `src/main.rs`)**：
+  - 在 `src/si.rs` 实现标准 IPC-2221 走线温升、安全载流与最小推荐线宽函数（`ipc2221_temp_rise_c` / `ipc2221_ampacity_a` / `ipc2221_min_width_mm`），外层 $k=0.048$、内层 $k=0.024$，依据实际 `copper_oz` 厚度精确求解（1 oz 外层 2 A @ 10°C 理论 `~0.77 mm`，实测 `0.780 mm` 误差 `< 1.5%`）。
+  - 在 `src/check.rs` 结合 SPICE DC OP 支路电流估算网络最大电流，对超温走线输出 **`THERM-002`**（$\Delta T > 20^\circ\text{C}$）与 **`SI-003`**（$\Delta T > 10^\circ\text{C}$）诊断并纳入 `si.ampacity` JSON；启用 `--autofix` 时在自动布线前通过 `autofix_high_current_net_widths` 自动加宽大电流网络线宽至满足 $\Delta T \le 10^\circ\text{C}$。
+  - 顺带清理 `run_drc` 末尾一处历史重复代码，保持 `run_erc` / `run_drc` 职责纯粹。
+- **SPICE 器件参数扫描 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/pipeline.rs`, `src/main.rs`, `src/mcp.rs`)**：
+  - 支持在 `sim { ... }` 中声明 `sweep <TARGET> <START>..<STOP> pts <N> [log|lin] [probe(...)]`（支持电阻/电容/电感器件值、`PART.param` 与电源扫描），在每个扫描点求解 DC OP、AC `-3 dB` 截止频率与瞬态统计，并输出至 CLI、JSON、`wasm_api` 与 MCP `kirch_simulate`（RC 滤波器扫 `R1` `1k..10k` 5 点单调满足 $f_c = 1/(2\pi R_1 C_1)$，全点误差 `< 1%`）。
+- **验证状态**：**67/67** 全部测试 + `clippy --all-targets -- -D warnings` + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **869,440 B (849.1 KB <= 935 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

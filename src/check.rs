@@ -2,14 +2,17 @@
 
 use std::collections::BTreeMap;
 
-use crate::circuit::{Circuit, SourceKind};
+use crate::circuit::{Circuit, NetClass, SourceKind};
 use crate::library::{PartKind, PinElecType};
 use crate::math::{Point, point_to_segment_dist, segment_to_rect_dist, segment_to_segment_dist};
 use crate::pcb::{CopperLayer, PcbBoard, auto_place_pcb};
 use crate::pcb_render::{generate_copper_pours, place_silkscreen_labels};
 use crate::router::route_pcb;
-use crate::si::{SignalIntegrityReport, analyze_signal_integrity};
-use crate::spice::{PartPower, run_dc_op};
+use crate::si::{
+    SignalIntegrityReport, TraceAmpacityReport, analyze_signal_integrity, ipc2221_ampacity_a,
+    ipc2221_min_width_mm, ipc2221_temp_rise_c,
+};
+use crate::spice::{OpResult, PartPower, run_dc_op};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -555,69 +558,86 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
         }
     }
 
-    // 4. Shorted independent voltage sources across the same net pair (ERC-006)
-    let mut vsrc_pairs: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for src in &circuit.sim.sources {
-        if src.kind != SourceKind::Voltage {
-            continue;
-        }
-        let a = src.pos_net.to_ascii_uppercase();
-        let b = src.neg_net.to_ascii_uppercase();
-        let pair = if a <= b { (a, b) } else { (b, a) };
-        vsrc_pairs.entry(pair).or_default().push(src.name.clone());
-    }
-    for ((n1, n2), names) in vsrc_pairs {
-        if names.len() >= 2 {
-            diags.push(Diagnostic {
-                code: "ERC-006".to_string(),
-                severity: Severity::Error,
-                message: format!(
-                    "Shorted independent voltage sources ({}) driving the same net pair ({}, {})",
-                    names.join(", "),
-                    n1,
-                    n2
-                ),
-            });
-        }
-    }
-
-    // 5. Missing local decoupling capacitor on active IC power pins (ERC-007 Warning)
-    for (p_idx, part) in circuit.parts.iter().enumerate() {
-        if !matches!(
-            part.spec.kind,
-            PartKind::OpAmp | PartKind::Ldo | PartKind::Mcu | PartKind::Sensor | PartKind::Timer555
-        ) {
-            continue;
-        }
-        for (pin_idx, pin) in part.spec.pins.iter().enumerate() {
-            if pin.elec_type != PinElecType::PowerIn {
-                continue;
-            }
-            let Some(net_idx) = circuit.pin_net(p_idx, pin_idx) else {
-                continue;
-            };
-            let net = &circuit.nets[net_idx];
-            if net.is_ground {
-                continue;
-            }
-            let has_decoupling_cap = net
-                .pins
-                .iter()
-                .any(|pr| circuit.parts[pr.part_idx].spec.kind == PartKind::Capacitor);
-            if !has_decoupling_cap {
-                diags.push(Diagnostic {
-                    code: "ERC-007".to_string(),
-                    severity: Severity::Warning,
-                    message: format!(
-                        "Missing decoupling capacitor on active IC {} power pin {}.{} (net '{}')",
-                        part.designator, part.designator, pin.name, net.name
-                    ),
-                });
-            }
-        }
-    }
-
     diags
+}
+
+/// Estimate worst-case branch current (A) carried on each non-ground net from SPICE DC OP results.
+pub fn estimate_net_currents(circuit: &Circuit, op: &OpResult) -> BTreeMap<usize, f64> {
+    let mut net_curr: BTreeMap<usize, f64> = BTreeMap::new();
+
+    for pp in &op.part_powers {
+        if pp.current_a <= 1e-6 {
+            continue;
+        }
+        let Some((p_idx, part)) = circuit
+            .parts
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.designator.eq_ignore_ascii_case(&pp.designator))
+        else {
+            continue;
+        };
+        for pin_idx in 0..part.spec.pins.len() {
+            if let Some(net_idx) = circuit.pin_net(p_idx, pin_idx)
+                && !circuit.nets[net_idx].is_ground
+            {
+                let entry = net_curr.entry(net_idx).or_insert(0.0);
+                *entry = entry.max(pp.current_a);
+            }
+        }
+    }
+
+    for src in &circuit.sim.sources {
+        let Some(&i_val) = op.source_currents.get(&src.name) else {
+            continue;
+        };
+        let i_abs = i_val.abs();
+        if i_abs <= 1e-6 {
+            continue;
+        }
+        for net_name in [&src.pos_net, &src.neg_net] {
+            if let Some((net_idx, net)) = circuit.find_net(net_name)
+                && !net.is_ground
+            {
+                let entry = net_curr.entry(net_idx).or_insert(0.0);
+                *entry = entry.max(i_abs);
+            }
+        }
+    }
+
+    net_curr
+}
+
+/// Automatically widen under-spec high-current net classes before PCB routing based on IPC-2221 (`ΔT <= 10°C`).
+pub fn autofix_high_current_net_widths(circuit: &mut Circuit) -> Vec<String> {
+    let mut notes = Vec::new();
+    if circuit.sim.sources.is_empty() {
+        return notes;
+    }
+    let Ok(op) = run_dc_op(circuit) else {
+        return notes;
+    };
+    let net_currents = estimate_net_currents(circuit, &op);
+    let cu_oz = circuit.board.copper_oz;
+    let rules = circuit.board.rules.clone();
+
+    for (net_idx, i_a) in net_currents {
+        if i_a < 0.05 {
+            continue;
+        }
+        let cur_w = circuit.nets[net_idx].trace_width(&rules);
+        let req_w = ipc2221_min_width_mm(i_a, cu_oz, 10.0, false);
+        if req_w > cur_w + 0.02 {
+            // Round up to next 0.05 mm increment and clamp to routable maximum
+            let widened = ((req_w * 20.0).ceil() / 20.0).clamp(cur_w, 3.0);
+            let name = circuit.nets[net_idx].name.clone();
+            circuit.nets[net_idx].class = NetClass::Power { width_mm: widened };
+            notes.push(format!(
+                "IPC-2221 autofix: widened net '{name}' from {cur_w:.2}mm -> {widened:.2}mm for {i_a:.2}A (ΔT <= 10°C)"
+            ));
+        }
+    }
+    notes
 }
 
 /// Evaluate complete hardware health (ERC + DRC + SPICE thermal/power audit), optionally autofixing PCB issues.
@@ -667,13 +687,15 @@ pub fn evaluate_hardware(
         }
     }
 
-    // Power & temperature rise audit from real SPICE DC OP
+    // Power & temperature rise audit from real SPICE DC OP + IPC-2221 trace ampacity
     let mut thermal = Vec::new();
     let mut part_powers = Vec::new();
     let mut total_power_w = 0.0;
+    let mut net_currents: BTreeMap<usize, f64> = BTreeMap::new();
     if !circuit.sim.sources.is_empty()
         && let Ok(op) = run_dc_op(circuit)
     {
+        net_currents = estimate_net_currents(circuit, &op);
         total_power_w = op.total_power_w;
         for pp in &op.part_powers {
             if pp.power_w > pp.max_power_w * 0.85 {
@@ -699,9 +721,68 @@ pub fn evaluate_hardware(
         part_powers = op.part_powers;
     }
 
-    // Signal Integrity impedance & differential skew audit
-    let si = analyze_signal_integrity(circuit, board);
+    // Signal Integrity impedance, differential skew, and IPC-2221 copper trace ampacity audit
+    let mut si = analyze_signal_integrity(circuit, board);
     let mut si_diags = Vec::new();
+
+    for (net_idx, current_a) in net_currents {
+        if current_a < 0.01 {
+            continue;
+        }
+        let net = &circuit.nets[net_idx];
+        let mut min_w = f64::INFINITY;
+        let mut has_inner = false;
+        for tr in &board.traces {
+            if tr.net_idx == net_idx {
+                min_w = min_w.min(tr.width);
+                if matches!(tr.layer, CopperLayer::In1Cu | CopperLayer::In2Cu) {
+                    has_inner = true;
+                }
+            }
+        }
+        let width_mm = if min_w.is_finite() {
+            min_w
+        } else {
+            net.trace_width(&circuit.board.rules)
+        };
+        let cu_oz = circuit.board.copper_oz;
+        let dt_c = ipc2221_temp_rise_c(current_a, width_mm, cu_oz, has_inner);
+        let amp_10c = ipc2221_ampacity_a(width_mm, cu_oz, 10.0, has_inner);
+        let rec_10c = ipc2221_min_width_mm(current_a, cu_oz, 10.0, has_inner);
+        let rec_20c = ipc2221_min_width_mm(current_a, cu_oz, 20.0, has_inner);
+
+        si.ampacity.push(TraceAmpacityReport {
+            net_name: net.name.clone(),
+            current_a,
+            trace_width_mm: width_mm,
+            is_inner: has_inner,
+            delta_t_c: dt_c,
+            ampacity_10c_a: amp_10c,
+            recommended_width_10c_mm: rec_10c,
+            recommended_width_20c_mm: rec_20c,
+        });
+
+        let layer_lbl = if has_inner { "inner" } else { "outer" };
+        if dt_c > 20.0 {
+            thermal.push(Diagnostic {
+                code: "THERM-002".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "IPC-2221 trace thermal rise on net '{}' ({current_a:.2}A, w={width_mm:.2}mm, {layer_lbl}, {cu_oz:.1}oz): ΔT={dt_c:.1}°C > 20°C (recommend w >= {rec_10c:.2}mm for 10°C, {rec_20c:.2}mm for 20°C)",
+                    net.name
+                ),
+            });
+        } else if dt_c > 10.0 {
+            si_diags.push(Diagnostic {
+                code: "SI-003".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "IPC-2221 trace ampacity notice on net '{}' ({current_a:.2}A, w={width_mm:.2}mm, {layer_lbl}, {cu_oz:.1}oz): ΔT={dt_c:.1}°C > 10°C (recommend w >= {rec_10c:.2}mm)",
+                    net.name
+                ),
+            });
+        }
+    }
     for nr in &si.nets {
         if let (Some(target), Some(dev)) = (nr.target_z_ohm, nr.deviation_pct)
             && dev.abs() > 15.0

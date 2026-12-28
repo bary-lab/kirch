@@ -1,6 +1,6 @@
 # `kirch` — AI-Native Closed-Loop Hardware EDA Engine in Pure Rust
 
-> **One `833 KB` zero-dependency `#![forbid(unsafe_code)]` pure-Rust binary + Browser `wasm32` API** taking declarative hierarchical circuits (`subckt` + 43 built-in parts incl. `sw`/BGA-16/QFN-32 + native KiCad `.kicad_mod` & `.kicad_sch` importers) all the way from **schematic → real MNA SPICE simulation (DC/AC/Transient with PWM breakpoint clamping/Temp/Monte Carlo/Noise PSD/FFT THD+SFDR+ENOB/Coupled Inductors `K`/PWL/Switching Buck DC-DC) → multi-layer 45° PCB auto-layout, BGA dog-bone via fanout, trombone length-matching, keepouts & teardrops → IPC-2141 / Hammerstad-Jensen Signal Integrity → multi-board V-score PCB Panelization (`kirch panel`) → 1-click JLCPCB/PCBWay `fab_gerber.zip`, Gerber/Excellon/BOM/CPL, native KiCad projects, binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
+> **One `849 KB` zero-dependency `#![forbid(unsafe_code)]` pure-Rust binary + Browser `wasm32` API** taking declarative parameterized hierarchical circuits (`subckt` with `$param` + 43 built-in parts incl. `sw`/BGA-16/QFN-32 + native KiCad `.kicad_mod` & `.kicad_sch` importers) all the way from **schematic → real MNA SPICE simulation (DC/AC/Transient with PWM breakpoint clamping/Parametric Sweep/Temp/Monte Carlo/Noise PSD/FFT THD+SFDR+ENOB/Coupled Inductors `K`/PWL/Switching Buck DC-DC) → multi-layer 45° PCB auto-layout, BGA dog-bone via fanout, trombone length-matching, keepouts & teardrops → IPC-2141 Impedance + IPC-2221 Trace Ampacity & Thermal Autofix → multi-board V-score PCB Panelization (`kirch panel`) → 1-click JLCPCB/PCBWay `fab_gerber.zip`, Gerber/Excellon/BOM/CPL, native KiCad projects, binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
 
 [简体中文文档 (README_CN.md)](README_CN.md) · [Competitor Analysis](COMPETITOR_ANALYSIS.md) · [Benchmark Report](BENCHMARK_REPORT.md) · [Iteration Log](ITERATION_LOG.md)
 
@@ -26,12 +26,12 @@
 
 Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 833 KB Rust binary** with **zero external crates, compiler-enforced `#![forbid(unsafe_code)]`, zero production `.unwrap()/.expect()`, a browser-ready `wasm32` public API (`wasm_api`), and zero runtime dependencies**:
 
-| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.1)** |
+| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.2)** |
 | :--- | :--- | :--- | :--- |
-| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **833 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, Browser `wasm_api`** |
+| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **849 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, Browser `wasm_api`** |
 | **Circuit DSL & Library** | GUI / verbose netlists | Python / TSX boilerplate | **Parameterized `subckt` + 43 parts (`sw`/BGA-16/QFN-32) + native `.kicad_mod` & `.kicad_sch`** |
-| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA (DC/AC/Tran/Temp/MC/`.noise`/FFT/Transformers `K`/`pwl`/`sw` Buck DC-DC)** |
-| **High-Speed SI & PCB** | Manual / external tools | External handoff or partial | **IPC-2141 `Z0`/`Zdiff` + BGA Fanout + Trombone Meanders + Keepouts + Teardrops** |
+| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA (DC/AC/Tran/ParamSweep/Temp/MC/`.noise`/FFT/Transformers `K`/`pwl`/`sw` Buck DC-DC)** |
+| **High-Speed SI & PCB** | Manual / external tools | External handoff or partial | **IPC-2141 `Z0`/`Zdiff` + IPC-2221 Ampacity Autofix + BGA Fanout + Trombone Meanders + Keepouts + Teardrops** |
 | **Visual & 3D Interop** | GUI screenshots / STEP | Browser / headless Chrome | **Zero-dep SDF PNG/SVG + Pure-Rust glTF 2.0 `.glb` + Single-File HTML5 Inspector (`--html`)** |
 | **AI Closed Loop** | Manual | Partial | **`eval --autofix` (ERC/DRC/Thermal/SI) + Slim 5-tool MCP stdio server** |
 | **Manufacturing Output** | KiCad / Gerber | Via KiCad or custom | **V-Score PCB Panelizer (`kirch panel`) + `fab_gerber.zip` + Gerber/Excellon/BOM/CPL/KiCad/GLB** |
@@ -171,7 +171,7 @@ sim {
 | ESP32-C3 IoT Node | 4L Blue | 0.66 ms | 34.86 ms | 296 ms | 100.0% (19 vias) | 0 / 0 | 8/8 + GLB OK |
 | 12V→5V Buck DC-DC (50kHz `sw`) | 2L Green | 6.44 ms | 5.31 ms | 255 ms | 100.0% (2 vias) | 0 / 0 | 6/6 + GLB OK |
 
-All **65** unit, analytical SPICE physics (Buck DC-DC `sw` switching converter, `.noise`, Radix-2 FFT `THD`/`SFDR`/`ENOB`, Coupled-Inductor `K` Transformers & `pwl`), parameterized `subckt` (`$param` overrides), industrial ERC (`ERC-006` shorted supply / conflicting power rails & `ERC-007` missing IC decoupling), native `.kicad_sch` roundtrip & external KiCad v8 import, browser `wasm_api` in-memory execution, multi-board PCB panelization (`kirch panel`), native `.kicad_mod`, HTML5 viewer, PKZIP `--fab-zip`, BGA-16 dog-bone fanout + QFN-32, high-speed SI/keepout/teardrop/3D-GLB, fuzz/hardening, E2E hardware, and subprocess MCP tests pass across Linux, macOS, Windows, and `wasm32-unknown-unknown` CI with `#![forbid(unsafe_code)]`, `RUSTFLAGS="-D warnings"`, and `cargo clippy --all-targets -- -D warnings`.
+All **67** unit, analytical SPICE physics (Buck DC-DC `sw` switching converter, Parametric Component Sweep `sweep R1`, `.noise`, Radix-2 FFT `THD`/`SFDR`/`ENOB`, Coupled-Inductor `K` Transformers & `pwl`), IPC-2221 copper trace ampacity & thermal-rise autofix (`THERM-002`/`SI-003`), parameterized `subckt` (`$param` overrides), industrial ERC (`ERC-006` shorted supply / conflicting power rails & `ERC-007` missing IC decoupling), native `.kicad_sch` roundtrip & external KiCad v8 import, browser `wasm_api` in-memory execution, multi-board PCB panelization (`kirch panel`), native `.kicad_mod`, HTML5 viewer, PKZIP `--fab-zip`, BGA-16 dog-bone fanout + QFN-32, high-speed SI/keepout/teardrop/3D-GLB, fuzz/hardening, E2E hardware, and subprocess MCP tests pass across Linux, macOS, Windows, and `wasm32-unknown-unknown` CI with `#![forbid(unsafe_code)]`, `RUSTFLAGS="-D warnings"`, and `cargo clippy --all-targets -- -D warnings`.
 
 ## License
 
