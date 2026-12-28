@@ -6,12 +6,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 
-use kirch::check::{autofix_high_current_net_widths, evaluate_hardware};
+use kirch::check::{autofix_high_current_net_widths, evaluate_hardware, run_erc};
 use kirch::diff::{diff_circuits, diff_to_json, format_diff_text};
 use kirch::dsl::parse_kirch_with_base_dir;
 use kirch::export::{
     export_all_manufacturing, export_fab_gerber_zip, generate_touchstone_s2p,
-    validate_excellon_syntax, validate_gerber_syntax, validate_sexpr_balanced,
+    validate_excellon_syntax, validate_gerber_syntax, validate_ipc_d356_syntax,
+    validate_sexpr_balanced,
 };
 use kirch::export_3d::validate_glb_syntax;
 use kirch::json::Json;
@@ -27,7 +28,9 @@ use kirch::pipeline::{diag_to_json, outcome_to_json, run_full_build, run_full_bu
 use kirch::plot::{render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_transient_png};
 use kirch::router::route_pcb;
 use kirch::schematic::layout_schematic;
+use kirch::si::compute_stackup_summary;
 use kirch::spice::run_all_simulations;
+use kirch::wasm_api::inspect_circuit_to_json;
 
 fn print_usage() {
     eprintln!(
@@ -41,6 +44,7 @@ USAGE:
   kirch export <file.kirch> [-o <dir>] [--autofix] [--fab-zip]                    Export Gerber/Excellon/BOM/CPL/KiCad/GLB (+ZIP)
   kirch panel  <file.kirch> [--cols 2] [--rows 2] [--rail 5mm] [--vscore] [-o <dir>] [--fab-zip] [--json]  Multi-board PCB panelizer
   kirch diff   <old.kirch> <new.kirch> [--json]                                   Semantic hardware & SPICE revision diff
+  kirch inspect <file.kirch> [--json]                                             Instant zero-sim BOM, netlist, stackup & ERC diagnostics
   kirch import-footprint <file.kicad_mod> [--json]                                Parse native KiCad v6-v9 .kicad_mod footprint
   kirch import-kicad-sch <file.kicad_sch> [-o <out.kirch>] [--json]               Import native KiCad v7-v9 .kicad_sch to .kirch DSL
   kirch mcp                                                                       Start Slim 5-tool MCP JSON-RPC 2.0 server
@@ -184,6 +188,8 @@ fn run() -> Result<(), String> {
                 validate_sexpr_balanced(&ksch)?;
                 let glb = fs::read(&out.artifacts.export.model_3d_glb).map_err(|e| e.to_string())?;
                 validate_glb_syntax(&glb)?;
+                let ipc = fs::read_to_string(&out.artifacts.export.ipc_d356).map_err(|e| e.to_string())?;
+                let _ = validate_ipc_d356_syntax(&ipc)?;
                 println!(
                     "{:<30} {:>3}L {:>5} {:>7.2} {:>8.2} {:>8.2} {:>8.2} {:>5.1}% {:>5} {:>4} {:>2}/{} OK",
                     out.circuit.board.name,
@@ -320,6 +326,73 @@ fn run() -> Result<(), String> {
                     g.vscore_lines.len(),
                     out_dir.display()
                 );
+            }
+            Ok(())
+        }
+        "inspect" => {
+            let opts = parse_opts(&args[2..], false)?;
+            let src = fs::read_to_string(&opts.file)
+                .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
+            let circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
+            if opts.json {
+                println!("{}", inspect_circuit_to_json(&circuit, &src).to_pretty_string());
+            } else {
+                let erc = run_erc(&circuit);
+                let errs = erc
+                    .iter()
+                    .filter(|d| d.severity == kirch::check::Severity::Error)
+                    .count();
+                let warns = erc.len().saturating_sub(errs);
+                let st = compute_stackup_summary(&circuit.board);
+                let pwr_nets = circuit
+                    .nets
+                    .iter()
+                    .filter(|n| matches!(n.class, kirch::circuit::NetClass::Power { .. }))
+                    .count();
+                let diff_nets = circuit
+                    .nets
+                    .iter()
+                    .filter(|n| matches!(n.class, kirch::circuit::NetClass::DiffPair { .. }))
+                    .count();
+                let pour_nets = circuit.nets.iter().filter(|n| n.is_pour).count();
+                println!("=== kirch inspect: {} ===", circuit.board.name);
+                println!(
+                    "Board: {:.1}x{:.1}mm | {}L {} | {:.2}mm εr={:.1} {:.1}oz | keepouts={}",
+                    circuit.board.width_mm,
+                    circuit.board.height_mm,
+                    circuit.board.layers,
+                    circuit.board.mask.as_str(),
+                    circuit.board.thickness_mm,
+                    circuit.board.substrate_er,
+                    circuit.board.copper_oz,
+                    circuit.board.keepouts.len()
+                );
+                println!(
+                    "Stackup SI: Z0(ms)={:.1}Ω | Zdiff={:.1}Ω | w50={:.3}mm",
+                    st.default_microstrip_z0_ohm, st.default_diff_z_ohm, st.recommended_50ohm_width_mm
+                );
+                println!(
+                    "Design: {} parts | {} nets (power={}, diff={}, pour={}) | sim: {} sources, {} analyses, {} asserts",
+                    circuit.parts.len(),
+                    circuit.nets.len(),
+                    pwr_nets,
+                    diff_nets,
+                    pour_nets,
+                    circuit.sim.sources.len(),
+                    circuit.sim.analyses.len(),
+                    circuit.sim.assertions.len()
+                );
+                println!(
+                    "Source: {} lines, {} bytes (~{} tokens) | Static ERC: {} errors, {} warnings",
+                    src.lines().count(),
+                    src.len(),
+                    (src.len() / 4).max(1),
+                    errs,
+                    warns
+                );
+                for d in &erc {
+                    println!("  [{} {}] {}", d.severity.as_str().to_uppercase(), d.code, d.message);
+                }
             }
             Ok(())
         }

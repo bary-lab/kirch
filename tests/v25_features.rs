@@ -10,7 +10,10 @@ use std::process::Command;
 use kirch::check::{Severity, autofix_high_current_net_widths, evaluate_hardware, run_erc};
 use kirch::diff::{diff_circuits, format_diff_text};
 use kirch::dsl::parse_kirch;
-use kirch::export::{generate_spice_netlist, generate_touchstone_s2p, validate_excellon_syntax, validate_gerber_syntax};
+use kirch::export::{
+    generate_spice_netlist, generate_touchstone_s2p, validate_excellon_syntax,
+    validate_gerber_syntax, validate_ipc_d356_syntax,
+};
 use kirch::export_3d::validate_glb_syntax;
 use kirch::json::Json;
 use kirch::kicad_sch::{import_kicad_sch_to_dsl, parse_kicad_sch};
@@ -22,7 +25,8 @@ use kirch::si::{ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c};
 use kirch::spice::run_all_simulations;
 use kirch::wasm_api::{
     compile_and_render_svg, compile_and_simulate_json, diff_dsl_json, evaluate_dsl_json,
-    export_spice_cir, export_touchstone_s2p, import_kicad_sch_dsl,
+    export_ipc_d356, export_spice_cir, export_touchstone_s2p, import_kicad_sch_dsl,
+    inspect_dsl_json,
 };
 
 #[test]
@@ -916,4 +920,104 @@ fn test_v254_drc_safe_gnd_via_stitching_and_manufacturing() {
     validate_glb_syntax(&glb).expect("valid glb");
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v255_ipc_d356_netlist_export_coverage_and_coordinates() {
+    let src = fs::read_to_string("examples/01_usbc_ldo.kirch").expect("read 01_usbc_ldo");
+    let tmp = std::env::temp_dir().join("kirch_v255_ipc_d356");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build(&src, &tmp, true).expect("build 01_usbc_ldo");
+
+    assert!(out.artifacts.export.ipc_d356.exists(), ".ipc file must exist");
+    let ipc = fs::read_to_string(&out.artifacts.export.ipc_d356).expect("read .ipc");
+    let rec_cnt = validate_ipc_d356_syntax(&ipc).expect("valid IPC-D-356 syntax");
+
+    // Exact 1-to-1 coverage of every component pad and every via
+    assert_eq!(
+        rec_cnt,
+        out.board.pads.len() + out.board.vias.len(),
+        "IPC-D-356 test-point count mismatch"
+    );
+    assert!(ipc.contains("P  JOB usb_c_5v_to_33v_low_noise_ldo"));
+    assert!(ipc.contains("P  UNITS CUST 1"));
+    assert!(ipc.trim_end().ends_with("999"));
+
+    // Must contain both 317 (THT header / vias) and 327 (SMD pads) records
+    let n_317 = ipc.lines().filter(|l| l.starts_with("317")).count();
+    let n_327 = ipc.lines().filter(|l| l.starts_with("327")).count();
+    assert!(n_317 >= 4 + out.board.vias.len(), "expected THT + via 317 records, got {n_317}");
+    assert!(n_327 >= 20, "expected SMD 327 records, got {n_327}");
+
+    // Every net in the circuit must appear in the flying-probe test list
+    for net in &out.circuit.nets {
+        let short_name: String = net.name.chars().take(14).collect();
+        assert!(ipc.contains(&short_name), "IPC-D-356 missing net '{}'", net.name);
+    }
+
+    // Coordinate accuracy check on first pad (Gerber Y-up in 0.001 mm units)
+    let p0 = &out.board.pads[0];
+    let exp_x = format!("X{:+07}", (p0.x * 1000.0).round() as i64);
+    let exp_y = format!("Y{:+07}", ((out.board.height_mm - p0.y) * 1000.0).round() as i64);
+    assert!(
+        ipc.contains(&format!("{exp_x}{exp_y}")),
+        "missing exact pad0 coords {exp_x}{exp_y} in IPC-D-356"
+    );
+
+    // WASM in-memory IPC-D-356 export matches valid syntax
+    let wasm_ipc = export_ipc_d356(&src).expect("wasm export_ipc_d356");
+    let wasm_cnt = validate_ipc_d356_syntax(&wasm_ipc).expect("valid wasm IPC-D-356");
+    assert!(wasm_cnt >= out.board.pads.len());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v255_kirch_inspect_zero_sim_cli_and_wasm() {
+    let exe = env!("CARGO_BIN_EXE_kirch");
+    let cli_json = Command::new(exe)
+        .args(["inspect", "examples/04_esp32_4layer_iot.kirch", "--json"])
+        .output()
+        .expect("run kirch inspect --json");
+    assert!(
+        cli_json.status.success(),
+        "kirch inspect --json failed: {}",
+        String::from_utf8_lossy(&cli_json.stderr)
+    );
+    let j = Json::parse(&String::from_utf8_lossy(&cli_json.stdout)).expect("valid inspect JSON");
+    assert_eq!(j.get("layers").and_then(Json::as_f64), Some(4.0));
+    assert_eq!(j.get("part_count").and_then(Json::as_f64), Some(17.0));
+    assert_eq!(j.get("keepouts").and_then(Json::as_f64), Some(1.0));
+    assert_eq!(j.get("erc_errors").and_then(Json::as_f64), Some(0.0));
+    assert_eq!(
+        j.get("net_classes")
+            .and_then(|nc| nc.get("diff_pair"))
+            .and_then(Json::as_f64),
+        Some(2.0)
+    );
+    assert!(
+        j.get("source")
+            .and_then(|s| s.get("estimated_tokens"))
+            .and_then(Json::as_f64)
+            .unwrap_or(0.0)
+            > 100.0
+    );
+
+    // Human-readable terminal mode
+    let cli_txt = Command::new(exe)
+        .args(["inspect", "examples/05_buck_dcdc_converter.kirch"])
+        .output()
+        .expect("run kirch inspect text");
+    assert!(cli_txt.status.success());
+    let txt = String::from_utf8_lossy(&cli_txt.stdout);
+    assert!(txt.contains("kirch inspect: 12V-to-5V Buck DC-DC") && txt.contains("Static ERC: 0 errors"));
+
+    // WASM in-memory inspect catches static ERC errors immediately with zero simulation
+    let bad_dsl = r#"
+        parts { R1: res_0603 = 1k }
+        nets { A { R1.1 } }
+    "#;
+    let wasm_str = inspect_dsl_json(bad_dsl).expect("wasm inspect_dsl_json");
+    let wj = Json::parse(&wasm_str).expect("valid wasm inspect JSON");
+    assert!(wj.get("erc_errors").and_then(Json::as_f64).unwrap_or(0.0) >= 1.0);
 }

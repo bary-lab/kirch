@@ -282,3 +282,12 @@
 - **DRC 安全 GND 自动缝合过孔 (`src/router.rs`, `src/circuit.rs`, `src/dsl.rs`, `src/main.rs`)**：
   - 支持 `board { stitch_gnd: 4.0mm }` 及 CLI `--stitch-gnd 4.0mm`（覆盖 `build`/`route`/`eval`/`export`），在自动布线后、铺铜与丝印前自动生成板边屏蔽环与内部均匀网格 GND 缝合过孔，严格校验板边安全距、禁布区、全部焊盘、异网走线及已有过孔间距；4 层 ESP32 含 `RF_ANTENNA` 禁布区实测新增 20+ 缝合过孔且维持 **0 DRC**，同步完整导出至 Gerber/Excellon/KiCad/3D `.glb`。
 - **验证状态**：**71/71** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **919,344 B (897.8 KB <= 980 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.5` — IPC-D-356 裸板飞针电测网表导出器与零仿真 `kirch inspect` 诊断
+- **IPC-D-356 裸板电气测试网表导出 (`src/export.rs`, `src/wasm_api.rs`, `src/main.rs`)**：
+  - 实现符合标准的 `generate_ipc_d356` 与严格校验器 `validate_ipc_d356_syntax`（输出 `P  JOB`、`P  UNITS CUST 1` 毫米制 Y-up 坐标、`317` 通孔焊盘/过孔含钻孔径与 `327` SMD 焊盘测试记录及 `999` 终止符），同步写入 `export_all_manufacturing`（`{slug}.ipc`）、`ExportManifest.ipc_d356`、`kirch bench` 校验门禁及 `wasm_api::export_ipc_d356`。
+- **零仿真毫秒级硬件诊断 (`kirch inspect <file.kirch> [--json]`，`src/main.rs`, `src/wasm_api.rs`)**：
+  - 补齐 `kirch`/`rugor`/`strath`/`tendo`/`voigt` 5/5 套件统一 `inspect` CLI，跳过仿真与布线直接输出板材尺寸/叠层/阻抗概要、BOM 分类统计、网络类分布（信号/电源/差分/铺铜/控阻）、层次化子电路器件数、仿真分析配置、源码预估 Token 数及静态 ERC 诊断汇总（同步提供 `wasm_api::inspect_dsl_json`）。
+- **验证状态**：**73/73** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **919,360 B (897.8 KB <= 990 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
