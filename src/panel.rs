@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use crate::canvas::{Canvas, Color, TextAlign};
 use crate::circuit::{Circuit, MaskColor};
 use crate::export::{
-    ApertureTable, finish_gerber, generate_excellon_drill, mm_to_gerber_coord as nm_coord,
-    validate_excellon_syntax, validate_gerber_syntax,
+    ApertureTable, finish_gerber, generate_excellon_drill, gerber_seg, gerber_sel, gerber_xy,
+    mm_to_gerber_coord as nm_coord, validate_excellon_syntax, validate_gerber_syntax,
+    write_copper_gerber_tile, write_pad_flash_tile,
 };
-use crate::library::{PadShape, PartKind};
+use crate::library::PartKind;
 use crate::pcb::{CopperLayer, PcbBoard};
 use crate::zip::write_files_to_zip;
 
@@ -172,97 +173,17 @@ fn build_panel_copper_gerber(
     let mut ap = ApertureTable::new();
     let mut body = String::with_capacity(16384);
     let mut cur: Option<usize> = None;
-    let fy = |y: f64| geom.panel_h_mm - y;
+    let h = geom.panel_h_mm;
 
     for &(_, _, ox, oy) in &geom.tile_origins {
-        // Pour run-length polygons + thermal spokes
-        if let Some(pour) = board.pours.iter().find(|p| p.layer == layer) {
-            let res = pour.resolution_mm;
-            for row in 0..pour.rows {
-                let mut col = 0usize;
-                while col < pour.cols {
-                    if !pour.cells[row * pour.cols + col] {
-                        col += 1;
-                        continue;
-                    }
-                    let c0 = col;
-                    while col < pour.cols && pour.cells[row * pour.cols + col] {
-                        col += 1;
-                    }
-                    let x0 = nm_coord(ox + c0 as f64 * res);
-                    let x1 = nm_coord(ox + col as f64 * res);
-                    let yt = nm_coord(fy(oy + row as f64 * res));
-                    let yb = nm_coord(fy(oy + (row + 1) as f64 * res));
-                    let _ = writeln!(body, "G36*\nX{x0}Y{yb}D02*\nX{x1}Y{yb}D01*\nX{x1}Y{yt}D01*\nX{x0}Y{yt}D01*\nX{x0}Y{yb}D01*\nG37*");
-                }
-            }
-            for sp in &pour.thermal_spokes {
-                let aid = ap.get_circle(sp.width);
-                if cur != Some(aid) {
-                    let _ = writeln!(body, "D{aid}*");
-                    cur = Some(aid);
-                }
-                let _ = writeln!(body, "X{}Y{}D02*\nX{}Y{}D01*", nm_coord(ox + sp.x0), nm_coord(fy(oy + sp.y0)), nm_coord(ox + sp.x1), nm_coord(fy(oy + sp.y1)));
-            }
-        }
-        // Teardrops
-        for td in &board.teardrops {
-            if td.layer != layer {
-                continue;
-            }
-            let _ = writeln!(body, "G36*\nX{}Y{}D02*", nm_coord(ox + td.pts[0].0), nm_coord(fy(oy + td.pts[0].1)));
-            for &(px, py) in td.pts.iter().skip(1) {
-                let _ = writeln!(body, "X{}Y{}D01*", nm_coord(ox + px), nm_coord(fy(oy + py)));
-            }
-            let _ = writeln!(body, "X{}Y{}D01*\nG37*", nm_coord(ox + td.pts[0].0), nm_coord(fy(oy + td.pts[0].1)));
-        }
-        // Traces
-        for tr in &board.traces {
-            if tr.layer != layer {
-                continue;
-            }
-            let aid = ap.get_circle(tr.width);
-            if cur != Some(aid) {
-                let _ = writeln!(body, "D{aid}*");
-                cur = Some(aid);
-            }
-            let _ = writeln!(body, "X{}Y{}D02*\nX{}Y{}D01*", nm_coord(ox + tr.x0), nm_coord(fy(oy + tr.y0)), nm_coord(ox + tr.x1), nm_coord(fy(oy + tr.y1)));
-        }
-        // Vias
-        for v in &board.vias {
-            let aid = ap.get_circle(v.size);
-            if cur != Some(aid) {
-                let _ = writeln!(body, "D{aid}*");
-                cur = Some(aid);
-            }
-            let _ = writeln!(body, "X{}Y{}D03*", nm_coord(ox + v.x), nm_coord(fy(oy + v.y)));
-        }
-        // Pads
-        for pad in &board.pads {
-            if !pad.on_layer(layer) {
-                continue;
-            }
-            let aid = match pad.shape {
-                PadShape::Circle => ap.get_circle(pad.w.max(pad.h)),
-                _ => ap.get_rect(pad.w, pad.h),
-            };
-            if cur != Some(aid) {
-                let _ = writeln!(body, "D{aid}*");
-                cur = Some(aid);
-            }
-            let _ = writeln!(body, "X{}Y{}D03*", nm_coord(ox + pad.x), nm_coord(fy(oy + pad.y)));
-        }
+        write_copper_gerber_tile(board, layer, ox, oy, h, &mut ap, &mut cur, &mut body);
     }
 
-    // Panel optical fiducial pads on top copper (F.Cu)
     if layer == CopperLayer::FCu {
         for &(fx, f_y, pad_d, _) in &geom.fiducials {
             let aid = ap.get_circle(pad_d);
-            if cur != Some(aid) {
-                let _ = writeln!(body, "D{aid}*");
-                cur = Some(aid);
-            }
-            let _ = writeln!(body, "X{}Y{}D03*", nm_coord(fx), nm_coord(fy(f_y)));
+            gerber_sel(&mut body, &mut cur, aid);
+            gerber_xy(&mut body, fx, f_y, h, 3);
         }
     }
 
@@ -280,50 +201,17 @@ fn build_panel_pad_flash_gerber(
     let mut ap = ApertureTable::new();
     let mut body = String::new();
     let mut cur = None;
-    let fy = |y: f64| geom.panel_h_mm - y;
+    let h = geom.panel_h_mm;
 
     for &(_, _, ox, oy) in &geom.tile_origins {
-        for pad in &board.pads {
-            if !pad.on_layer(layer) {
-                continue;
-            }
-            if is_paste {
-                if pad.is_through_hole() {
-                    continue;
-                }
-                if circuit
-                    .parts
-                    .get(pad.part_idx)
-                    .is_some_and(|p| p.spec.kind == PartKind::TestPoint)
-                {
-                    continue;
-                }
-            }
-            let (pw, ph) = if is_paste {
-                ((pad.w * 0.95).max(0.05), (pad.h * 0.95).max(0.05))
-            } else {
-                (pad.w + 0.10, pad.h + 0.10)
-            };
-            let aid = match pad.shape {
-                PadShape::Circle => ap.get_circle(pw.max(ph)),
-                _ => ap.get_rect(pw, ph),
-            };
-            if cur != Some(aid) {
-                let _ = writeln!(body, "D{aid}*");
-                cur = Some(aid);
-            }
-            let _ = writeln!(body, "X{}Y{}D03*", nm_coord(ox + pad.x), nm_coord(fy(oy + pad.y)));
-        }
+        write_pad_flash_tile(circuit, board, layer, is_paste, ox, oy, h, &mut ap, &mut cur, &mut body);
     }
 
     if !is_paste && layer == CopperLayer::FCu {
         for &(fx, f_y, _, mask_d) in &geom.fiducials {
             let aid = ap.get_circle(mask_d);
-            if cur != Some(aid) {
-                let _ = writeln!(body, "D{aid}*");
-                cur = Some(aid);
-            }
-            let _ = writeln!(body, "X{}Y{}D03*", nm_coord(fx), nm_coord(fy(f_y)));
+            gerber_sel(&mut body, &mut cur, aid);
+            gerber_xy(&mut body, fx, f_y, h, 3);
         }
     }
 
@@ -340,20 +228,17 @@ fn build_panel_silk_gerber(
     let mut ap = ApertureTable::new();
     let line_ap = ap.get_circle(0.15);
     let mut body = format!("D{line_ap}*\n");
-    let fy = |y: f64| geom.panel_h_mm - y;
-    let mut emit = |x0: f64, y0: f64, x1: f64, y1: f64| {
-        let _ = writeln!(body, "X{}Y{}D02*\nX{}Y{}D01*", nm_coord(x0), nm_coord(fy(y0)), nm_coord(x1), nm_coord(fy(y1)));
-    };
+    let h = geom.panel_h_mm;
     for &(_, _, ox, oy) in &geom.tile_origins {
         for pl in &board.placements {
             if pl.bottom != bottom_side {
                 continue;
             }
             let br = pl.body_rect(circuit);
-            emit(ox + br.min_x, oy + br.min_y, ox + br.max_x, oy + br.min_y);
-            emit(ox + br.max_x, oy + br.min_y, ox + br.max_x, oy + br.max_y);
-            emit(ox + br.max_x, oy + br.max_y, ox + br.min_x, oy + br.max_y);
-            emit(ox + br.min_x, oy + br.max_y, ox + br.min_x, oy + br.min_y);
+            gerber_seg(&mut body, ox + br.min_x, oy + br.min_y, ox + br.max_x, oy + br.min_y, h);
+            gerber_seg(&mut body, ox + br.max_x, oy + br.min_y, ox + br.max_x, oy + br.max_y, h);
+            gerber_seg(&mut body, ox + br.max_x, oy + br.max_y, ox + br.min_x, oy + br.max_y, h);
+            gerber_seg(&mut body, ox + br.min_x, oy + br.max_y, ox + br.min_x, oy + br.min_y, h);
         }
     }
     finish_gerber(fn_attr, &circuit.board.name, &ap, &body)
@@ -366,14 +251,7 @@ fn build_panel_outline_gerber(circuit: &Circuit, geom: &PanelGeometry) -> String
     let h = nm_coord(geom.panel_h_mm);
     let mut body = format!("D{edge_ap}*\nX0Y0D02*\nX{w}Y0D01*\nX{w}Y{h}D01*\nX0Y{h}D01*\nX0Y0D01*\n");
     for &(x0, y0, x1, y1) in &geom.vscore_lines {
-        let _ = writeln!(
-            body,
-            "X{}Y{}D02*\nX{}Y{}D01*",
-            nm_coord(x0),
-            nm_coord(geom.panel_h_mm - y0),
-            nm_coord(x1),
-            nm_coord(geom.panel_h_mm - y1)
-        );
+        gerber_seg(&mut body, x0, y0, x1, y1, geom.panel_h_mm);
     }
     finish_gerber("Profile,NP", &circuit.board.name, &ap, &body)
 }

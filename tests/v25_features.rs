@@ -21,7 +21,7 @@ use kirch::export::{
 use kirch::export_3d::{generate_pcb_glb_bytes, validate_glb_syntax};
 use kirch::json::Json;
 use kirch::kicad_sch::{import_kicad_sch_to_dsl, parse_kicad_sch};
-use kirch::pcb::{CopperLayer, TraceSegment, auto_place_pcb};
+use kirch::pcb::{CopperLayer, TraceSegment, Via, auto_place_pcb};
 use kirch::pcb_render::{generate_copper_pours, place_silkscreen_labels};
 use kirch::pipeline::{run_full_build, run_full_build_opts, sim_to_json};
 use kirch::router::route_pcb;
@@ -2400,4 +2400,181 @@ fn test_v2512_ipc2221b_hv_clearance_drc_hv_and_low_voltage_zero_false_alarms() {
             ev.drc
         );
     }
+}
+
+#[test]
+fn test_v2513_cam_drc_011_annular_ring_012_mask_dam_and_013_acid_trap() {
+    // 1. DRC-011 (Annular Ring) & DRC-013 (Acid Trap < 60 deg)
+    let base_dsl = r#"
+        board "CAM DRC Audit" {
+            size: 40mm x 30mm
+            layers: 2
+        }
+        parts {
+            R1: res_0805 = 1k @ (10mm, 15mm, 0deg)
+            R2: res_0805 = 1k @ (30mm, 15mm, 0deg)
+        }
+        nets {
+            SIG { R1.1, R2.1 }
+            GND { R1.2, R2.2 }
+        }
+    "#;
+    let c = parse_kirch(base_dsl).expect("parse CAM board");
+    let mut board = auto_place_pcb(&c, 0);
+    let sig_idx = c.nets.iter().position(|n| n.name == "SIG").expect("SIG net");
+
+    // Inject under-spec via: size=0.44mm, drill=0.30mm => annular ring = 0.07mm (< 0.10mm)
+    board.vias.push(Via {
+        net_idx: sig_idx,
+        x: 20.0,
+        y: 8.0,
+        drill: 0.30,
+        size: 0.44,
+    });
+
+    // Inject 35-degree acute acid-trap corner on SIG (F.Cu)
+    let ang = 35.0_f64.to_radians();
+    board.traces.push(TraceSegment {
+        net_idx: sig_idx,
+        layer: CopperLayer::FCu,
+        x0: 15.0,
+        y0: 22.0,
+        x1: 25.0,
+        y1: 22.0,
+        width: 0.25,
+    });
+    board.traces.push(TraceSegment {
+        net_idx: sig_idx,
+        layer: CopperLayer::FCu,
+        x0: 15.0,
+        y0: 22.0,
+        x1: 15.0 + 10.0 * ang.cos(),
+        y1: 22.0 + 10.0 * ang.sin(),
+        width: 0.25,
+    });
+
+    let diags = run_drc(&c, &board);
+    assert!(
+        diags.iter().any(|d| d.code == "DRC-011" && d.severity == Severity::Error && d.message.contains("0.070mm")),
+        "expected DRC-011 annular ring error, got: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "DRC-013" && d.severity == Severity::Warning && d.message.contains("35.0")),
+        "expected DRC-013 35.0 deg acid-trap warning, got: {diags:?}"
+    );
+
+    // Fix via annular ring (0.60mm => 0.15mm) and open trace angle to 135 deg -> both clear!
+    board.vias[0].size = 0.60;
+    let ok_ang = 135.0_f64.to_radians();
+    board.traces[1].x1 = 15.0 + 10.0 * ok_ang.cos();
+    board.traces[1].y1 = 22.0 + 10.0 * ok_ang.sin();
+
+    let fixed = run_drc(&c, &board);
+    assert!(
+        !fixed.iter().any(|d| d.code == "DRC-011" || d.code == "DRC-013"),
+        "expected DRC-011 & DRC-013 cleared after fix, got: {fixed:?}"
+    );
+
+    // Verify DFM summary reports exact min_annular_ring_mm = 0.150mm
+    let dfm = analyze_dfm(&c, Some(&board), 10);
+    let ar = dfm.min_annular_ring_mm.expect("min_annular_ring_mm");
+    assert!((ar - 0.15).abs() < 1e-6, "expected 0.15mm annular ring, got {ar}");
+
+    // 2. DRC-012 (Solder Mask Dam / Sliver) via fine-pitch .kicad_mod SMD pads
+    let tmp = std::env::temp_dir().join("kirch_v2513_mask_dam");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir");
+
+    // Case A: pitch=0.34mm, pad width=0.20mm => pad_gap=0.14mm => dam = 0.14 - 0.10 = 0.04mm (sliver < 0.08mm)
+    let sliver_mod = r#"(footprint "FINE_SLIVER"
+      (pad "1" smd rect (at -0.17 0) (size 0.20 0.80) (layers "F.Cu" "F.Paste" "F.Mask"))
+      (pad "2" smd rect (at 0.17 0) (size 0.20 0.80) (layers "F.Cu" "F.Paste" "F.Mask"))
+    )"#;
+    let sliver_path = tmp.join("sliver.kicad_mod");
+    fs::write(&sliver_path, sliver_mod).expect("write sliver mod");
+
+    let sliver_dsl = format!(
+        r#"
+        board "Mask Sliver Test" {{ size: 30mm x 20mm }}
+        parts {{
+            U1: footprint("{}") = FINE @ (15mm, 10mm, 0deg)
+        }}
+        nets {{
+            N1 {{ U1.1 }}
+            N2 {{ U1.2 }}
+        }}
+        "#,
+        sliver_path.display().to_string().replace('\\', "/")
+    );
+    let c_sliv = parse_kirch(&sliver_dsl).expect("parse sliver dsl");
+    let b_sliv = auto_place_pcb(&c_sliv, 0);
+    let d_sliv = run_drc(&c_sliv, &b_sliv);
+    assert!(
+        d_sliv.iter().any(|d| d.code == "DRC-012" && d.severity == Severity::Warning && d.message.contains("0.040mm")),
+        "expected DRC-012 mask sliver warning (0.040mm), got: {d_sliv:?}"
+    );
+    let dfm_sliv = analyze_dfm(&c_sliv, Some(&b_sliv), 10);
+    assert!((dfm_sliv.min_mask_dam_mm.expect("min_mask_dam_mm") - 0.04).abs() < 1e-4);
+
+    // Case B: widen pitch to 0.44mm => pad_gap=0.24mm => dam = 0.14mm (>= 0.08mm) -> clears DRC-012!
+    let wide_mod = r#"(footprint "WIDE_DAM"
+      (pad "1" smd rect (at -0.22 0) (size 0.20 0.80) (layers "F.Cu" "F.Paste" "F.Mask"))
+      (pad "2" smd rect (at 0.22 0) (size 0.20 0.80) (layers "F.Cu" "F.Paste" "F.Mask"))
+    )"#;
+    let wide_path = tmp.join("wide.kicad_mod");
+    fs::write(&wide_path, wide_mod).expect("write wide mod");
+    let wide_dsl = format!(
+        r#"
+        board "Mask OK Test" {{ size: 30mm x 20mm }}
+        parts {{
+            U1: footprint("{}") = WIDE @ (15mm, 10mm, 0deg)
+        }}
+        nets {{
+            N1 {{ U1.1 }}
+            N2 {{ U1.2 }}
+        }}
+        "#,
+        wide_path.display().to_string().replace('\\', "/")
+    );
+    let c_wide = parse_kirch(&wide_dsl).expect("parse wide dsl");
+    let b_wide = auto_place_pcb(&c_wide, 0);
+    let d_wide = run_drc(&c_wide, &b_wide);
+    assert!(
+        !d_wide.iter().any(|d| d.code == "DRC-012"),
+        "0.14mm mask dam must clear DRC-012, got: {d_wide:?}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v2513_cam_drc_zero_false_alarms_and_dfm_json_fields() {
+    // All 5 built-in showcase boards must report ZERO DRC-011 / DRC-012 / DRC-013 false alarms
+    for path in [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ] {
+        let src = fs::read_to_string(path).expect("read example");
+        let ec = parse_kirch(&src).expect("parse example");
+        let mut eb = auto_place_pcb(&ec, 0);
+        route_pcb(&ec, &mut eb, 8);
+        let ev = evaluate_hardware(&ec, &mut eb, false);
+        assert!(
+            !ev.drc.iter().any(|d| matches!(d.code.as_str(), "DRC-011" | "DRC-012" | "DRC-013")),
+            "{path} had false CAM DRC: {:?}",
+            ev.drc
+        );
+    }
+
+    // Verify WASM evaluate_dsl_json exposes min_annular_ring_mm & min_mask_dam_mm in dfm_summary
+    let src = fs::read_to_string("examples/01_usbc_ldo.kirch").expect("read ldo");
+    let ev_str = evaluate_dsl_json(&src, false).expect("evaluate_dsl_json");
+    let j = Json::parse(&ev_str).expect("parse eval JSON");
+    let dfm = j.get("dfm_summary").expect("dfm_summary");
+    let ar = dfm.get("min_annular_ring_mm").and_then(Json::as_f64).expect("min_annular_ring_mm");
+    let dam = dfm.get("min_mask_dam_mm").and_then(Json::as_f64).expect("min_mask_dam_mm");
+    assert!(ar >= 0.10, "expected built-in board annular ring >= 0.10mm, got {ar}");
+    assert!(dam >= 0.08, "expected built-in board mask dam >= 0.08mm, got {dam}");
 }

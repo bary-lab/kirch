@@ -84,6 +84,8 @@ pub struct DfmSummary {
     pub physical: PhysicalMassReport,
     pub ict: IctCoverageReport,
     pub stencil: StencilAuditReport,
+    pub min_annular_ring_mm: Option<f64>,
+    pub min_mask_dam_mm: Option<f64>,
     pub bom: Vec<BomLineItem>,
     pub requested_quote: QtyQuote,
     pub price_breaks: Vec<QtyQuote>,
@@ -422,6 +424,44 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
     let ict = compute_ict_coverage(circuit);
     let stencil = compute_stencil_audit(circuit);
 
+    let (min_annular_ring_mm, min_mask_dam_mm) = if let Some(b) = board {
+        let mut min_ar = f64::INFINITY;
+        for v in &b.vias {
+            min_ar = min_ar.min((v.size - v.drill) * 0.5);
+        }
+        for p in &b.pads {
+            if let Some(d) = p.drill {
+                min_ar = min_ar.min((p.w.min(p.h) - d) * 0.5);
+            }
+        }
+        let mut min_dam = f64::INFINITY;
+        for i in 0..b.pads.len() {
+            let pa = &b.pads[i];
+            if pa.is_through_hole() {
+                continue;
+            }
+            let ra = pa.rect();
+            for pb in b.pads.iter().skip(i + 1) {
+                if pb.is_through_hole() || pa.on_bottom != pb.on_bottom {
+                    continue;
+                }
+                if pa.net_idx.is_some() && pa.net_idx == pb.net_idx {
+                    continue;
+                }
+                let gap = ra.dist_to_rect(pb.rect());
+                if gap < 0.50 {
+                    min_dam = min_dam.min(gap - 0.10);
+                }
+            }
+        }
+        (
+            min_ar.is_finite().then_some(min_ar),
+            min_dam.is_finite().then_some(min_dam),
+        )
+    } else {
+        (None, None)
+    };
+
     DfmSummary {
         board_area_cm2: area_cm2,
         layers,
@@ -440,6 +480,8 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
         physical,
         ict,
         stencil,
+        min_annular_ring_mm,
+        min_mask_dam_mm,
         bom,
         requested_quote,
         price_breaks,
@@ -607,6 +649,18 @@ pub fn dfm_to_json(dfm: &DfmSummary) -> Json {
         ("min_trace_mm", Json::Number(r3(dfm.min_trace_mm))),
         ("min_clearance_mm", Json::Number(r3(dfm.min_clearance_mm))),
         ("min_via_drill_mm", Json::Number(r3(dfm.min_via_drill_mm))),
+        (
+            "min_annular_ring_mm",
+            dfm.min_annular_ring_mm
+                .map(|v| Json::Number(r3(v)))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "min_mask_dam_mm",
+            dfm.min_mask_dam_mm
+                .map(|v| Json::Number(r3(v)))
+                .unwrap_or(Json::Null),
+        ),
         ("process_tier", Json::str_val(&dfm.process_tier)),
         ("ipc_class", Json::str_val(&dfm.ipc_class)),
         ("total_parts", Json::Number(dfm.total_parts as f64)),

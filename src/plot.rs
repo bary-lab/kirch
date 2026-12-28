@@ -26,6 +26,7 @@ const CH_COLORS: [Color; 6] = [
 ];
 
 /// Compute human-friendly nice tick interval (1, 2, 2.5, 5 * 10^k) and rounded min/max bounds.
+#[inline(never)]
 fn nice_bounds(min_val: f64, max_val: f64, target_ticks: usize) -> (f64, f64, f64) {
     let mut lo = min_val;
     let mut hi = max_val;
@@ -62,11 +63,12 @@ fn nice_bounds(min_val: f64, max_val: f64, target_ticks: usize) -> (f64, f64, f6
     (nice_lo, nice_hi, step)
 }
 
+#[inline(never)]
 fn format_tick(val: f64, unit: &str) -> String {
     if val.abs() < 1e-12 {
         return format!("0{unit}");
     }
-    if unit == "dB" || unit == "°" {
+    if unit == "dB" || unit == "dBV" || unit == "°" {
         if (val - val.round()).abs() < 1e-4 {
             format!("{:.0}{unit}", val)
         } else {
@@ -85,6 +87,176 @@ fn format_scope_v(val: f64) -> String {
     }
 }
 
+#[inline(never)]
+fn draw_plot_header(
+    c: &mut Canvas,
+    w: u32,
+    tag: &str,
+    tag_col: Color,
+    title: &str,
+    right_badge: Option<(&str, Color)>,
+) {
+    c.fill_rect(0.0, 0.0, w as f32, 62.0, BG_CARD);
+    c.draw_line(0.0, 62.0, w as f32, 62.0, 1.5, BORDER_COL);
+    c.fill_rounded_rect(22.0, 16.0, 172.0, 30.0, 6.0, tag_col);
+    c.draw_text(tag, 108.0, 24.0, 13.5, 1.8, TEXT_PRIMARY, TextAlign::Center);
+    c.draw_text(title, 210.0, 22.0, 16.0, 1.6, TEXT_PRIMARY, TextAlign::Left);
+    if let Some((badge, bcol)) = right_badge {
+        let bw = Canvas::measure_text(badge, 12.0) + 26.0;
+        let bx = (w as f32) - bw - 24.0;
+        c.fill_rounded_rect(bx, 16.0, bw, 30.0, 6.0, BG_PLOT);
+        c.stroke_rounded_rect(bx, 16.0, bw, 30.0, 6.0, 1.2, bcol);
+        c.draw_text(badge, bx + bw * 0.5, 24.0, 12.0, 1.4, bcol, TextAlign::Center);
+    }
+}
+
+#[inline(never)]
+fn draw_plot_box(c: &mut Canvas, px: f32, py: f32, pw: f32, ph: f32) {
+    c.fill_rounded_rect(px, py, pw, ph, 6.0, BG_PLOT);
+    c.stroke_rounded_rect(px, py, pw, ph, 6.0, 1.5, BORDER_COL);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_log_x_grid(
+    c: &mut Canvas,
+    px: f32,
+    pw: f32,
+    panes: &[(f32, f32)],
+    log_f0: f64,
+    log_f1: f64,
+    label_y: f32,
+) {
+    let span = (log_f1 - log_f0).max(1e-9);
+    for dec in (log_f0.floor() as i32)..=(log_f1.ceil() as i32) {
+        let base = 10.0_f64.powi(dec);
+        for m in 1..=9 {
+            let f = base * (m as f64);
+            let lf = f.log10();
+            if lf < log_f0 - 1e-6 || lf > log_f1 + 1e-6 {
+                continue;
+            }
+            let sx = px + (((lf - log_f0) / span) as f32) * pw;
+            let col = if m == 1 { GRID_MAJOR } else { GRID_MINOR };
+            for &(py, ph) in panes {
+                c.draw_line(sx, py + 1.0, sx, py + ph - 1.0, 1.0, col);
+            }
+            if m == 1 {
+                c.draw_text(&format_eng(f, "Hz"), sx, label_y, 12.0, 1.3, TEXT_MUTED, TextAlign::Center);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_log_y_grid(
+    c: &mut Canvas,
+    px: f32,
+    py: f32,
+    pw: f32,
+    ph: f32,
+    ly_lo: f64,
+    ly_hi: f64,
+    unit: &str,
+) {
+    let span = (ly_hi - ly_lo).max(1e-6);
+    for dec in (ly_lo as i32)..=(ly_hi as i32) {
+        let v = 10.0_f64.powi(dec);
+        let sy = py + ph - (((dec as f64 - ly_lo) / span) as f32) * ph;
+        c.draw_line(px + 1.0, sy, px + pw - 1.0, sy, 1.0, GRID_MAJOR);
+        let lbl = if v >= 1.0 {
+            format!("{v:.0}{unit}")
+        } else {
+            format!("{v:.3}{unit}")
+        };
+        c.draw_text(&lbl, px - 10.0, sy - 6.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Right);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_lin_x_grid(
+    c: &mut Canvas,
+    px: f32,
+    py: f32,
+    pw: f32,
+    ph: f32,
+    x_min: f64,
+    x_max: f64,
+    x_step: f64,
+    start: f64,
+    unit: &str,
+) {
+    let span = (x_max - x_min).max(1e-18);
+    let mut tx = start;
+    let mut guard = 0;
+    while tx <= x_max + x_step * 1e-6 && guard < 40 {
+        let sx = px + (((tx - x_min) / span) as f32) * pw;
+        if sx >= px - 0.5 && sx <= px + pw + 0.5 {
+            c.draw_line(sx, py + 1.0, sx, py + ph - 1.0, 1.0, GRID_MAJOR);
+            c.draw_text(&format_tick(tx, unit), sx, py + ph + 14.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Center);
+        }
+        tx += x_step;
+        guard += 1;
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_lin_y_grid(
+    c: &mut Canvas,
+    px: f32,
+    py: f32,
+    pw: f32,
+    ph: f32,
+    y_min: f64,
+    y_max: f64,
+    y_step: f64,
+    unit: &str,
+    highlight_zero: bool,
+) {
+    let span = (y_max - y_min).max(1e-18);
+    let mut ty = (y_min / y_step).ceil() * y_step;
+    let mut guard = 0;
+    while ty <= y_max + y_step * 1e-6 && guard < 40 {
+        let sy = py + ph - (((ty - y_min) / span) as f32) * ph;
+        if sy >= py - 0.5 && sy <= py + ph + 0.5 {
+            let is_zero = highlight_zero && ty.abs() < y_step * 1e-3;
+            c.draw_line(
+                px + 1.0,
+                sy,
+                px + pw - 1.0,
+                sy,
+                if is_zero { 1.4 } else { 1.0 },
+                if is_zero { ZERO_LINE } else { GRID_MAJOR },
+            );
+            c.draw_text(
+                &format_tick(ty, unit),
+                px - 12.0,
+                sy - 6.0,
+                12.0,
+                1.3,
+                if is_zero { TEXT_PRIMARY } else { TEXT_MUTED },
+                TextAlign::Right,
+            );
+        }
+        ty += y_step;
+        guard += 1;
+    }
+}
+
+#[inline(never)]
+fn draw_glow_polyline(c: &mut Canvas, pts: &[(f32, f32)], col: Color, core_w: f32) {
+    let glow = col.with_alpha(55);
+    for w in pts.windows(2) {
+        c.draw_line(w[0].0, w[0].1, w[1].0, w[1].1, 5.2, glow);
+    }
+    for w in pts.windows(2) {
+        c.draw_line(w[0].0, w[0].1, w[1].0, w[1].1, core_w, col);
+    }
+}
+
 /// Render a multi-channel Transient waveform PNG in professional digital oscilloscope style.
 pub fn render_transient_png(
     title: &str,
@@ -95,30 +267,20 @@ pub fn render_transient_png(
     let h = 860u32;
     let mut c = Canvas::new(w, h, BG_OUTER);
 
-    // Header bar
-    c.fill_rect(0.0, 0.0, w as f32, 62.0, Color::rgb(14, 21, 34));
-    c.draw_line(0.0, 62.0, w as f32, 62.0, 1.5, BORDER_COL);
-    // Badge
-    c.fill_rounded_rect(24.0, 16.0, 168.0, 30.0, 6.0, Color::rgb(26, 78, 128));
-    c.draw_text("KIRCH SCOPE", 108.0, 24.0, 14.0, 1.8, TEXT_PRIMARY, TextAlign::Center);
-    c.draw_text(
+    draw_plot_header(
+        &mut c,
+        w,
+        "KIRCH SCOPE",
+        Color::rgb(26, 78, 128),
         &format!("{title}  -  Transient Time-Domain"),
-        212.0,
-        22.0,
-        17.0,
-        1.7,
-        TEXT_PRIMARY,
-        TextAlign::Left,
+        None,
     );
 
-    // Plot area rectangle
     let px = 108.0_f32;
     let py = 86.0_f32;
     let pw = (w as f32) - px - 42.0;
     let ph = (h as f32) - py - 156.0;
-
-    c.fill_rounded_rect(px, py, pw, ph, 6.0, BG_PLOT);
-    c.stroke_rounded_rect(px, py, pw, ph, 6.0, 1.5, BORDER_COL);
+    draw_plot_box(&mut c, px, py, pw, ph);
 
     if tran.time_s.len() < 2 || tran.traces.is_empty() {
         c.draw_text("No transient waveform samples", px + pw * 0.5, py + ph * 0.5, 18.0, 1.5, TEXT_MUTED, TextAlign::Center);
@@ -149,51 +311,8 @@ pub fn render_transient_png(
         py + ph - (((v - y_min) / (y_max - y_min).max(1e-18)) as f32) * ph
     };
 
-    // Vertical time gridlines
-    let first_tx = (t_min / t_step).ceil() * t_step;
-    let mut tx = first_tx;
-    let mut guard = 0;
-    while tx <= t_max + t_step * 1e-6 && guard < 40 {
-        let sx = map_x(tx);
-        if sx >= px - 0.5 && sx <= px + pw + 0.5 {
-            c.draw_line(sx, py + 1.0, sx, py + ph - 1.0, 1.0, GRID_MAJOR);
-            c.draw_text(
-                &format_tick(tx, "s"),
-                sx,
-                py + ph + 14.0,
-                12.0,
-                1.3,
-                TEXT_MUTED,
-                TextAlign::Center,
-            );
-        }
-        tx += t_step;
-        guard += 1;
-    }
-
-    // Horizontal voltage gridlines
-    let mut ty = y_min;
-    guard = 0;
-    while ty <= y_max + y_step * 1e-6 && guard < 40 {
-        let sy = map_y(ty);
-        if sy >= py - 0.5 && sy <= py + ph + 0.5 {
-            let is_zero = ty.abs() < y_step * 1e-3;
-            let col = if is_zero { ZERO_LINE } else { GRID_MAJOR };
-            let lw = if is_zero { 1.4 } else { 1.0 };
-            c.draw_line(px + 1.0, sy, px + pw - 1.0, sy, lw, col);
-            c.draw_text(
-                &format_tick(ty, "V"),
-                px - 12.0,
-                sy - 6.0,
-                12.0,
-                1.3,
-                if is_zero { TEXT_PRIMARY } else { TEXT_MUTED },
-                TextAlign::Right,
-            );
-        }
-        ty += y_step;
-        guard += 1;
-    }
+    draw_lin_x_grid(&mut c, px, py, pw, ph, t_min, t_max, t_step, (t_min / t_step).ceil() * t_step, "s");
+    draw_lin_y_grid(&mut c, px, py, pw, ph, y_min, y_max, y_step, "V", true);
 
     // Axis titles
     c.draw_text("Time", px + pw * 0.5, py + ph + 36.0, 13.0, 1.4, TEXT_MUTED, TextAlign::Center);
@@ -203,35 +322,13 @@ pub fn render_transient_png(
     let channels: Vec<(&String, &Vec<f64>)> = tran.traces.iter().collect();
     for (ci, (_, vals)) in channels.iter().enumerate() {
         let col = CH_COLORS[ci % CH_COLORS.len()];
-        let glow = col.with_alpha(55);
-
-        // Decimate slightly if huge point count while preserving peaks per pixel bucket
         let n = tran.time_s.len().min(vals.len());
         let stride = (n / (pw as usize * 2)).max(1);
-
-        let mut prev_x = map_x(tran.time_s[0]);
-        let mut prev_y = map_y(vals[0]).clamp(py, py + ph);
-        let mut i = stride;
-        while i < n {
-            let nx = map_x(tran.time_s[i]);
-            let ny = map_y(vals[i]).clamp(py, py + ph);
-            c.draw_line(prev_x, prev_y, nx, ny, 5.2, glow);
-            prev_x = nx;
-            prev_y = ny;
-            i += stride;
-        }
-
-        let mut prev_x = map_x(tran.time_s[0]);
-        let mut prev_y = map_y(vals[0]).clamp(py, py + ph);
-        let mut i = stride;
-        while i < n {
-            let nx = map_x(tran.time_s[i]);
-            let ny = map_y(vals[i]).clamp(py, py + ph);
-            c.draw_line(prev_x, prev_y, nx, ny, 2.2, col);
-            prev_x = nx;
-            prev_y = ny;
-            i += stride;
-        }
+        let pts: Vec<(f32, f32)> = (0..n)
+            .step_by(stride)
+            .map(|i| (map_x(tran.time_s[i]), map_y(vals[i]).clamp(py, py + ph)))
+            .collect();
+        draw_glow_polyline(&mut c, &pts, col, 2.2);
     }
 
     // Legend in header right
@@ -314,34 +411,21 @@ pub fn render_bode_png(title: &str, ac: &AcResult, path: &Path) -> Result<(), St
     let h = 920u32;
     let mut c = Canvas::new(w, h, BG_OUTER);
 
-    // Header
-    c.fill_rect(0.0, 0.0, w as f32, 62.0, Color::rgb(14, 21, 34));
-    c.draw_line(0.0, 62.0, w as f32, 62.0, 1.5, BORDER_COL);
-    c.fill_rounded_rect(24.0, 16.0, 168.0, 30.0, 6.0, Color::rgb(26, 108, 86));
-    c.draw_text("KIRCH BODE", 108.0, 24.0, 14.0, 1.8, TEXT_PRIMARY, TextAlign::Center);
-    c.draw_text(
-        &format!("{title}  -  AC Frequency Response V({}) / {}", ac.output_net, ac.input_source),
-        212.0,
-        22.0,
-        16.0,
-        1.6,
-        TEXT_PRIMARY,
-        TextAlign::Left,
-    );
-
-    // Right header badge with cutoff readout
-    if let Some(fc) = ac.cutoff_3db_hz {
+    let badge = ac.cutoff_3db_hz.map(|fc| {
         let ph_str = ac
             .phase_at_cutoff_deg
-            .map(|p| format!(" @ {:.1}°", p))
+            .map(|p| format!(" @ {p:.1}°"))
             .unwrap_or_default();
-        let badge = format!("fc(-3dB) = {}{ph_str}", format_eng(fc, "Hz"));
-        let bw = Canvas::measure_text(&badge, 13.0) + 28.0;
-        let bx = (w as f32) - bw - 26.0;
-        c.fill_rounded_rect(bx, 16.0, bw, 30.0, 6.0, BG_CARD);
-        c.stroke_rounded_rect(bx, 16.0, bw, 30.0, 6.0, 1.2, CH_COLORS[0]);
-        c.draw_text(&badge, bx + bw * 0.5, 24.0, 13.0, 1.5, CH_COLORS[0], TextAlign::Center);
-    }
+        format!("fc(-3dB) = {}{ph_str}", format_eng(fc, "Hz"))
+    });
+    draw_plot_header(
+        &mut c,
+        w,
+        "KIRCH BODE",
+        Color::rgb(26, 108, 86),
+        &format!("{title}  -  AC Frequency Response V({}) / {}", ac.output_net, ac.input_source),
+        badge.as_deref().map(|b| (b, CH_COLORS[0])),
+    );
 
     if ac.freqs_hz.len() < 2 {
         return c.save_png(path);
@@ -354,10 +438,8 @@ pub fn render_bode_png(title: &str, ac: &AcResult, path: &Path) -> Result<(), St
     let ph_y = mag_y + mag_h + 44.0;
     let ph_h = 330.0_f32;
 
-    c.fill_rounded_rect(px, mag_y, pw, mag_h, 6.0, BG_PLOT);
-    c.stroke_rounded_rect(px, mag_y, pw, mag_h, 6.0, 1.5, BORDER_COL);
-    c.fill_rounded_rect(px, ph_y, pw, ph_h, 6.0, BG_PLOT);
-    c.stroke_rounded_rect(px, ph_y, pw, ph_h, 6.0, 1.5, BORDER_COL);
+    draw_plot_box(&mut c, px, mag_y, pw, mag_h);
+    draw_plot_box(&mut c, px, ph_y, pw, ph_h);
 
     let log_f0 = ac.freqs_hz[0].max(1e-3).log10();
     let Some(&last_f) = ac.freqs_hz.last() else {
@@ -368,34 +450,7 @@ pub fn render_bode_png(title: &str, ac: &AcResult, path: &Path) -> Result<(), St
         px + (((f.log10() - log_f0) / (log_f1 - log_f0).max(1e-9)) as f32) * pw
     };
 
-    // Logarithmic decade gridlines (shared by both Magnitude & Phase panes)
-    let dec_start = log_f0.floor() as i32;
-    let dec_end = log_f1.ceil() as i32;
-    for dec in dec_start..=dec_end {
-        let base = 10.0_f64.powi(dec);
-        for m in 1..=9 {
-            let f = base * (m as f64);
-            let lf = f.log10();
-            if lf < log_f0 - 1e-6 || lf > log_f1 + 1e-6 {
-                continue;
-            }
-            let sx = map_f(f);
-            let col = if m == 1 { GRID_MAJOR } else { GRID_MINOR };
-            c.draw_line(sx, mag_y + 1.0, sx, mag_y + mag_h - 1.0, 1.0, col);
-            c.draw_line(sx, ph_y + 1.0, sx, ph_y + ph_h - 1.0, 1.0, col);
-            if m == 1 {
-                c.draw_text(
-                    &format_eng(f, "Hz"),
-                    sx,
-                    ph_y + ph_h + 16.0,
-                    12.0,
-                    1.3,
-                    TEXT_MUTED,
-                    TextAlign::Center,
-                );
-            }
-        }
-    }
+    draw_log_x_grid(&mut c, px, pw, &[(mag_y, mag_h), (ph_y, ph_h)], log_f0, log_f1, ph_y + ph_h + 16.0);
 
     // Magnitude Y bounds (clamped to sensible dynamic range down to -80 dB)
     let mut m_max = f64::NEG_INFINITY;
@@ -411,16 +466,7 @@ pub fn render_bode_png(title: &str, ac: &AcResult, path: &Path) -> Result<(), St
         mag_y + mag_h - (((clamped - db_lo) / (db_hi - db_lo).max(1e-6)) as f32) * mag_h
     };
 
-    let mut dby = db_lo;
-    let mut guard = 0;
-    while dby <= db_hi + db_step * 1e-6 && guard < 30 {
-        let sy = map_db(dby);
-        let is_zero = dby.abs() < 1e-4;
-        c.draw_line(px + 1.0, sy, px + pw - 1.0, sy, if is_zero { 1.4 } else { 1.0 }, if is_zero { ZERO_LINE } else { GRID_MAJOR });
-        c.draw_text(&format_tick(dby, "dB"), px - 12.0, sy - 6.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Right);
-        dby += db_step;
-        guard += 1;
-    }
+    draw_lin_y_grid(&mut c, px, mag_y, pw, mag_h, db_lo, db_hi, db_step, "dB", true);
 
     // Phase Y bounds (aligned to 45 deg ticks)
     let mut p_min = f64::INFINITY;
@@ -437,50 +483,25 @@ pub fn render_bode_png(title: &str, ac: &AcResult, path: &Path) -> Result<(), St
         ph_y + ph_h - (((clamped - ph_lo) / (ph_hi - ph_lo).max(1e-6)) as f32) * ph_h
     };
 
-    let mut phy = ph_lo;
-    guard = 0;
-    while phy <= ph_hi + 1e-4 && guard < 20 {
-        let sy = map_ph(phy);
-        let is_zero = phy.abs() < 1e-4;
-        c.draw_line(px + 1.0, sy, px + pw - 1.0, sy, if is_zero { 1.4 } else { 1.0 }, if is_zero { ZERO_LINE } else { GRID_MAJOR });
-        c.draw_text(&format_tick(phy, "°"), px - 12.0, sy - 6.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Right);
-        phy += ph_step;
-        guard += 1;
-    }
+    draw_lin_y_grid(&mut c, px, ph_y, pw, ph_h, ph_lo, ph_hi, ph_step, "°", true);
 
-    // Draw Magnitude trace
-    let mag_col = CH_COLORS[1]; // Cyan
-    for i in 1..ac.freqs_hz.len() {
-        let x0 = map_f(ac.freqs_hz[i - 1]);
-        let y0 = map_db(ac.mag_db[i - 1]);
-        let x1 = map_f(ac.freqs_hz[i]);
-        let y1 = map_db(ac.mag_db[i]);
-        c.draw_line(x0, y0, x1, y1, 5.5, mag_col.with_alpha(50));
-    }
-    for i in 1..ac.freqs_hz.len() {
-        let x0 = map_f(ac.freqs_hz[i - 1]);
-        let y0 = map_db(ac.mag_db[i - 1]);
-        let x1 = map_f(ac.freqs_hz[i]);
-        let y1 = map_db(ac.mag_db[i]);
-        c.draw_line(x0, y0, x1, y1, 2.4, mag_col);
-    }
+    let mag_col = CH_COLORS[1];
+    let mag_pts: Vec<(f32, f32)> = ac
+        .freqs_hz
+        .iter()
+        .zip(ac.mag_db.iter())
+        .map(|(&f, &m)| (map_f(f), map_db(m)))
+        .collect();
+    draw_glow_polyline(&mut c, &mag_pts, mag_col, 2.4);
 
-    // Draw Phase trace
-    let ph_col = CH_COLORS[3]; // Coral
-    for i in 1..ac.freqs_hz.len() {
-        let x0 = map_f(ac.freqs_hz[i - 1]);
-        let y0 = map_ph(ac.phase_deg[i - 1]);
-        let x1 = map_f(ac.freqs_hz[i]);
-        let y1 = map_ph(ac.phase_deg[i]);
-        c.draw_line(x0, y0, x1, y1, 5.5, ph_col.with_alpha(50));
-    }
-    for i in 1..ac.freqs_hz.len() {
-        let x0 = map_f(ac.freqs_hz[i - 1]);
-        let y0 = map_ph(ac.phase_deg[i - 1]);
-        let x1 = map_f(ac.freqs_hz[i]);
-        let y1 = map_ph(ac.phase_deg[i]);
-        c.draw_line(x0, y0, x1, y1, 2.4, ph_col);
-    }
+    let ph_col = CH_COLORS[3];
+    let ph_pts: Vec<(f32, f32)> = ac
+        .freqs_hz
+        .iter()
+        .zip(ac.phase_deg.iter())
+        .map(|(&f, &p)| (map_f(f), map_ph(p)))
+        .collect();
+    draw_glow_polyline(&mut c, &ph_pts, ph_col, 2.4);
 
     // Highlight -3 dB cutoff crosshair across both panes
     if let Some(fc) = ac.cutoff_3db_hz {
@@ -524,27 +545,20 @@ pub fn render_dc_sweep_png(title: &str, dc: &DcSweepResult, path: &Path) -> Resu
     let h = 760u32;
     let mut c = Canvas::new(w, h, BG_OUTER);
 
-    c.fill_rect(0.0, 0.0, w as f32, 60.0, Color::rgb(14, 21, 34));
-    c.draw_line(0.0, 60.0, w as f32, 60.0, 1.5, BORDER_COL);
-    c.fill_rounded_rect(24.0, 15.0, 150.0, 30.0, 6.0, Color::rgb(108, 66, 26));
-    c.draw_text("KIRCH DC", 99.0, 23.0, 14.0, 1.8, TEXT_PRIMARY, TextAlign::Center);
-    c.draw_text(
+    draw_plot_header(
+        &mut c,
+        w,
+        "KIRCH DC",
+        Color::rgb(108, 66, 26),
         &format!("{title}  -  DC Sweep ({})", dc.source_name),
-        192.0,
-        22.0,
-        16.0,
-        1.6,
-        TEXT_PRIMARY,
-        TextAlign::Left,
+        None,
     );
 
     let px = 104.0_f32;
     let py = 84.0_f32;
     let pw = (w as f32) - px - 44.0;
     let ph = (h as f32) - py - 84.0;
-
-    c.fill_rounded_rect(px, py, pw, ph, 6.0, BG_PLOT);
-    c.stroke_rounded_rect(px, py, pw, ph, 6.0, 1.5, BORDER_COL);
+    draw_plot_box(&mut c, px, py, pw, ph);
 
     if dc.sweep_values.len() < 2 || dc.traces.is_empty() {
         return c.save_png(path);
@@ -569,25 +583,8 @@ pub fn render_dc_sweep_png(title: &str, dc: &DcSweepResult, path: &Path) -> Resu
     let map_x = |v: f64| -> f32 { px + (((v - x_min) / (x_max - x_min).max(1e-12)) as f32) * pw };
     let map_y = |v: f64| -> f32 { py + ph - (((v - y_min) / (y_max - y_min).max(1e-12)) as f32) * ph };
 
-    let mut tx = (x_min / x_step).ceil() * x_step;
-    let mut guard = 0;
-    while tx <= x_max + x_step * 1e-6 && guard < 30 {
-        let sx = map_x(tx);
-        c.draw_line(sx, py + 1.0, sx, py + ph - 1.0, 1.0, GRID_MAJOR);
-        c.draw_text(&format_tick(tx, "V"), sx, py + ph + 14.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Center);
-        tx += x_step;
-        guard += 1;
-    }
-
-    let mut ty = y_min;
-    guard = 0;
-    while ty <= y_max + y_step * 1e-6 && guard < 30 {
-        let sy = map_y(ty);
-        c.draw_line(px + 1.0, sy, px + pw - 1.0, sy, 1.0, GRID_MAJOR);
-        c.draw_text(&format_tick(ty, "V"), px - 12.0, sy - 6.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Right);
-        ty += y_step;
-        guard += 1;
-    }
+    draw_lin_x_grid(&mut c, px, py, pw, ph, x_min, x_max, x_step, (x_min / x_step).ceil() * x_step, "V");
+    draw_lin_y_grid(&mut c, px, py, pw, ph, y_min, y_max, y_step, "V", false);
 
     for (ci, (name, vals)) in dc.traces.iter().enumerate() {
         let col = CH_COLORS[ci % CH_COLORS.len()];
@@ -622,29 +619,15 @@ pub fn render_noise_png(
     let h = 820u32;
     let mut c = Canvas::new(w, h, BG_OUTER);
 
-    c.fill_rect(0.0, 0.0, w as f32, 62.0, BG_CARD);
-    c.draw_line(0.0, 62.0, w as f32, 62.0, 1.5, BORDER_COL);
-    c.fill_rounded_rect(22.0, 16.0, 186.0, 30.0, 6.0, Color::rgb(96, 36, 128));
-    c.draw_text("KIRCH NOISE", 115.0, 24.0, 13.5, 1.8, TEXT_PRIMARY, TextAlign::Center);
-    c.draw_text(
+    let badge = format!("RMS = {:.3} uVrms  |  SNR = {:.1} dB", noise.total_rms_uv, noise.snr_db);
+    draw_plot_header(
+        &mut c,
+        w,
+        "KIRCH NOISE",
+        Color::rgb(96, 36, 128),
         &format!("{title}  —  Output Noise PSD V({})", noise.output_net),
-        226.0,
-        22.0,
-        16.0,
-        1.6,
-        TEXT_PRIMARY,
-        TextAlign::Left,
+        Some((&badge, CH_COLORS[2])),
     );
-
-    let badge = format!(
-        "RMS = {:.3} uVrms  |  SNR = {:.1} dB",
-        noise.total_rms_uv, noise.snr_db
-    );
-    let bw = Canvas::measure_text(&badge, 13.0) + 28.0;
-    let bx = (w as f32) - bw - 26.0;
-    c.fill_rounded_rect(bx, 16.0, bw, 30.0, 6.0, BG_CARD);
-    c.stroke_rounded_rect(bx, 16.0, bw, 30.0, 6.0, 1.2, CH_COLORS[2]);
-    c.draw_text(&badge, bx + bw * 0.5, 24.0, 13.0, 1.5, CH_COLORS[2], TextAlign::Center);
 
     if noise.freqs_hz.len() < 2 {
         return c.save_png(path);
@@ -654,9 +637,7 @@ pub fn render_noise_png(
     let py = 86.0_f32;
     let pw = (w as f32) - px - 46.0;
     let ph = (h as f32) - py - 132.0;
-
-    c.fill_rounded_rect(px, py, pw, ph, 6.0, BG_PLOT);
-    c.stroke_rounded_rect(px, py, pw, ph, 6.0, 1.5, BORDER_COL);
+    draw_plot_box(&mut c, px, py, pw, ph);
 
     let log_f0 = noise.freqs_hz[0].max(1e-3).log10();
     let Some(&last_f) = noise.freqs_hz.last() else {
@@ -688,46 +669,17 @@ pub fn render_noise_png(
         py + ph - (((l - ly_lo) / (ly_hi - ly_lo).max(1e-6)) as f32) * ph
     };
 
-    for dec in (log_f0.floor() as i32)..=(log_f1.ceil() as i32) {
-        let base = 10.0_f64.powi(dec);
-        for m in 1..=9 {
-            let f = base * (m as f64);
-            let lf = f.log10();
-            if lf < log_f0 - 1e-6 || lf > log_f1 + 1e-6 {
-                continue;
-            }
-            let sx = map_f(f);
-            let col = if m == 1 { GRID_MAJOR } else { GRID_MINOR };
-            c.draw_line(sx, py + 1.0, sx, py + ph - 1.0, 1.0, col);
-            if m == 1 {
-                c.draw_text(&format_eng(f, "Hz"), sx, py + ph + 14.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Center);
-            }
-        }
-    }
-
-    for dec in (ly_lo as i32)..=(ly_hi as i32) {
-        let v = 10.0_f64.powi(dec);
-        let sy = map_y(v);
-        c.draw_line(px + 1.0, sy, px + pw - 1.0, sy, 1.0, GRID_MAJOR);
-        let lbl = if v >= 1.0 { format!("{v:.0}") } else { format!("{v:.2}") };
-        c.draw_text(&lbl, px - 12.0, sy - 6.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Right);
-    }
+    draw_log_x_grid(&mut c, px, pw, &[(py, ph)], log_f0, log_f1, py + ph + 14.0);
+    draw_log_y_grid(&mut c, px, py, pw, ph, ly_lo, ly_hi, "");
 
     let col = Color::rgb(198, 120, 255);
-    for i in 1..noise.freqs_hz.len() {
-        let x0 = map_f(noise.freqs_hz[i - 1]);
-        let y0 = map_y(noise.spot_nv_rt_hz[i - 1]);
-        let x1 = map_f(noise.freqs_hz[i]);
-        let y1 = map_y(noise.spot_nv_rt_hz[i]);
-        c.draw_line(x0, y0, x1, y1, 5.5, col.with_alpha(55));
-    }
-    for i in 1..noise.freqs_hz.len() {
-        let x0 = map_f(noise.freqs_hz[i - 1]);
-        let y0 = map_y(noise.spot_nv_rt_hz[i - 1]);
-        let x1 = map_f(noise.freqs_hz[i]);
-        let y1 = map_y(noise.spot_nv_rt_hz[i]);
-        c.draw_line(x0, y0, x1, y1, 2.4, col);
-    }
+    let pts: Vec<(f32, f32)> = noise
+        .freqs_hz
+        .iter()
+        .zip(noise.spot_nv_rt_hz.iter())
+        .map(|(&f, &nv)| (map_f(f), map_y(nv)))
+        .collect();
+    draw_glow_polyline(&mut c, &pts, col, 2.4);
 
     c.draw_text("Noise Density (nV/rtHz, Log)", px + 14.0, py + 12.0, 12.5, 1.4, col, TextAlign::Left);
     c.draw_text(
@@ -770,29 +722,18 @@ pub fn render_fft_png(title: &str, fft: &FftResult, path: &Path) -> Result<(), S
     let h = 820u32;
     let mut c = Canvas::new(w, h, BG_OUTER);
 
-    c.fill_rect(0.0, 0.0, w as f32, 62.0, BG_CARD);
-    c.draw_line(0.0, 62.0, w as f32, 62.0, 1.5, BORDER_COL);
-    c.fill_rounded_rect(22.0, 16.0, 164.0, 30.0, 6.0, Color::rgb(16, 110, 136));
-    c.draw_text("KIRCH FFT", 104.0, 24.0, 13.5, 1.8, TEXT_PRIMARY, TextAlign::Center);
-    c.draw_text(
-        &format!("{title}  —  FFT Spectrum V({})", fft.net_name),
-        204.0,
-        22.0,
-        16.0,
-        1.6,
-        TEXT_PRIMARY,
-        TextAlign::Left,
-    );
-
     let badge = format!(
         "THD = {:.2}% ({:.1} dB)  |  SFDR = {:.1} dB  |  ENOB = {:.1} bit",
         fft.thd_pct, fft.thd_db, fft.sfdr_db, fft.enob_bits
     );
-    let bw = Canvas::measure_text(&badge, 12.5) + 28.0;
-    let bx = (w as f32) - bw - 24.0;
-    c.fill_rounded_rect(bx, 16.0, bw, 30.0, 6.0, BG_PLOT);
-    c.stroke_rounded_rect(bx, 16.0, bw, 30.0, 6.0, 1.2, CH_COLORS[0]);
-    c.draw_text(&badge, bx + bw * 0.5, 24.0, 12.5, 1.4, CH_COLORS[0], TextAlign::Center);
+    draw_plot_header(
+        &mut c,
+        w,
+        "KIRCH FFT",
+        Color::rgb(16, 110, 136),
+        &format!("{title}  —  FFT Spectrum V({})", fft.net_name),
+        Some((&badge, CH_COLORS[0])),
+    );
 
     if fft.freqs_hz.len() < 4 {
         return c.save_png(path);
@@ -802,9 +743,7 @@ pub fn render_fft_png(title: &str, fft: &FftResult, path: &Path) -> Result<(), S
     let py = 86.0_f32;
     let pw = (w as f32) - px - 46.0;
     let ph = (h as f32) - py - 120.0;
-
-    c.fill_rounded_rect(px, py, pw, ph, 6.0, BG_PLOT);
-    c.stroke_rounded_rect(px, py, pw, ph, 6.0, 1.5, BORDER_COL);
+    draw_plot_box(&mut c, px, py, pw, ph);
 
     // Show up to max(10 * f0, 10% Nyquist) so fundamental + harmonics are clearly resolved
     let f_nyq = fft.freqs_hz[fft.freqs_hz.len() - 1];
@@ -825,45 +764,23 @@ pub fn render_fft_png(title: &str, fft: &FftResult, path: &Path) -> Result<(), S
         py + ph - (((cl - db_lo) / (db_hi - db_lo).max(1.0)) as f32) * ph
     };
 
-    // Horizontal dBV gridlines
     let (_, _, db_step) = nice_bounds(db_lo, db_hi, 6);
-    let mut yv = (db_lo / db_step).ceil() * db_step;
-    let mut guard = 0;
-    while yv <= db_hi + 1e-4 && guard < 24 {
-        let sy = map_y(yv);
-        c.draw_line(px + 1.0, sy, px + pw - 1.0, sy, 1.0, GRID_MAJOR);
-        c.draw_text(&format!("{yv:.0}dBV"), px - 10.0, sy - 6.0, 12.0, 1.2, TEXT_MUTED, TextAlign::Right);
-        yv += db_step;
-        guard += 1;
-    }
+    draw_lin_y_grid(&mut c, px, py, pw, ph, db_lo, db_hi, db_step, "dBV", false);
 
-    // Vertical frequency gridlines
     let (_, _, f_step) = nice_bounds(0.0, f_max, 8);
-    let mut fv = f_step;
-    guard = 0;
-    while fv <= f_max + 1e-4 && guard < 24 {
-        let sx = map_x(fv);
-        c.draw_line(sx, py + 1.0, sx, py + ph - 1.0, 1.0, GRID_MAJOR);
-        c.draw_text(&format_eng(fv, "Hz"), sx, py + ph + 14.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Center);
-        fv += f_step;
-        guard += 1;
-    }
+    draw_lin_x_grid(&mut c, px, py, pw, ph, 0.0, f_max, f_step, f_step, "Hz");
 
     // Plot spectrum curve
     let col = CH_COLORS[1];
-    let mut prev: Option<(f32, f32)> = None;
-    for (&f, &db) in fft.freqs_hz.iter().zip(fft.mag_dbv.iter()).skip(1) {
-        if f > f_max {
-            break;
-        }
-        let x = map_x(f);
-        let y = map_y(db);
-        if let Some((x0, y0)) = prev {
-            c.draw_line(x0, y0, x, y, 4.5, col.with_alpha(50));
-            c.draw_line(x0, y0, x, y, 2.0, col);
-        }
-        prev = Some((x, y));
-    }
+    let pts: Vec<(f32, f32)> = fft
+        .freqs_hz
+        .iter()
+        .zip(fft.mag_dbv.iter())
+        .skip(1)
+        .take_while(|&(&f, _)| f <= f_max)
+        .map(|(&f, &db)| (map_x(f), map_y(db)))
+        .collect();
+    draw_glow_polyline(&mut c, &pts, col, 2.0);
 
     // Highlight fundamental marker
     if fft.fundamental_hz > 0.0 && fft.fundamental_hz <= f_max {
@@ -905,20 +822,6 @@ pub fn render_pdn_png(title: &str, pdn: &PdnResult, path: &Path) -> Result<(), S
     let h = 820u32;
     let mut c = Canvas::new(w, h, BG_OUTER);
 
-    c.fill_rect(0.0, 0.0, w as f32, 62.0, BG_CARD);
-    c.draw_line(0.0, 62.0, w as f32, 62.0, 1.5, BORDER_COL);
-    c.fill_rounded_rect(22.0, 16.0, 164.0, 30.0, 6.0, Color::rgb(18, 94, 148));
-    c.draw_text("KIRCH PDN", 104.0, 24.0, 13.5, 1.8, TEXT_PRIMARY, TextAlign::Center);
-    c.draw_text(
-        &format!("{title}  —  PDN Impedance |Z({})|", pdn.rail_net),
-        204.0,
-        22.0,
-        16.0,
-        1.6,
-        TEXT_PRIMARY,
-        TextAlign::Left,
-    );
-
     let badge = format!(
         "Zmin={:.3}Ω @ {} | Zmax={:.3}Ω @ {} | Ztgt={:.3}Ω [{}]",
         pdn.z_min_ohm,
@@ -928,23 +831,21 @@ pub fn render_pdn_png(title: &str, pdn: &PdnResult, path: &Path) -> Result<(), S
         pdn.z_target_ohm,
         if pdn.exceeds_target { "OVER" } else { "PASS" }
     );
-    let badge_col = if pdn.exceeds_target {
-        Color::rgb(248, 81, 73)
-    } else {
-        CH_COLORS[2]
-    };
-    let bw = Canvas::measure_text(&badge, 11.5) + 24.0;
-    let bx = (w as f32) - bw - 22.0;
-    c.fill_rounded_rect(bx, 16.0, bw, 30.0, 6.0, BG_PLOT);
-    c.stroke_rounded_rect(bx, 16.0, bw, 30.0, 6.0, 1.2, badge_col);
-    c.draw_text(&badge, bx + bw * 0.5, 24.0, 11.5, 1.3, badge_col, TextAlign::Center);
+    let badge_col = if pdn.exceeds_target { Color::rgb(248, 81, 73) } else { CH_COLORS[2] };
+    draw_plot_header(
+        &mut c,
+        w,
+        "KIRCH PDN",
+        Color::rgb(18, 94, 148),
+        &format!("{title}  —  PDN Impedance |Z({})|", pdn.rail_net),
+        Some((&badge, badge_col)),
+    );
 
     let px = 112.0_f32;
     let py = 86.0_f32;
     let pw = (w as f32) - px - 42.0;
     let ph = (h as f32) - py - 86.0;
-    c.fill_rounded_rect(px, py, pw, ph, 6.0, BG_PLOT);
-    c.stroke_rounded_rect(px, py, pw, ph, 6.0, 1.2, BORDER_COL);
+    draw_plot_box(&mut c, px, py, pw, ph);
 
     if pdn.points.len() < 2 {
         return c.save_png(path);
@@ -975,30 +876,9 @@ pub fn render_pdn_png(title: &str, pdn: &PdnResult, path: &Path) -> Result<(), S
         py + ph - (((l - ly_lo) / (ly_hi - ly_lo).max(1e-6)) as f32) * ph
     };
 
-    for dec in (log_f0.floor() as i32)..=(log_f1.ceil() as i32) {
-        let base = 10.0_f64.powi(dec);
-        for m in 1..=9 {
-            let f = base * (m as f64);
-            let lf = f.log10();
-            if lf < log_f0 - 1e-6 || lf > log_f1 + 1e-6 {
-                continue;
-            }
-            let sx = map_f(f);
-            c.draw_line(sx, py + 1.0, sx, py + ph - 1.0, 1.0, if m == 1 { GRID_MAJOR } else { GRID_MINOR });
-            if m == 1 {
-                c.draw_text(&format_eng(f, "Hz"), sx, py + ph + 14.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Center);
-            }
-        }
-    }
-    for dec in (ly_lo as i32)..=(ly_hi as i32) {
-        let v = 10.0_f64.powi(dec);
-        let sy = map_z(v);
-        c.draw_line(px + 1.0, sy, px + pw - 1.0, sy, 1.0, GRID_MAJOR);
-        let lbl = if v >= 1.0 { format!("{v:.0}Ω") } else { format!("{v:.3}Ω") };
-        c.draw_text(&lbl, px - 10.0, sy - 6.0, 12.0, 1.3, TEXT_MUTED, TextAlign::Right);
-    }
+    draw_log_x_grid(&mut c, px, pw, &[(py, ph)], log_f0, log_f1, py + ph + 14.0);
+    draw_log_y_grid(&mut c, px, py, pw, ph, ly_lo, ly_hi, "Ω");
 
-    // Target impedance horizontal red dashed reference line
     let yt = map_z(pdn.z_target_ohm);
     let red = Color::rgb(248, 81, 73);
     c.draw_dashed_line(px + 2.0, yt, px + pw - 2.0, yt, 2.0, 10.0, 6.0, red);
@@ -1012,14 +892,13 @@ pub fn render_pdn_png(title: &str, pdn: &PdnResult, path: &Path) -> Result<(), S
         TextAlign::Right,
     );
 
-    // Impedance curve with glow
     let col = CH_COLORS[1];
-    for i in 1..pdn.points.len() {
-        let (x0, y0) = (map_f(pdn.points[i - 1].freq_hz), map_z(pdn.points[i - 1].z_ohm));
-        let (x1, y1) = (map_f(pdn.points[i].freq_hz), map_z(pdn.points[i].z_ohm));
-        c.draw_line(x0, y0, x1, y1, 5.2, col.with_alpha(55));
-        c.draw_line(x0, y0, x1, y1, 2.4, col);
-    }
+    let pts: Vec<(f32, f32)> = pdn
+        .points
+        .iter()
+        .map(|pt| (map_f(pt.freq_hz), map_z(pt.z_ohm)))
+        .collect();
+    draw_glow_polyline(&mut c, &pts, col, 2.4);
 
     // Annotate top anti-resonance peak(s)
     for &(fa, za) in pdn.anti_resonances.iter().take(2) {

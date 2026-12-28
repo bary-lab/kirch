@@ -365,3 +365,15 @@
 - **IPC-2221B 电压感知高压电气间隙安规审计 (`src/si.rs`, `src/check.rs`)**：
   - 实现 `ipc2221b_min_clearance_mm`（完整覆盖 IPC-2221B Table 6-1 B4 阶梯间距 `0..15V: 0.10mm` → `151..300V: 0.80mm` → `301..500V: 1.50mm` → `>500V` 线性延伸）与 `run_hv_clearance_drc`，自动读取 SPICE DC OP 节点压差检查所有同层走线/焊盘对；`200 V` 与 `GND` 间距 `0.25 mm` 时精确触发 **`DRC-HV`** 错误（要求 `0.80 mm`），拉大至 `1.00 mm` 后清零，且全部 5 个内置低压工程 0 误报。
 - **验证状态**：**87/87** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,840 B (962.7 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.13` — 板厂 CAM 审单三连 (`DRC-011` 孔环 / `DRC-012` 阻焊桥 / `DRC-013` 锐角蚀刻陷阱) + `plot/export/panel` 无损去重瘦身
+- **板厂 CAM 级制造规则三连 (`src/check.rs`, `src/dfm.rs`)**：
+  - **`DRC-011`（最小孔环宽 Annular Ring）**：校验全部过孔与通孔焊盘的环形铜宽 `(min_dim - drill) / 2.0`，低于板厂标准 `0.10 mm` 时触发 `Severity::Error` 并精确报告坐标与实测值。
+  - **`DRC-012`（阻焊桥/细丝 Solder Mask Dam / Sliver）**：对同面相邻不同网络 SMD 焊盘按标准阻焊单边扩张 `0.05 mm` 计算残余绿油桥宽 `pad_gap - 0.10 mm`，低于 `0.08 mm` 时区分细丝（`0 < dam < 0.08`）与无阻焊桥连锡风险（`dam <= 0`）触发 `Severity::Warning`。
+  - **`DRC-013`（铜线锐角蚀刻陷阱 Acid Trap）**：检测同层同网络相连走线段交点夹角 `< 60°`（自动跳过被同层焊盘/过孔实心铜覆盖的内部交点），精准报出坐标与实测夹角。
+  - 在 `DfmSummary` 与 `dfm_summary` JSON 暴露 `min_annular_ring_mm` 与 `min_mask_dam_mm`；新增 2 项集成测试分别验证违例命中、修正清零以及全部 5 个内置真实工程 0 误报。
+- **`plot.rs` / `export.rs` / `panel.rs` / `main.rs` 无损去重瘦身**：
+  - 抽离 `plot.rs` 公共 `draw_plot_header` / `draw_plot_box` / `draw_log_x_grid` / `draw_log_y_grid` / `draw_lin_x_grid` / `draw_lin_y_grid` / `draw_glow_polyline`；统一 `export.rs` 与 `panel.rs` 共享 Gerber 瓦片写手 `write_copper_gerber_tile` / `write_pad_flash_tile`；抽离 `check.rs` `push_diag`、`pipeline.rs` 路径/JSON 舍入助手与 `main.rs` 共享 `print_sim_summary` / `load_circuit` / `build_routed_board`，并紧凑化 `html_viewer.rs` 内联模板，回收整页 Mach-O `__TEXT` 空间，将 `release-lite` 反降 **`-16.1 KB`** 至 **`969,360 B`（`946.6 KB <= 955 KB`）**！
+- **验证状态**：**89/89** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **969,360 B (946.6 KB <= 955 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

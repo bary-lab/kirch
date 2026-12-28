@@ -274,6 +274,88 @@ pub fn export_fab_gerber_zip(manifest: &ExportManifest) -> Result<PathBuf, Strin
     Ok(zip_path)
 }
 
+#[inline(never)]
+pub(crate) fn gerber_sel(body: &mut String, cur: &mut Option<usize>, aid: usize) {
+    if *cur != Some(aid) {
+        let _ = writeln!(body, "D{aid}*");
+        *cur = Some(aid);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn gerber_xy(body: &mut String, x: f64, y: f64, total_h: f64, op: u8) {
+    let _ = writeln!(
+        body,
+        "X{}Y{}D0{op}*",
+        mm_to_gerber_coord(x),
+        mm_to_gerber_coord(total_h - y)
+    );
+}
+
+#[inline(never)]
+pub(crate) fn gerber_seg(body: &mut String, x0: f64, y0: f64, x1: f64, y1: f64, total_h: f64) {
+    gerber_xy(body, x0, y0, total_h, 2);
+    gerber_xy(body, x1, y1, total_h, 1);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_copper_gerber_tile(
+    board: &PcbBoard,
+    layer: CopperLayer,
+    ox: f64,
+    oy: f64,
+    total_h: f64,
+    ap: &mut ApertureTable,
+    cur_ap: &mut Option<usize>,
+    body: &mut String,
+) {
+    if let Some(pour) = board.pours.iter().find(|p| p.layer == layer) {
+        write_pour_regions(body, pour, ox, oy, total_h);
+        for sp in &pour.thermal_spokes {
+            let aid = ap.get_circle(sp.width);
+            gerber_sel(body, cur_ap, aid);
+            gerber_seg(body, ox + sp.x0, oy + sp.y0, ox + sp.x1, oy + sp.y1, total_h);
+        }
+    }
+    for td in &board.teardrops {
+        if td.layer != layer {
+            continue;
+        }
+        body.push_str("G36*\n");
+        gerber_xy(body, ox + td.pts[0].0, oy + td.pts[0].1, total_h, 2);
+        for &(px, py) in td.pts.iter().skip(1) {
+            gerber_xy(body, ox + px, oy + py, total_h, 1);
+        }
+        gerber_xy(body, ox + td.pts[0].0, oy + td.pts[0].1, total_h, 1);
+        body.push_str("G37*\n");
+    }
+    for tr in &board.traces {
+        if tr.layer != layer {
+            continue;
+        }
+        let aid = ap.get_circle(tr.width);
+        gerber_sel(body, cur_ap, aid);
+        gerber_seg(body, ox + tr.x0, oy + tr.y0, ox + tr.x1, oy + tr.y1, total_h);
+    }
+    for v in &board.vias {
+        let aid = ap.get_circle(v.size);
+        gerber_sel(body, cur_ap, aid);
+        gerber_xy(body, ox + v.x, oy + v.y, total_h, 3);
+    }
+    for pad in &board.pads {
+        if !pad.on_layer(layer) {
+            continue;
+        }
+        let aid = match pad.shape {
+            PadShape::Circle => ap.get_circle(pad.w.max(pad.h)),
+            _ => ap.get_rect(pad.w, pad.h),
+        };
+        gerber_sel(body, cur_ap, aid);
+        gerber_xy(body, ox + pad.x, oy + pad.y, total_h, 3);
+    }
+}
+
 fn generate_copper_gerber(
     circuit: &Circuit,
     board: &PcbBoard,
@@ -283,125 +365,12 @@ fn generate_copper_gerber(
     let mut ap = ApertureTable::new();
     let mut body = String::with_capacity(8192);
     let mut cur_ap: Option<usize> = None;
-
-    let flip_y = |y: f64| board.height_mm - y;
-
-    // 1. Copper Pour regions via G36/G37 horizontal run-length polygons
-    if let Some(pour) = board.pours.iter().find(|p| p.layer == layer) {
-        write_pour_regions(&mut body, pour, board.height_mm);
-        for sp in &pour.thermal_spokes {
-            let aid = ap.get_circle(sp.width);
-            if cur_ap != Some(aid) {
-                let _ = writeln!(body, "D{aid}*");
-                cur_ap = Some(aid);
-            }
-            let _ = writeln!(
-                body,
-                "X{}Y{}D02*",
-                mm_to_gerber_coord(sp.x0),
-                mm_to_gerber_coord(flip_y(sp.y0))
-            );
-            let _ = writeln!(
-                body,
-                "X{}Y{}D01*",
-                mm_to_gerber_coord(sp.x1),
-                mm_to_gerber_coord(flip_y(sp.y1))
-            );
-        }
-    }
-
-    // 2. Routed copper traces & teardrop transitions on this layer
-    for td in &board.teardrops {
-        if td.layer != layer {
-            continue;
-        }
-        let _ = writeln!(body, "G36*");
-        let _ = writeln!(
-            body,
-            "X{}Y{}D02*",
-            mm_to_gerber_coord(td.pts[0].0),
-            mm_to_gerber_coord(flip_y(td.pts[0].1))
-        );
-        for &(px, py) in td.pts.iter().skip(1) {
-            let _ = writeln!(
-                body,
-                "X{}Y{}D01*",
-                mm_to_gerber_coord(px),
-                mm_to_gerber_coord(flip_y(py))
-            );
-        }
-        let _ = writeln!(
-            body,
-            "X{}Y{}D01*",
-            mm_to_gerber_coord(td.pts[0].0),
-            mm_to_gerber_coord(flip_y(td.pts[0].1))
-        );
-        let _ = writeln!(body, "G37*");
-    }
-
-    for tr in &board.traces {
-        if tr.layer != layer {
-            continue;
-        }
-        let aid = ap.get_circle(tr.width);
-        if cur_ap != Some(aid) {
-            let _ = writeln!(body, "D{aid}*");
-            cur_ap = Some(aid);
-        }
-        let _ = writeln!(
-            body,
-            "X{}Y{}D02*",
-            mm_to_gerber_coord(tr.x0),
-            mm_to_gerber_coord(flip_y(tr.y0))
-        );
-        let _ = writeln!(
-            body,
-            "X{}Y{}D01*",
-            mm_to_gerber_coord(tr.x1),
-            mm_to_gerber_coord(flip_y(tr.y1))
-        );
-    }
-
-    // 3. Via annular rings (present on all copper layers)
-    for v in &board.vias {
-        let aid = ap.get_circle(v.size);
-        if cur_ap != Some(aid) {
-            let _ = writeln!(body, "D{aid}*");
-            cur_ap = Some(aid);
-        }
-        let _ = writeln!(
-            body,
-            "X{}Y{}D03*",
-            mm_to_gerber_coord(v.x),
-            mm_to_gerber_coord(flip_y(v.y))
-        );
-    }
-
-    // 4. Component pads on this layer
-    for pad in &board.pads {
-        if !pad.on_layer(layer) {
-            continue;
-        }
-        let aid = match pad.shape {
-            PadShape::Circle => ap.get_circle(pad.w.max(pad.h)),
-            _ => ap.get_rect(pad.w, pad.h),
-        };
-        if cur_ap != Some(aid) {
-            let _ = writeln!(body, "D{aid}*");
-            cur_ap = Some(aid);
-        }
-        let _ = writeln!(
-            body,
-            "X{}Y{}D03*",
-            mm_to_gerber_coord(pad.x),
-            mm_to_gerber_coord(flip_y(pad.y))
-        );
-    }
-
+    write_copper_gerber_tile(board, layer, 0.0, 0.0, board.height_mm, &mut ap, &mut cur_ap, &mut body);
     finish_gerber(file_function, &circuit.board.name, &ap, &body)
 }
 
-fn write_pour_regions(body: &mut String, pour: &CopperPour, board_h: f64) {
+#[inline(never)]
+fn write_pour_regions(body: &mut String, pour: &CopperPour, ox: f64, oy: f64, total_h: f64) {
     let res = pour.resolution_mm;
     for row in 0..pour.rows {
         let mut col = 0usize;
@@ -414,10 +383,10 @@ fn write_pour_regions(body: &mut String, pour: &CopperPour, board_h: f64) {
             while col < pour.cols && pour.cells[row * pour.cols + col] {
                 col += 1;
             }
-            let x0 = mm_to_gerber_coord(c0 as f64 * res);
-            let x1 = mm_to_gerber_coord(col as f64 * res);
-            let y_top = mm_to_gerber_coord(board_h - row as f64 * res);
-            let y_bot = mm_to_gerber_coord(board_h - (row + 1) as f64 * res);
+            let x0 = mm_to_gerber_coord(ox + c0 as f64 * res);
+            let x1 = mm_to_gerber_coord(ox + col as f64 * res);
+            let y_top = mm_to_gerber_coord(total_h - (oy + row as f64 * res));
+            let y_bot = mm_to_gerber_coord(total_h - (oy + (row + 1) as f64 * res));
             let _ = writeln!(
                 body,
                 "G36*\nX{x0}Y{y_bot}D02*\nX{x1}Y{y_bot}D01*\nX{x1}Y{y_top}D01*\nX{x0}Y{y_top}D01*\nX{x0}Y{y_bot}D01*\nG37*"
@@ -426,19 +395,20 @@ fn write_pour_regions(body: &mut String, pour: &CopperPour, board_h: f64) {
     }
 }
 
-/// Shared Gerber pad-flash generator for Soldermask (`is_paste=false`, +0.10mm expansion)
-/// and SMT Solder Paste Stencil (`is_paste=true`, 5% linear shrink, strictly SMD-only, excluding THT & TestPoints).
-fn generate_pad_flash_gerber(
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_pad_flash_tile(
     circuit: &Circuit,
     board: &PcbBoard,
     layer: CopperLayer,
-    file_function: &str,
     is_paste: bool,
-) -> String {
-    let mut ap = ApertureTable::new();
-    let mut body = String::new();
-    let mut cur_ap = None;
-
+    ox: f64,
+    oy: f64,
+    total_h: f64,
+    ap: &mut ApertureTable,
+    cur_ap: &mut Option<usize>,
+    body: &mut String,
+) {
     for pad in &board.pads {
         if !pad.on_layer(layer) {
             continue;
@@ -464,18 +434,35 @@ fn generate_pad_flash_gerber(
             PadShape::Circle => ap.get_circle(pw.max(ph)),
             _ => ap.get_rect(pw, ph),
         };
-        if cur_ap != Some(aid) {
-            let _ = writeln!(body, "D{aid}*");
-            cur_ap = Some(aid);
-        }
-        let _ = writeln!(
-            body,
-            "X{}Y{}D03*",
-            mm_to_gerber_coord(pad.x),
-            mm_to_gerber_coord(board.height_mm - pad.y)
-        );
+        gerber_sel(body, cur_ap, aid);
+        gerber_xy(body, ox + pad.x, oy + pad.y, total_h, 3);
     }
+}
 
+/// Shared Gerber pad-flash generator for Soldermask (`is_paste=false`, +0.10mm expansion)
+/// and SMT Solder Paste Stencil (`is_paste=true`, 5% linear shrink, strictly SMD-only, excluding THT & TestPoints).
+fn generate_pad_flash_gerber(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    layer: CopperLayer,
+    file_function: &str,
+    is_paste: bool,
+) -> String {
+    let mut ap = ApertureTable::new();
+    let mut body = String::new();
+    let mut cur_ap = None;
+    write_pad_flash_tile(
+        circuit,
+        board,
+        layer,
+        is_paste,
+        0.0,
+        0.0,
+        board.height_mm,
+        &mut ap,
+        &mut cur_ap,
+        &mut body,
+    );
     finish_gerber(file_function, &circuit.board.name, &ap, &body)
 }
 
@@ -488,18 +475,7 @@ fn generate_silkscreen_gerber(
     let mut ap = ApertureTable::new();
     let line_ap = ap.get_circle(0.15);
     let mut body = format!("D{line_ap}*\n");
-
-    let flip_y = |y: f64| board.height_mm - y;
-    let emit_line = |b: &mut String, x0: f64, y0: f64, x1: f64, y1: f64| {
-        let _ = writeln!(
-            b,
-            "X{}Y{}D02*\nX{}Y{}D01*",
-            mm_to_gerber_coord(x0),
-            mm_to_gerber_coord(flip_y(y0)),
-            mm_to_gerber_coord(x1),
-            mm_to_gerber_coord(flip_y(y1))
-        );
-    };
+    let h = board.height_mm;
 
     for pl in &board.placements {
         if pl.bottom != bottom_side {
@@ -508,31 +484,30 @@ fn generate_silkscreen_gerber(
         let part = &circuit.parts[pl.part_idx];
         let br = pl.body_rect(circuit);
         if part.spec.kind.is_ic_or_module() || matches!(part.spec.kind, PartKind::Connector | PartKind::Crystal | PartKind::Switch) {
-            emit_line(&mut body, br.min_x, br.min_y, br.max_x, br.min_y);
-            emit_line(&mut body, br.max_x, br.min_y, br.max_x, br.max_y);
-            emit_line(&mut body, br.max_x, br.max_y, br.min_x, br.max_y);
-            emit_line(&mut body, br.min_x, br.max_y, br.min_x, br.min_y);
+            gerber_seg(&mut body, br.min_x, br.min_y, br.max_x, br.min_y, h);
+            gerber_seg(&mut body, br.max_x, br.min_y, br.max_x, br.max_y, h);
+            gerber_seg(&mut body, br.max_x, br.max_y, br.min_x, br.max_y, h);
+            gerber_seg(&mut body, br.min_x, br.max_y, br.min_x, br.min_y, h);
         } else {
             let rot_90 = ((pl.rot_deg.round() as i32).rem_euclid(180)) == 90;
             if rot_90 {
                 let y0 = br.min_y + br.height() * 0.15;
                 let y1 = br.min_y + br.height() * 0.85;
-                emit_line(&mut body, br.min_x, y0, br.min_x, y1);
-                emit_line(&mut body, br.max_x, y0, br.max_x, y1);
+                gerber_seg(&mut body, br.min_x, y0, br.min_x, y1, h);
+                gerber_seg(&mut body, br.max_x, y0, br.max_x, y1, h);
             } else {
                 let x0 = br.min_x + br.width() * 0.15;
                 let x1 = br.min_x + br.width() * 0.85;
-                emit_line(&mut body, x0, br.min_y, x1, br.min_y);
-                emit_line(&mut body, x0, br.max_y, x1, br.max_y);
+                gerber_seg(&mut body, x0, br.min_y, x1, br.min_y, h);
+                gerber_seg(&mut body, x0, br.max_y, x1, br.max_y, h);
             }
         }
     }
 
     if !bottom_side {
-        // Small registration crosshair at each top silkscreen reference anchor
         for lbl in &board.silk_labels {
             let r = lbl.bbox();
-            emit_line(&mut body, r.min_x, r.max_y, r.max_x, r.max_y);
+            gerber_seg(&mut body, r.min_x, r.max_y, r.max_x, r.max_y, h);
         }
     }
 
@@ -1622,6 +1597,18 @@ pub fn validate_ipc_d356_syntax(content: &str) -> Result<usize, String> {
     Ok(test_records)
 }
 
+#[inline(never)]
+fn svg_cross(s: &mut String, cls: &str, cx: f64, cy: f64, r: f64) {
+    let _ = write!(
+        s,
+        r##"<line class="{cls}" x1="{:.2}" y1="{cy:.2}" x2="{:.2}" y2="{cy:.2}"/><line class="{cls}" x1="{cx:.2}" y1="{:.2}" x2="{cx:.2}" y2="{:.2}"/>"##,
+        cx - r,
+        cx + r,
+        cy - r,
+        cy + r
+    );
+}
+
 fn svg_esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1711,14 +1698,12 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
     for (fx, fy) in [(fm, fm), (bw - fm, fm), (fm, bh - fm)] {
         let cx = map_x(fx);
         let cy = map_y(fy);
-        let _ = writeln!(
+        let _ = write!(
             s,
-            r##"<g class="fiducial"><circle class="fid-r" cx="{cx:.2}" cy="{cy:.2}" r="1.0"/><circle class="fid" cx="{cx:.2}" cy="{cy:.2}" r="0.45"/><line class="fid-r" x1="{:.2}" y1="{cy:.2}" x2="{:.2}" y2="{cy:.2}"/><line class="fid-r" x1="{cx:.2}" y1="{:.2}" x2="{cx:.2}" y2="{:.2}"/></g>"##,
-            cx - 1.35,
-            cx + 1.35,
-            cy - 1.35,
-            cy + 1.35
+            r##"<g class="fiducial"><circle class="fid-r" cx="{cx:.2}" cy="{cy:.2}" r="1.0"/><circle class="fid" cx="{cx:.2}" cy="{cy:.2}" r="0.45"/>"##
         );
+        svg_cross(&mut s, "fid-r", cx, cy, 1.35);
+        s.push_str("</g>\n");
     }
 
     // 3. Through-hole / Mounting drill holes
@@ -1727,14 +1712,12 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
             let cx = map_x(pad.x);
             let cy = map_y(pad.y);
             let r = (d * 0.5).max(0.25);
-            let _ = writeln!(
+            let _ = write!(
                 s,
-                r##"<g class="drill-hole"><circle class="hole" cx="{cx:.2}" cy="{cy:.2}" r="{r:.2}"/><line class="dim" x1="{:.2}" y1="{cy:.2}" x2="{:.2}" y2="{cy:.2}"/><line class="dim" x1="{cx:.2}" y1="{:.2}" x2="{cx:.2}" y2="{:.2}"/></g>"##,
-                cx - r - 0.3,
-                cx + r + 0.3,
-                cy - r - 0.3,
-                cy + r + 0.3
+                r##"<g class="drill-hole"><circle class="hole" cx="{cx:.2}" cy="{cy:.2}" r="{r:.2}"/>"##
             );
+            svg_cross(&mut s, "dim", cx, cy, r + 0.3);
+            s.push_str("</g>\n");
         }
     }
 

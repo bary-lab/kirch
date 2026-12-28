@@ -37,6 +37,15 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+#[inline(never)]
+fn push_diag(out: &mut Vec<Diagnostic>, code: &str, severity: Severity, message: String) {
+    out.push(Diagnostic {
+        code: code.to_string(),
+        severity,
+        message,
+    });
+}
+
 #[derive(Debug, Clone)]
 pub struct EvalReport {
     pub erc: Vec<Diagnostic>,
@@ -80,24 +89,16 @@ pub fn run_erc(circuit: &Circuit) -> Vec<Diagnostic> {
                     if part.spec.kind == PartKind::OpAmp {
                         continue;
                     }
-                    diags.push(Diagnostic {
-                        code: "ERC-001".to_string(),
-                        severity: Severity::Error,
-                        message: format!(
+                    push_diag(&mut diags, "ERC-001", Severity::Error, format!(
                             "Unconnected power/ground pin {}.{} ({})",
                             part.designator, pin.name, part.spec.type_name
-                        ),
-                    });
+                        ));
                 }
                 PinElecType::Passive if part.spec.pins.len() == 2 => {
-                    diags.push(Diagnostic {
-                        code: "ERC-002".to_string(),
-                        severity: Severity::Error,
-                        message: format!(
+                    push_diag(&mut diags, "ERC-002", Severity::Error, format!(
                             "Floating passive pin {}.{} — component has an open terminal",
                             part.designator, pin.name
-                        ),
-                    });
+                        ));
                 }
                 _ => {}
             }
@@ -141,52 +142,36 @@ pub fn run_erc(circuit: &Circuit) -> Vec<Diagnostic> {
         }
 
         if !power_out_pins.is_empty() && has_ground {
-            diags.push(Diagnostic {
-                code: "ERC-003".to_string(),
-                severity: Severity::Error,
-                message: format!(
+            push_diag(&mut diags, "ERC-003", Severity::Error, format!(
                     "Power-to-ground short detected on net '{}': PowerOut pin shorted to Ground",
                     net.name
-                ),
-            });
+                ));
         }
 
         // Conflicting power rail outputs driving the same net
         if power_out_pins.len() >= 2 {
-            diags.push(Diagnostic {
-                code: "ERC-006".to_string(),
-                severity: Severity::Error,
-                message: format!(
+            push_diag(&mut diags, "ERC-006", Severity::Error, format!(
                     "Conflicting power outputs shorted on net '{}': {}",
                     net.name,
                     power_out_pins.join(", ")
-                ),
-            });
+                ));
         }
 
         if input_count > 0 && !has_driver {
-            diags.push(Diagnostic {
-                code: "ERC-004".to_string(),
-                severity: Severity::Warning,
-                message: format!(
+            push_diag(&mut diags, "ERC-004", Severity::Warning, format!(
                     "Net '{}' connects {} input/power-in pin(s) with no active driver or source",
                     net.name, input_count
-                ),
-            });
+                ));
         }
 
         if net.pins.len() == 1 && !has_sim_source && !net.is_ground {
             let pr = net.pins[0];
             let p = &circuit.parts[pr.part_idx];
             let pin = &p.spec.pins[pr.pin_idx];
-            diags.push(Diagnostic {
-                code: "ERC-005".to_string(),
-                severity: Severity::Warning,
-                message: format!(
+            push_diag(&mut diags, "ERC-005", Severity::Warning, format!(
                     "Single-pin net '{}' only attaches to {}.{}",
                     net.name, p.designator, pin.name
-                ),
-            });
+                ));
         }
     }
 
@@ -202,14 +187,10 @@ pub fn run_erc(circuit: &Circuit) -> Vec<Diagnostic> {
                 || circuit.sim.sources.iter().any(|s| s.pos_net.eq_ignore_ascii_case(&circuit.nets[ia].name));
             let cathode_is_gnd = circuit.nets[ik].is_ground;
             if anode_is_rail && cathode_is_gnd {
-                diags.push(Diagnostic {
-                    code: "ERC-006".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "ERC-006", Severity::Error, format!(
                         "LED {} is wired directly between power rail '{}' and '{}' without a series current-limiting resistor",
                         part.designator, circuit.nets[ia].name, circuit.nets[ik].name
-                    ),
-                });
+                    ));
             }
         }
     }
@@ -227,16 +208,12 @@ pub fn run_erc(circuit: &Circuit) -> Vec<Diagnostic> {
     }
     for ((n1, n2), names) in vsrc_pairs {
         if names.len() >= 2 {
-            diags.push(Diagnostic {
-                code: "ERC-006".to_string(),
-                severity: Severity::Error,
-                message: format!(
+            push_diag(&mut diags, "ERC-006", Severity::Error, format!(
                     "Shorted independent voltage sources ({}) driving the same net pair ({}, {})",
                     names.join(", "),
                     n1,
                     n2
-                ),
-            });
+                ));
         }
     }
 
@@ -264,14 +241,10 @@ pub fn run_erc(circuit: &Circuit) -> Vec<Diagnostic> {
                 .iter()
                 .any(|pr| circuit.parts[pr.part_idx].spec.kind == PartKind::Capacitor);
             if !has_decoupling_cap {
-                diags.push(Diagnostic {
-                    code: "ERC-007".to_string(),
-                    severity: Severity::Warning,
-                    message: format!(
+                push_diag(&mut diags, "ERC-007", Severity::Warning, format!(
                         "Missing decoupling capacitor on active IC {} power pin {}.{} (net '{}')",
                         part.designator, part.designator, pin.name, net.name
-                    ),
-                });
+                    ));
             }
         }
     }
@@ -293,28 +266,20 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
             .get(aw.net_idx)
             .map(|n| n.name.as_str())
             .unwrap_or("?");
-        diags.push(Diagnostic {
-            code: "DRC-001".to_string(),
-            severity: Severity::Error,
-            message: format!(
+        push_diag(&mut diags, "DRC-001", Severity::Error, format!(
                 "Unrouted airwire on net '{net_name}' between ({:.2},{:.2}) and ({:.2},{:.2})",
                 aw.x0, aw.y0, aw.x1, aw.y1
-            ),
-        });
+            ));
     }
 
     // 2. Minimum trace width & board edge clearance
     let min_allowed_w = rules.trace_mm.min(rules.diff_width_mm);
     for (ti, tr) in board.traces.iter().enumerate() {
         if tr.width < min_allowed_w - 1e-4 {
-            diags.push(Diagnostic {
-                code: "DRC-002".to_string(),
-                severity: Severity::Error,
-                message: format!(
+            push_diag(&mut diags, "DRC-002", Severity::Error, format!(
                     "Trace #{ti} width {:.3}mm is below minimum {:.3}mm",
                     tr.width, min_allowed_w
-                ),
-            });
+                ));
         }
         let hw = tr.width * 0.5;
         let min_edge = rules.edge_clearance_mm - tol;
@@ -325,15 +290,11 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
         if ex0 < min_edge || ey0 < min_edge || ex1 < min_edge || ey1 < min_edge {
             // Skip tiny pad-entry tie-in stubs inside fixed edge connectors (e.g. USB-C at edge)
             if tr.length() > 0.35 {
-                diags.push(Diagnostic {
-                    code: "DRC-007".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-007", Severity::Error, format!(
                         "Trace #{ti} on {} violates board edge clearance ({:.2}mm)",
                         tr.layer.kicad_name(),
                         rules.edge_clearance_mm
-                    ),
-                });
+                    ));
             }
         }
     }
@@ -350,18 +311,14 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
             let dist = segment_to_segment_dist(a0, a1, Point::new(b.x0, b.y0), Point::new(b.x1, b.y1));
             let gap = dist - 0.5 * (a.width + b.width);
             if gap < clr - tol {
-                diags.push(Diagnostic {
-                    code: "DRC-003".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-003", Severity::Error, format!(
                         "Trace-to-trace clearance {:.3}mm < {:.3}mm on {} between '{}' and '{}'",
                         gap.max(0.0),
                         clr,
                         a.layer.kicad_name(),
                         circuit.nets[a.net_idx].name,
                         circuit.nets[b.net_idx].name
-                    ),
-                });
+                    ));
             }
         }
     }
@@ -377,10 +334,7 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
             let dist = segment_to_rect_dist(a, b, pad.rect());
             let gap = dist - tr.width * 0.5;
             if gap < clr - tol {
-                diags.push(Diagnostic {
-                    code: "DRC-004".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-004", Severity::Error, format!(
                         "Trace '{}' to pad {}.{} clearance {:.3}mm < {:.3}mm on {}",
                         circuit.nets[tr.net_idx].name,
                         circuit.parts[pad.part_idx].designator,
@@ -388,8 +342,7 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
                         gap.max(0.0),
                         clr,
                         tr.layer.kicad_name()
-                    ),
-                });
+                    ));
             }
         }
     }
@@ -410,10 +363,7 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
             }
             let gap = ra.dist_to_rect(pb.rect());
             if gap < clr - tol {
-                diags.push(Diagnostic {
-                    code: "DRC-005".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-005", Severity::Error, format!(
                         "Pad-to-pad clearance {:.3}mm < {:.3}mm between {}.{} and {}.{}",
                         gap,
                         clr,
@@ -421,8 +371,7 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
                         pa.pin_name,
                         circuit.parts[pb.part_idx].designator,
                         pb.pin_name
-                    ),
-                });
+                    ));
             }
         }
     }
@@ -437,18 +386,14 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
             }
             let gap = pad.rect().dist_to_point(vp) - vr;
             if gap < clr - tol {
-                diags.push(Diagnostic {
-                    code: "DRC-006".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-006", Severity::Error, format!(
                         "Via #{vi} ('{}') to pad {}.{} clearance {:.3}mm < {:.3}mm",
                         circuit.nets[v.net_idx].name,
                         circuit.parts[pad.part_idx].designator,
                         pad.pin_name,
                         gap.max(0.0),
                         clr
-                    ),
-                });
+                    ));
             }
         }
         for tr in &board.traces {
@@ -459,17 +404,13 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
                 - vr
                 - tr.width * 0.5;
             if gap < clr - tol {
-                diags.push(Diagnostic {
-                    code: "DRC-006".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-006", Severity::Error, format!(
                         "Via #{vi} ('{}') to trace '{}' clearance {:.3}mm < {:.3}mm",
                         circuit.nets[v.net_idx].name,
                         circuit.nets[tr.net_idx].name,
                         gap.max(0.0),
                         clr
-                    ),
-                });
+                    ));
             }
         }
         for v2 in board.vias.iter().skip(vi + 1) {
@@ -478,17 +419,13 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
             }
             let gap = vp.dist(Point::new(v2.x, v2.y)) - vr - v2.size * 0.5;
             if gap < clr - tol {
-                diags.push(Diagnostic {
-                    code: "DRC-006".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-006", Severity::Error, format!(
                         "Via-to-via clearance {:.3}mm < {:.3}mm between '{}' and '{}'",
                         gap.max(0.0),
                         clr,
                         circuit.nets[v.net_idx].name,
                         circuit.nets[v2.net_idx].name
-                    ),
-                });
+                    ));
             }
         }
     }
@@ -498,16 +435,12 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
         let bb = lbl.bbox();
         for pad in &board.pads {
             if pad.on_layer(CopperLayer::FCu) && bb.intersects(pad.rect()) {
-                diags.push(Diagnostic {
-                    code: "DRC-008".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-008", Severity::Error, format!(
                         "Silkscreen label '{}' overlaps pad {}.{}",
                         lbl.text,
                         circuit.parts[pad.part_idx].designator,
                         pad.pin_name
-                    ),
-                });
+                    ));
             }
         }
     }
@@ -517,29 +450,21 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
         for (ti, tr) in board.traces.iter().enumerate() {
             let d = segment_to_rect_dist(Point::new(tr.x0, tr.y0), Point::new(tr.x1, tr.y1), ko.rect);
             if d < tr.width * 0.5 + clr - tol {
-                diags.push(Diagnostic {
-                    code: "DRC-009".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-009", Severity::Error, format!(
                         "Trace #{ti} ('{}') on {} violates keepout zone '{}'",
                         circuit.nets[tr.net_idx].name,
                         tr.layer.kicad_name(),
                         ko.name
-                    ),
-                });
+                    ));
             }
         }
         for (vi, v) in board.vias.iter().enumerate() {
             let d = ko.rect.dist_to_point(Point::new(v.x, v.y));
             if d < v.size * 0.5 + clr - tol {
-                diags.push(Diagnostic {
-                    code: "DRC-009".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-009", Severity::Error, format!(
                         "Via #{vi} ('{}') violates keepout zone '{}'",
                         circuit.nets[v.net_idx].name, ko.name
-                    ),
-                });
+                    ));
             }
         }
         for pl in &board.placements {
@@ -547,14 +472,10 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
                 continue;
             }
             if pl.courtyard(circuit).intersects(ko.rect) {
-                diags.push(Diagnostic {
-                    code: "DRC-009".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-009", Severity::Error, format!(
                         "Component {} courtyard intrudes into keepout zone '{}'",
                         circuit.parts[pl.part_idx].designator, ko.name
-                    ),
-                });
+                    ));
             }
         }
     }
@@ -570,15 +491,114 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
             let ox = ra.max_x.min(rb.max_x) - ra.min_x.max(rb.min_x);
             let oy = ra.max_y.min(rb.max_y) - ra.min_y.max(rb.min_y);
             if ox > 0.02 && oy > 0.02 {
-                diags.push(Diagnostic {
-                    code: "DRC-010".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut diags, "DRC-010", Severity::Error, format!(
                         "Component courtyard overlap ({ox:.2}x{oy:.2}mm) between {} and {}",
                         circuit.parts[board.placements[i].part_idx].designator,
                         circuit.parts[board.placements[j].part_idx].designator
-                    ),
-                });
+                    ));
+            }
+        }
+    }
+
+    // 10. Fab CAM DRC-011: Minimum Annular Ring (>= 0.10mm) on all vias and through-hole pads
+    const MIN_ANNULAR_RING_MM: f64 = 0.10;
+    for (vi, v) in board.vias.iter().enumerate() {
+        let ar = (v.size - v.drill) * 0.5;
+        if ar < MIN_ANNULAR_RING_MM - 1e-4 {
+            push_diag(&mut diags, "DRC-011", Severity::Error, format!(
+                    "Via #{vi} at ({:.2},{:.2})mm annular ring {ar:.3}mm < {MIN_ANNULAR_RING_MM:.2}mm",
+                    v.x, v.y
+                ));
+        }
+    }
+    for pad in &board.pads {
+        if let Some(drill) = pad.drill {
+            let ar = (pad.w.min(pad.h) - drill) * 0.5;
+            if ar < MIN_ANNULAR_RING_MM - 1e-4 {
+                let pdes = &circuit.parts[pad.part_idx].designator;
+                push_diag(&mut diags, "DRC-011", Severity::Error, format!(
+                        "TH pad {pdes}.{} at ({:.2},{:.2})mm annular ring {ar:.3}mm < {MIN_ANNULAR_RING_MM:.2}mm",
+                        pad.pin_name, pad.x, pad.y
+                    ));
+            }
+        }
+    }
+
+    // 11. Fab CAM DRC-012: Solder Mask Dam / Bridge Sliver audit (< 0.08mm residual mask between adjacent SMD pads)
+    const MASK_EXP_MM: f64 = 0.05;
+    const MIN_MASK_DAM_MM: f64 = 0.08;
+    for i in 0..board.pads.len() {
+        let pa = &board.pads[i];
+        if pa.is_through_hole() {
+            continue;
+        }
+        let ra = pa.rect();
+        for pb in board.pads.iter().skip(i + 1) {
+            if pb.is_through_hole() || pa.on_bottom != pb.on_bottom {
+                continue;
+            }
+            if pa.net_idx.is_some() && pa.net_idx == pb.net_idx {
+                continue;
+            }
+            let gap = ra.dist_to_rect(pb.rect());
+            if gap >= 0.35 {
+                continue;
+            }
+            let dam = gap - 2.0 * MASK_EXP_MM;
+            if dam < MIN_MASK_DAM_MM - 1e-4 {
+                let da = &circuit.parts[pa.part_idx].designator;
+                let db = &circuit.parts[pb.part_idx].designator;
+                let kind = if dam <= 0.0 { "no mask bridge (solder-bridge risk)" } else { "mask sliver" };
+                push_diag(&mut diags, "DRC-012", Severity::Warning, format!(
+                        "Solder mask dam {kind} between {da}.{} and {db}.{}: gap={gap:.3}mm, dam={dam:.3}mm < {MIN_MASK_DAM_MM:.2}mm",
+                        pa.pin_name, pb.pin_name
+                    ));
+            }
+        }
+    }
+
+    // 12. Fab CAM DRC-013: Acid Trap / Acute Angle copper junction audit (< 60 deg between same-net trace segments)
+    const MIN_TRACE_ANGLE_DEG: f64 = 60.0;
+    for i in 0..board.traces.len() {
+        let a = &board.traces[i];
+        let la = a.length();
+        if la < 0.05 {
+            continue;
+        }
+        let a_pts = [(a.x0, a.y0, a.x1 - a.x0, a.y1 - a.y0), (a.x1, a.y1, a.x0 - a.x1, a.y0 - a.y1)];
+        for b in board.traces.iter().skip(i + 1) {
+            if a.layer != b.layer || a.net_idx != b.net_idx {
+                continue;
+            }
+            let lb = b.length();
+            if lb < 0.05 {
+                continue;
+            }
+            let b_pts = [(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0), (b.x1, b.y1, b.x0 - b.x1, b.y0 - b.y1)];
+            'pair: for &(ax, ay, adx, ady) in &a_pts {
+                for &(bx, by, bdx, bdy) in &b_pts {
+                    if (ax - bx).hypot(ay - by) < 0.02 {
+                        let cos_ang = ((adx * bdx + ady * bdy) / (la * lb)).clamp(-1.0, 1.0);
+                        let deg = cos_ang.acos().to_degrees();
+                        if deg > 1.0 && deg < MIN_TRACE_ANGLE_DEG - 0.1 {
+                            let pt = Point::new(ax, ay);
+                            let in_copper = board.pads.iter().any(|p| {
+                                p.on_layer(a.layer) && p.rect().dist_to_point(pt) <= 0.02
+                            }) || board
+                                .vias
+                                .iter()
+                                .any(|v| (ax - v.x).hypot(ay - v.y) <= v.size * 0.5 + 0.02);
+                            if !in_copper {
+                                push_diag(&mut diags, "DRC-013", Severity::Warning, format!(
+                                        "Acute copper acid trap on '{}' ({}) at ({ax:.2},{ay:.2})mm: angle={deg:.1}° < {MIN_TRACE_ANGLE_DEG:.0}°",
+                                        circuit.nets[a.net_idx].name,
+                                        a.layer.kicad_name()
+                                    ));
+                            }
+                            break 'pair;
+                        }
+                    }
+                }
             }
         }
     }
@@ -811,23 +831,15 @@ pub fn evaluate_hardware(
         total_power_w = op.total_power_w;
         for pp in &op.part_powers {
             if pp.power_w > pp.max_power_w * 0.85 {
-                thermal.push(Diagnostic {
-                    code: "THM-001".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
+                push_diag(&mut thermal, "THM-001", Severity::Error, format!(
                         "Part {} dissipates {:.3}W exceeding 85% of rated {:.3}W (ΔT ≈ {:.1}°C)",
                         pp.designator, pp.power_w, pp.max_power_w, pp.temp_rise_c
-                    ),
-                });
+                    ));
             } else if pp.temp_rise_c > 65.0 {
-                thermal.push(Diagnostic {
-                    code: "THM-002".to_string(),
-                    severity: Severity::Warning,
-                    message: format!(
+                push_diag(&mut thermal, "THM-002", Severity::Warning, format!(
                         "Part {} estimated temperature rise ΔT ≈ {:.1}°C ({:.3}W) — consider thermal vias or larger copper pour",
                         pp.designator, pp.temp_rise_c, pp.power_w
-                    ),
-                });
+                    ));
             }
         }
         part_powers = op.part_powers;
@@ -917,36 +929,24 @@ pub fn evaluate_hardware(
                 exceeds_limit: exceeds,
             });
             if exceeds {
-                si_diags.push(Diagnostic {
-                    code: "SI-IRDROP".to_string(),
-                    severity: Severity::Warning,
-                    message: format!(
+                push_diag(&mut si_diags, "SI-IRDROP", Severity::Warning, format!(
                         "DC IR-Drop on '{}' ({current_a:.2}A, L={total_len_mm:.1}mm, R={:.3}Ω): ΔV={v_drop_mv:.1}mV ({drop_pct:.2}% of {rail_v:.2}V, Ploss={joule_loss_mw:.1}mW)",
                         net.name, r_net
-                    ),
-                });
+                    ));
             }
         }
 
         let layer_lbl = if has_inner { "inner" } else { "outer" };
         if dt_c > 20.0 {
-            thermal.push(Diagnostic {
-                code: "THERM-002".to_string(),
-                severity: Severity::Warning,
-                message: format!(
+            push_diag(&mut thermal, "THERM-002", Severity::Warning, format!(
                     "IPC-2221 trace thermal rise on net '{}' ({current_a:.2}A, w={width_mm:.2}mm, {layer_lbl}, {cu_oz:.1}oz): ΔT={dt_c:.1}°C > 20°C (recommend w >= {rec_10c:.2}mm for 10°C, {rec_20c:.2}mm for 20°C)",
                     net.name
-                ),
-            });
+                ));
         } else if dt_c > 10.0 {
-            si_diags.push(Diagnostic {
-                code: "SI-003".to_string(),
-                severity: Severity::Warning,
-                message: format!(
+            push_diag(&mut si_diags, "SI-003", Severity::Warning, format!(
                     "IPC-2221 trace ampacity notice on net '{}' ({current_a:.2}A, w={width_mm:.2}mm, {layer_lbl}, {cu_oz:.1}oz): ΔT={dt_c:.1}°C > 10°C (recommend w >= {rec_10c:.2}mm)",
                     net.name
-                ),
-            });
+                ));
         }
     }
     for nr in &si.nets {
@@ -957,34 +957,23 @@ pub fn evaluate_hardware(
                 .recommended_width_mm
                 .map(|w| format!("; recommended trace width ≈ {w:.3}mm"))
                 .unwrap_or_default();
-            si_diags.push(Diagnostic {
-                code: "SI-001".to_string(),
-                severity: Severity::Warning,
-                message: format!(
+            push_diag(&mut si_diags, "SI-001", Severity::Warning, format!(
                     "Net '{}' ({}) computed {:.1}Ω vs target {:.1}Ω ({:+.1}%){rec_str}",
                     nr.net_name, nr.topology, nr.computed_z_ohm, target, dev
-                ),
-            });
+                ));
         }
     }
     for dp in &si.diff_pairs {
         if dp.skew_mm > 3.5 {
-            si_diags.push(Diagnostic {
-                code: "SI-002".to_string(),
-                severity: Severity::Warning,
-                message: format!(
+            push_diag(&mut si_diags, "SI-002", Severity::Warning, format!(
                     "Diff pair '{}' ({}/{}) intra-pair skew {:.2}mm ({:.1}ps)",
                     dp.pair_name, dp.net_p, dp.net_n, dp.skew_mm, dp.skew_ps
-                ),
-            });
+                ));
         }
     }
     for ct in &si.crosstalk {
         if ct.violates_3w && ct.parallel_length_mm >= 4.0 && ct.crosstalk_pct >= 2.0 {
-            si_diags.push(Diagnostic {
-                code: "SI-004".to_string(),
-                severity: Severity::Warning,
-                message: format!(
+            push_diag(&mut si_diags, "SI-004", Severity::Warning, format!(
                     "3W Rule / Crosstalk ({}/{} on {}): {:.2}mm parallel run at {:.2}mm spacing (< 3W={:.2}mm), NEXT ≈ {:.1}% (Kb={:.2})",
                     ct.net_a,
                     ct.net_b,
@@ -994,25 +983,20 @@ pub fn evaluate_hardware(
                     ct.min_3w_spacing_mm,
                     ct.crosstalk_pct,
                     ct.kb_ratio
-                ),
-            });
+                ));
         }
     }
 
     // IPC-7525 solder-paste stencil aperture Area Ratio DFM audit (0.12mm stencil, 5% shrink, AR >= 0.66)
     let st_audit = crate::dfm::compute_stencil_audit(circuit);
     if st_audit.below_ipc7525_count > 0 {
-        drc.push(Diagnostic {
-            code: "DFM-PASTE".to_string(),
-            severity: Severity::Warning,
-            message: format!(
+        push_diag(&mut drc, "DFM-PASTE", Severity::Warning, format!(
                 "IPC-7525 stencil area ratio < 0.66 on {} SMD pad(s) (worst {}: AR={:.3} at {:.2}mm stencil) — consider 0.10mm laser stencil",
                 st_audit.below_ipc7525_count,
                 st_audit.worst_pad_ref,
                 st_audit.min_area_ratio,
                 st_audit.stencil_thickness_mm
-            ),
-        });
+            ));
     }
 
     EvalReport {
@@ -1058,38 +1042,26 @@ pub fn audit_ac_stability(circuit: &Circuit, sim: &crate::spice::SimReport) -> V
         if let (Some(ugf), Some(pm)) = (st.unity_gain_hz, st.phase_margin_deg)
             && pm < min_pm
         {
-            diags.push(Diagnostic {
-                code: "SIM-STAB".to_string(),
-                severity: Severity::Warning,
-                message: format!(
+            push_diag(&mut diags, "SIM-STAB", Severity::Warning, format!(
                     "Low phase margin on '{}': PM={pm:.1}° < {min_pm:.1}° at UGF={}",
                     ac.output_net,
                     crate::math::format_eng(ugf, "Hz")
-                ),
-            });
+                ));
         }
         if let (Some(f180), Some(gm)) = (st.phase_180_hz, st.gain_margin_db)
             && gm < min_gm
         {
-            diags.push(Diagnostic {
-                code: "SIM-STAB".to_string(),
-                severity: Severity::Warning,
-                message: format!(
+            push_diag(&mut diags, "SIM-STAB", Severity::Warning, format!(
                     "Low gain margin on '{}': GM={gm:.1}dB < {min_gm:.1}dB at f180={}",
                     ac.output_net,
                     crate::math::format_eng(f180, "Hz")
-                ),
-            });
+                ));
         }
         if st.resonant_peaking_db > max_peak {
-            diags.push(Diagnostic {
-                code: "SIM-STAB".to_string(),
-                severity: Severity::Warning,
-                message: format!(
+            push_diag(&mut diags, "SIM-STAB", Severity::Warning, format!(
                     "Excessive resonant peaking on '{}': +{:.2}dB > +{max_peak:.1}dB (underdamped response)",
                     ac.output_net, st.resonant_peaking_db
-                ),
-            });
+                ));
         }
     }
     diags
@@ -1111,17 +1083,13 @@ pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
                     )
                 })
                 .unwrap_or_default();
-            diags.push(Diagnostic {
-                code: "SI-PDN".to_string(),
-                severity: Severity::Warning,
-                message: format!(
+            push_diag(&mut diags, "SI-PDN", Severity::Warning, format!(
                     "PDN impedance on '{}' exceeds target: Z_max={:.3}Ω > {:.3}Ω @ {}{ar_note}",
                     pdn.rail_net,
                     pdn.z_max_ohm,
                     pdn.z_target_ohm,
                     crate::math::format_eng(pdn.f_max_hz, "Hz")
-                ),
-            });
+                ));
         }
     }
     diags

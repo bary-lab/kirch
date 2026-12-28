@@ -1,6 +1,6 @@
 # `kirch` — 纯 Rust AI 原生全闭环硬件 EDA 引擎
 
-> **一个仅 `963 KB`、零第三方依赖、编译器级 `#![forbid(unsafe_code)]` 且提供浏览器 `wasm32` 内存公共 API（`wasm_api`）的纯 Rust 单二进制文件**，一站打通：**参数化层次 `subckt` 电路 + 44 种封装（含压控开关 `sw`/测试点 `tp_1mm`/BGA-16/QFN-32）与双面 `@bottom` 贴装 + 原生 KiCad `.kicad_mod` / `.kicad_sch` 双向导入 → 零仿真瞬时诊断 (`kirch inspect`)、DFM/BOM 阶梯报价、整板质量/重心、ICT 针床覆盖率与 IPC-7525 钢网面积比审计 (`kirch bom`) → 真 MNA SPICE/RF/PI 仿真（DC/AC 含波特环路裕度 `SIM-STAB` 与 PDN 电源目标阻抗/反谐振峰审计 `SI-PDN` + `pdn_impedance.png`/二端口 S 参数与 Touchstone `.s2p`/确定性最坏极值角 `corner`/带断点钳位的开关电源瞬态/器件参数扫描 `sweep`/温漂/蒙特卡洛/噪声谱/FFT 失真/互感变压器 `K`/任意分段线性 `pwl`/Buck DC-DC） → 标准 SPICE3/ngspice `.cir` 导出 → 语义硬件与电气版本对比 (`kirch diff`) → 2/4 层 PCB 自动布局、BGA 45° 狗骨扇出、蛇形等长、自动 GND 缝合过孔 (`stitch_gnd`)、Courtyard 防重叠自动分离 (`DRC-010`)、禁布区与泪滴 → IPC-2141 阻抗 + IPC-2221 载流温升/直流 IR-Drop (`SI-IRDROP`)/电压感知高压安规间隙 (`DRC-HV`) + 平行走线串扰/3W 规则审计 (`SI-004`) → 工业级多拼板 V-Cut 拼版器（`kirch panel`，含双面 `F/B.Paste` 与 `B.SilkS`）→ 一键打板 `fab_gerber.zip`、全套 Gerber/Excellon/IPC-D-356/BOM/CPL、厂级 SMT 贴片装配图 `assembly_top/bot.svg`、KiCad 工程、双面 2D `pcb_bottom.png` 与 3D `.glb` 及零 CDN 交互式 HTML5 浏览器检查器**。
+> **一个仅 `947 KB`、零第三方依赖、编译器级 `#![forbid(unsafe_code)]` 且提供浏览器 `wasm32` 内存公共 API（`wasm_api`）的纯 Rust 单二进制文件**，一站打通：**参数化层次 `subckt` 电路 + 44 种封装（含压控开关 `sw`/测试点 `tp_1mm`/BGA-16/QFN-32）与双面 `@bottom` 贴装 + 原生 KiCad `.kicad_mod` / `.kicad_sch` 双向导入 → 零仿真瞬时诊断 (`kirch inspect`)、DFM/BOM 阶梯报价、整板质量/重心、ICT 针床覆盖率与 IPC-7525 钢网面积比审计 (`kirch bom`) → 真 MNA SPICE/RF/PI 仿真（DC/AC 含波特环路裕度 `SIM-STAB` 与 PDN 电源目标阻抗/反谐振峰审计 `SI-PDN` + `pdn_impedance.png`/二端口 S 参数与 Touchstone `.s2p`/确定性最坏极值角 `corner`/带断点钳位的开关电源瞬态/器件参数扫描 `sweep`/温漂/蒙特卡洛/噪声谱/FFT 失真/互感变压器 `K`/任意分段线性 `pwl`/Buck DC-DC） → 标准 SPICE3/ngspice `.cir` 导出 → 语义硬件与电气版本对比 (`kirch diff`) → 2/4 层 PCB 自动布局、BGA 45° 狗骨扇出、蛇形等长、自动 GND 缝合过孔 (`stitch_gnd`)、Courtyard 防重叠自动分离 (`DRC-010`)、板厂 CAM 审单三连（`DRC-011` 最小孔环 / `DRC-012` 阻焊桥 / `DRC-013` 锐角蚀刻陷阱）、禁布区与泪滴 → IPC-2141 阻抗 + IPC-2221 载流温升/直流 IR-Drop (`SI-IRDROP`)/电压感知高压安规间隙 (`DRC-HV`) + 平行走线串扰/3W 规则审计 (`SI-004`) → 工业级多拼板 V-Cut 拼版器（`kirch panel`，含双面 `F/B.Paste` 与 `B.SilkS`）→ 一键打板 `fab_gerber.zip`、全套 Gerber/Excellon/IPC-D-356/BOM/CPL、厂级 SMT 贴片装配图 `assembly_top/bot.svg`、KiCad 工程、双面 2D `pcb_bottom.png` 与 3D `.glb` 及零 CDN 交互式 HTML5 浏览器检查器**。
 
 [English README](README.md) · [竞品深度调研 (COMPETITOR_ANALYSIS.md)](COMPETITOR_ANALYSIS.md) · [性能与精度基准报告 (BENCHMARK_REPORT.md)](BENCHMARK_REPORT.md) · [全版本迭代日志 (ITERATION_LOG.md)](ITERATION_LOG.md)
 
@@ -24,8 +24,9 @@
 
 ## 核心特性与杀手级优势
 
-传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、高速信号与电源完整性、高压安规审计、自动布线、光学渲染和 3D/制造导出全部用纯 Rust 标准库从零实现，编译成 **962.7 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **255–342 毫秒内**一次性闭环验证电路“能不能通电、直流 IR-Drop 与 PDN 阻抗稳不稳、高压安规间隙与环路裕度达不达标、板子能不能直接打出来与双面拼板贴片装配”。
+传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、高速信号与电源完整性、高压安规与板厂 CAM 审计、自动布线、光学渲染和 3D/制造导出全部用纯 Rust 标准库从零实现，编译成 **946.6 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **255–342 毫秒内**一次性闭环验证电路“能不能通电、直流 IR-Drop 与 PDN 阻抗稳不稳、高压安规与 CAM 审单三大规则达不达标、板子能不能直接打出来与双面拼板贴片装配”。
 
+- **板厂 CAM 审单三大退单杀手（`DRC-011` / `DRC-012` / `DRC-013`）+ 图表/Gerber/CLI 去重瘦身（v2.5.13）**：在 `src/check.rs` 与 `src/dfm.rs` 补齐工业板厂 CAM 必查三项规则：**`DRC-011`** 最小孔环宽（Annular Ring `< 0.10 mm` 报错）、**`DRC-012`** 同面相邻不同网络 SMD 焊盘阻焊桥/细丝审计（按单边 `0.05 mm` 阻焊扩张校验 `dam < 0.08 mm` 或无阻焊桥连锡风险）、**`DRC-013`** 同层同网络开阔区铜线锐角蚀刻陷阱（Acid Trap `< 60°`，自动排除焊盘/过孔实心铜覆盖交点），同步暴露 `min_annular_ring_mm` 与 `min_mask_dam_mm` 至 `dfm_summary` JSON，全部 5 个内置真实工程 0 误报；同时抽离 `plot.rs` 公共对数/线性网格与辉光折线、`export.rs`/`panel.rs` 共享 Gerber 瓦片写手、`check.rs` `push_diag` 与 `main.rs` 共享仿真打印器，将 `release-lite` 反降 **`-16.1 KB`** 回落至 **`946.6 KB`**。
 - **直流走线 IR-Drop 压降审计（`SI-IRDROP`）+ `pdn_impedance.png` 双对数图 + IPC-2221B 电压感知高压安规间隙审计（`DRC-HV`，v2.5.12）**：在 `src/si.rs` 与 `src/check.rs` 基于实际走线长度/线宽/铜厚（1 oz = `35 µm`）、铜电阻率温升修正及过孔桶壁电阻结合 SPICE DC 电流精确计算走线电阻 $R_{\text{net}}$、压降 $\Delta V_{\text{drop}}$ 与焦耳损耗 $P_{\text{loss}}$（闭式解析误差 `< 0.5%`），超 `2%` 或 `50 mV` 时触发 **`SI-IRDROP`** 并输出 `ir_drop` JSON；新增 `render_pdn_png` 自动绘制带 $Z_{\text{target}}$ 红色虚线与反谐振峰标注的双对数 **`pdn_impedance.png`**；新增 **IPC-2221B Table 6-1** 电压感知高压电气间隙 DRC（**`DRC-HV`**），按 SPICE DC 节点压差自动检查走线/焊盘安全间距（如 `200 V` 要求 `0.80 mm`），所有低压工程零误报。
 - **PDN 电源分配网络目标阻抗谱与反谐振峰审计（`pdn` / `SI-PDN`）+ 双面 2D `pcb_bottom.png` 与拼板钢网全链路闭环（v2.5.11）**：在 `src/spice_ac.rs` 与 `src/check.rs` 支持 `pdn rail(V3V3) [z_target=0.25 | v_ripple=50mV i_step=0.2A] [f_start=1e3 f_stop=1e8 points=80]`，注入 1 A AC 电流源并按封装物理规律建模去耦电容串联寄生 `ESR`/`ESL`，精确求解自谐振谷（$f_{\text{SRF}}$ 与 ESR 误差 `< 1%`）与并联去耦电容反谐振峰并触发 **`SI-PDN`** 诊断（同步输出 `pdn_audit` JSON）；在 `src/pcb_render.rs` 补齐 `@bottom` 器件底面封装、Pin-1 极性点与镜像丝印位号渲染（`pcb_bottom.png`），并在 `src/panel.rs` 拼板包同步阵列拼接 `F.Paste.gtp`、`B.Paste.gbp`、`B.SilkS.gbo` 与双面 CPL。
 - **SMT 锡膏钢网 Gerber（`F.Paste.gtp`/`B.Paste.gbp`）+ IPC-7525 面积比审计（`DFM-PASTE`）+ 双面 `@bottom` 3D GLB 与二进制瘦身（v2.5.10）**：在 Gerber 与 `fab_gerber.zip` 制造包中补齐顶面锡膏钢网层 `F.Paste.gtp`（以及双面板同步输出 `B.Paste.gbp` 与 `B.SilkS.gbo`），采用 5% 标准线性内缩且严格排除通孔焊盘与测试点；新增 **IPC-7525** 激光钢网面积比审计（$AR = \frac{LW}{2t(L+W)}$ / $AR = \frac{D}{4t}$，默认 `0.12 mm` 钢网），细间距焊盘 $AR < 0.66$ 触发 **`DFM-PASTE`** 告警并建议减薄至 `0.10 mm` 钢网；双面 `@bottom` 器件现完整向板底面（$-Y$）生成 3D GLB 焊盘与实体封装；并通过无损重构 `library.rs` 引脚别名、`canvas.rs` `u8` 矢量字体表、共享 Gerber 写手与紧凑 HTML5 模板，将 `release-lite` 体积反降 **16.5 KB** 回落至 **`946.5 KB`**。
@@ -69,7 +70,7 @@
 
 ## 快速上手
 
-### 1. 编译超轻单二进制（`963 KB`）
+### 1. 编译超轻单二进制（`947 KB`）
 
 ```bash
 cargo build --profile release-lite

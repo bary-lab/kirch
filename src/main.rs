@@ -62,6 +62,167 @@ struct CliOpts {
     stitch_gnd_mm: Option<f64>,
 }
 
+#[inline(never)]
+fn load_circuit(path: &std::path::Path, stitch: Option<f64>) -> Result<kirch::circuit::Circuit, String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut c = parse_kirch_with_base_dir(&src, path.parent())?;
+    if let Some(p) = stitch {
+        c.board.stitch_gnd_mm = Some(p);
+    }
+    Ok(c)
+}
+
+#[inline(never)]
+fn build_routed_board(circuit: &kirch::circuit::Circuit) -> kirch::pcb::PcbBoard {
+    let mut board = auto_place_pcb(circuit, 0);
+    route_pcb(circuit, &mut board, 8);
+    generate_copper_pours(circuit, &mut board);
+    place_silkscreen_labels(circuit, &mut board);
+    board
+}
+
+#[inline(never)]
+fn indexed_path(dir: &std::path::Path, stem: &str, ext: &str, i: usize) -> PathBuf {
+    dir.join(if i == 0 {
+        format!("{stem}.{ext}")
+    } else {
+        format!("{stem}_{}.{ext}", i + 1)
+    })
+}
+
+#[inline(never)]
+fn print_diags<'a>(it: impl Iterator<Item = &'a kirch::check::Diagnostic>) {
+    for d in it {
+        println!("  [{} {}] {}", d.severity.as_str().to_uppercase(), d.code, d.message);
+    }
+}
+
+#[inline(never)]
+fn print_sim_summary(rep: &kirch::spice::SimReport) {
+    if let Some(op) = &rep.op {
+        println!(
+            "SPICE DC OP ({} iters, total power {:.2} mW):",
+            op.iterations,
+            op.total_power_w * 1000.0
+        );
+        for (k, v) in &op.node_voltages {
+            if k != "GND" {
+                println!("  V({k:<10}) = {v:+.4} V");
+            }
+        }
+    }
+    for ac in &rep.ac {
+        println!(
+            "SPICE AC ({}): passband {:+.2} dB | fc(-3dB) = {} | phase = {}",
+            ac.output_net,
+            ac.passband_db,
+            ac.cutoff_3db_hz
+                .map(|f| format_eng(f, "Hz"))
+                .unwrap_or_else(|| "N/A".to_string()),
+            ac.phase_at_cutoff_deg
+                .map(|p| format!("{p:.1}°"))
+                .unwrap_or_else(|| "N/A".to_string()),
+        );
+        let st = &ac.stability;
+        if let Some(pm) = st.phase_margin_deg {
+            let ugf = st.unity_gain_hz.map(|f| format_eng(f, "Hz")).unwrap_or_default();
+            let gm = st.gain_margin_db.map(|g| format!("{g:.1}dB")).unwrap_or_else(|| "inf".to_string());
+            println!(
+                "SPICE Stability ({}): UGF={ugf} | PM={pm:.1}° | GM={gm} | Peak=+{:.2}dB",
+                ac.output_net, st.resonant_peaking_db
+            );
+        }
+    }
+    for tr in &rep.transients {
+        println!("SPICE Transient ({} samples):", tr.time_s.len());
+        for (ch, st) in &tr.stats {
+            let unit = if ch.starts_with("I(") || ch.starts_with("i(") { "A" } else { "V" };
+            println!(
+                "  {ch:<10}: min={:+.3}{unit}  max={:+.3}{unit}  avg={:+.3}{unit}  vpp={:.3}{unit}  ripple={:.3}{unit}",
+                st.min, st.max, st.avg, st.vpp, st.ripple_vpp
+            );
+        }
+    }
+    for ns in &rep.noise {
+        println!(
+            "SPICE Noise ({}): total = {:.3} uVrms | SNR = {:.1} dB | peak = {:.2} nV/rtHz",
+            ns.output_net, ns.total_rms_uv, ns.snr_db, ns.peak_spot_nv_rt_hz
+        );
+    }
+    for ff in &rep.fft {
+        println!(
+            "SPICE FFT ({}): f0={} | THD={:.3}% ({:.1}dB) | SFDR={:.1}dB | ENOB={:.1}bit",
+            ff.net_name,
+            format_eng(ff.fundamental_hz, "Hz"),
+            ff.thd_pct,
+            ff.thd_db,
+            ff.sfdr_db,
+            ff.enob_bits
+        );
+    }
+    for ps in &rep.param_sweeps {
+        println!(
+            "SPICE ParamSweep ({}, {} pts, {}):",
+            ps.target,
+            ps.points.len(),
+            if ps.log_scale { "log" } else { "lin" }
+        );
+        for pt in &ps.points {
+            let fc_s = pt
+                .ac_cutoff_hz
+                .map(|f| format!(" fc={}", format_eng(f, "Hz")))
+                .unwrap_or_default();
+            let ops: Vec<String> = pt
+                .op_voltages
+                .iter()
+                .take(3)
+                .map(|(k, v)| format!("{k}={v:+.3}V"))
+                .collect();
+            println!("  {}={:<10} | {}{}", ps.target, format_eng(pt.param_value, ""), ops.join(" "), fc_s);
+        }
+    }
+    for wc in &rep.worst_case_corners {
+        println!(
+            "SPICE Worst-Case Corner ({:.0}..{:.0}°C, ±{:.1}%, {} params, {} solves):",
+            wc.t_min_c, wc.t_max_c, wc.tol_pct, wc.param_count, wc.solves_count
+        );
+        for (ch, st) in &wc.channels {
+            println!(
+                "  {ch}: nom={:.4}V | WC=[{:.4}V .. {:.4}V] | RSS=±{:.4}V",
+                st.nominal, st.wc_min, st.wc_max, st.rss_delta
+            );
+        }
+        if let Some(fc) = &wc.ac_cutoff_hz {
+            println!(
+                "  AC -3dB fc: nom={} | WC=[{} .. {}]",
+                format_eng(fc.nominal, "Hz"),
+                format_eng(fc.wc_min, "Hz"),
+                format_eng(fc.wc_max, "Hz")
+            );
+        }
+    }
+    for pdn in &rep.pdn {
+        println!(
+            "SPICE PDN ({}): Zmin={:.4}Ω @ {} | Zmax={:.4}Ω @ {} | target={:.3}Ω [{}]",
+            pdn.rail_net,
+            pdn.z_min_ohm,
+            format_eng(pdn.f_min_hz, "Hz"),
+            pdn.z_max_ohm,
+            format_eng(pdn.f_max_hz, "Hz"),
+            pdn.z_target_ohm,
+            if pdn.exceeds_target { "OVER" } else { "PASS" }
+        );
+    }
+    for a in &rep.assertions {
+        println!(
+            "Assert [{}]: {} (actual={:.4})",
+            if a.passed { "PASS" } else { "FAIL" },
+            a.description,
+            a.actual
+        );
+    }
+}
+
 fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String> {
     let mut file: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
@@ -275,13 +436,8 @@ fn run() -> Result<(), String> {
                 let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("panel");
                 PathBuf::from("out").join(format!("{stem}_panel"))
             });
-            let src = fs::read_to_string(&file)
-                .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
-            let circuit = parse_kirch_with_base_dir(&src, file.parent())?;
-            let mut board = auto_place_pcb(&circuit, 0);
-            route_pcb(&circuit, &mut board, 8);
-            generate_copper_pours(&circuit, &mut board);
-            place_silkscreen_labels(&circuit, &mut board);
+            let circuit = load_circuit(&file, None)?;
+            let mut board = build_routed_board(&circuit);
             let _ = evaluate_hardware(&circuit, &mut board, autofix);
 
             let manifest = export_panel_manufacturing(&circuit, &board, &cfg, &out_dir, fab_zip)?;
@@ -345,9 +501,7 @@ fn run() -> Result<(), String> {
                 i += 1;
             }
             let file = file.ok_or_else(|| "missing input .kirch file for bom".to_string())?;
-            let src = fs::read_to_string(&file)
-                .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
-            let circuit = parse_kirch_with_base_dir(&src, file.parent())?;
+            let circuit = load_circuit(&file, None)?;
             let dfm = analyze_dfm(&circuit, None, qty);
             if json {
                 println!("{}", dfm_to_json(&dfm).to_pretty_string());
@@ -446,12 +600,8 @@ fn run() -> Result<(), String> {
             if files.len() != 2 {
                 return Err("usage: kirch diff <old.kirch> <new.kirch> [--json]".to_string());
             }
-            let old_src = fs::read_to_string(&files[0])
-                .map_err(|e| format!("failed to read {}: {e}", files[0].display()))?;
-            let new_src = fs::read_to_string(&files[1])
-                .map_err(|e| format!("failed to read {}: {e}", files[1].display()))?;
-            let old_c = parse_kirch_with_base_dir(&old_src, files[0].parent())?;
-            let new_c = parse_kirch_with_base_dir(&new_src, files[1].parent())?;
+            let old_c = load_circuit(&files[0], None)?;
+            let new_c = load_circuit(&files[1], None)?;
             let d = diff_circuits(&old_c, &new_c);
             if json {
                 println!("{}", diff_to_json(&d).to_pretty_string());
@@ -613,130 +763,7 @@ fn run() -> Result<(), String> {
                     out.circuit.parts.len(),
                     out.circuit.nets.len()
                 );
-                if let Some(op) = &out.sim.op {
-                    println!(
-                        "SPICE DC OP ({} iters, total power {:.2} mW):",
-                        op.iterations,
-                        op.total_power_w * 1000.0
-                    );
-                    for (k, v) in &op.node_voltages {
-                        if k != "GND" {
-                            println!("  V({k:<10}) = {v:+.4} V");
-                        }
-                    }
-                }
-                for ac in &out.sim.ac {
-                    println!(
-                        "SPICE AC ({}): passband {:+.2} dB | fc(-3dB) = {} | phase = {}",
-                        ac.output_net,
-                        ac.passband_db,
-                        ac.cutoff_3db_hz
-                            .map(|f| format_eng(f, "Hz"))
-                            .unwrap_or_else(|| "N/A".to_string()),
-                        ac.phase_at_cutoff_deg
-                            .map(|p| format!("{p:.1}°"))
-                            .unwrap_or_else(|| "N/A".to_string()),
-                    );
-                }
-                for tr in &out.sim.transients {
-                    println!("SPICE Transient ({} samples):", tr.time_s.len());
-                    for (ch, st) in &tr.stats {
-                        let unit = if ch.starts_with("I(") || ch.starts_with("i(") { "A" } else { "V" };
-                        println!(
-                            "  {ch:<10}: min={:+.3}{unit}  max={:+.3}{unit}  avg={:+.3}{unit}  vpp={:.3}{unit}  ripple={:.3}{unit}",
-                            st.min, st.max, st.avg, st.vpp, st.ripple_vpp
-                        );
-                    }
-                }
-                for ns in &out.sim.noise {
-                    println!(
-                        "SPICE Noise ({}): total = {:.3} uVrms | SNR = {:.1} dB | peak = {:.2} nV/rtHz",
-                        ns.output_net, ns.total_rms_uv, ns.snr_db, ns.peak_spot_nv_rt_hz
-                    );
-                }
-                for ff in &out.sim.fft {
-                    println!(
-                        "SPICE FFT ({}): f0={} | THD={:.3}% ({:.1}dB) | SFDR={:.1}dB | ENOB={:.1}bit",
-                        ff.net_name,
-                        format_eng(ff.fundamental_hz, "Hz"),
-                        ff.thd_pct,
-                        ff.thd_db,
-                        ff.sfdr_db,
-                        ff.enob_bits
-                    );
-                }
-                for ps in &out.sim.param_sweeps {
-                    println!(
-                        "SPICE ParamSweep ({}, {} pts, {}):",
-                        ps.target,
-                        ps.points.len(),
-                        if ps.log_scale { "log" } else { "lin" }
-                    );
-                    for pt in &ps.points {
-                        let fc_s = pt
-                            .ac_cutoff_hz
-                            .map(|f| format!(" fc={}", format_eng(f, "Hz")))
-                            .unwrap_or_default();
-                        let ops: Vec<String> = pt
-                            .op_voltages
-                            .iter()
-                            .take(3)
-                            .map(|(k, v)| format!("{k}={v:+.3}V"))
-                            .collect();
-                        println!("  {}={:<10} | {}{}", ps.target, format_eng(pt.param_value, ""), ops.join(" "), fc_s);
-                    }
-                }
-                for wc in &out.sim.worst_case_corners {
-                    println!(
-                        "SPICE Worst-Case Corner ({:.0}..{:.0}°C, ±{:.1}%, {} params, {} solves):",
-                        wc.t_min_c, wc.t_max_c, wc.tol_pct, wc.param_count, wc.solves_count
-                    );
-                    for (ch, st) in &wc.channels {
-                        println!(
-                            "  {ch}: nom={:.4}V | WC=[{:.4}V .. {:.4}V] | RSS=±{:.4}V",
-                            st.nominal, st.wc_min, st.wc_max, st.rss_delta
-                        );
-                    }
-                    if let Some(fc) = &wc.ac_cutoff_hz {
-                        println!(
-                            "  AC -3dB fc: nom={} | WC=[{} .. {}]",
-                            format_eng(fc.nominal, "Hz"),
-                            format_eng(fc.wc_min, "Hz"),
-                            format_eng(fc.wc_max, "Hz")
-                        );
-                    }
-                }
-                for ac in &out.sim.ac {
-                    let st = &ac.stability;
-                    if let Some(pm) = st.phase_margin_deg {
-                        let ugf = st.unity_gain_hz.map(|f| format_eng(f, "Hz")).unwrap_or_default();
-                        let gm = st.gain_margin_db.map(|g| format!("{g:.1}dB")).unwrap_or_else(|| "inf".to_string());
-                        println!(
-                            "SPICE Stability ({}): UGF={ugf} | PM={pm:.1}° | GM={gm} | Peak=+{:.2}dB",
-                            ac.output_net, st.resonant_peaking_db
-                        );
-                    }
-                }
-                for pdn in &out.sim.pdn {
-                    println!(
-                        "SPICE PDN ({}): Zmin={:.4}Ω @ {} | Zmax={:.4}Ω @ {} | target={:.3}Ω [{}]",
-                        pdn.rail_net,
-                        pdn.z_min_ohm,
-                        format_eng(pdn.f_min_hz, "Hz"),
-                        pdn.z_max_ohm,
-                        format_eng(pdn.f_max_hz, "Hz"),
-                        pdn.z_target_ohm,
-                        if pdn.exceeds_target { "OVER" } else { "PASS" }
-                    );
-                }
-                for a in &out.sim.assertions {
-                    println!(
-                        "Assert [{}]: {} (actual={:.4})",
-                        if a.passed { "PASS" } else { "FAIL" },
-                        a.description,
-                        a.actual
-                    );
-                }
+                print_sim_summary(&out.sim);
                 println!(
                     "PCB Route: {:.1}% routed | {:.1}mm total trace | {} vias | {} teardrops | {} airwires",
                     out.board.routing_completion_pct(&out.circuit),
@@ -769,16 +796,14 @@ fn run() -> Result<(), String> {
                     out.eval.thermal.len(),
                     out.eval.si_diags.len()
                 );
-                for d in out
-                    .eval
-                    .erc
-                    .iter()
-                    .chain(out.eval.drc.iter())
-                    .chain(out.eval.thermal.iter())
-                    .chain(out.eval.si_diags.iter())
-                {
-                    println!("  [{} {}] {}", d.severity.as_str().to_uppercase(), d.code, d.message);
-                }
+                print_diags(
+                    out.eval
+                        .erc
+                        .iter()
+                        .chain(out.eval.drc.iter())
+                        .chain(out.eval.thermal.iter())
+                        .chain(out.eval.si_diags.iter()),
+                );
                 println!(
                     "Timings: compile={:.1}ms  sim={:.1}ms  layout/route={:.1}ms  render={:.1}ms  export={:.1}ms  total={:.1}ms",
                     out.timings.compile_ms,
@@ -797,65 +822,29 @@ fn run() -> Result<(), String> {
         }
         "sim" => {
             let opts = parse_opts(&args[2..], false)?;
-            let src = fs::read_to_string(&opts.file)
-                .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
+            let circuit = load_circuit(&opts.file, None)?;
             let rep = run_all_simulations(&circuit)?;
             fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir: {e}"))?;
             for (i, tr) in rep.transients.iter().enumerate() {
-                let p = opts.out_dir.join(if i == 0 {
-                    "waveform_transient.png".to_string()
-                } else {
-                    format!("waveform_transient_{}.png", i + 1)
-                });
-                render_transient_png(&circuit.board.name, tr, &p)?;
+                render_transient_png(&circuit.board.name, tr, &indexed_path(&opts.out_dir, "waveform_transient", "png", i))?;
             }
             for (i, ac) in rep.ac.iter().enumerate() {
-                let p = opts.out_dir.join(if i == 0 {
-                    "bode_ac.png".to_string()
-                } else {
-                    format!("bode_ac_{}.png", i + 1)
-                });
-                render_bode_png(&circuit.board.name, ac, &p)?;
+                render_bode_png(&circuit.board.name, ac, &indexed_path(&opts.out_dir, "bode_ac", "png", i))?;
             }
             for (i, dc) in rep.dc_sweeps.iter().enumerate() {
-                let p = opts.out_dir.join(if i == 0 {
-                    "dc_sweep.png".to_string()
-                } else {
-                    format!("dc_sweep_{}.png", i + 1)
-                });
-                render_dc_sweep_png(&circuit.board.name, dc, &p)?;
+                render_dc_sweep_png(&circuit.board.name, dc, &indexed_path(&opts.out_dir, "dc_sweep", "png", i))?;
             }
             for (i, ns) in rep.noise.iter().enumerate() {
-                let p = opts.out_dir.join(if i == 0 {
-                    "noise_psd.png".to_string()
-                } else {
-                    format!("noise_psd_{}.png", i + 1)
-                });
-                render_noise_png(&circuit.board.name, ns, &p)?;
+                render_noise_png(&circuit.board.name, ns, &indexed_path(&opts.out_dir, "noise_psd", "png", i))?;
             }
             for (i, ff) in rep.fft.iter().enumerate() {
-                let p = opts.out_dir.join(if i == 0 {
-                    "fft_spectrum.png".to_string()
-                } else {
-                    format!("fft_spectrum_{}.png", i + 1)
-                });
-                render_fft_png(&circuit.board.name, ff, &p)?;
+                render_fft_png(&circuit.board.name, ff, &indexed_path(&opts.out_dir, "fft_spectrum", "png", i))?;
             }
             for (i, pdn) in rep.pdn.iter().enumerate() {
-                let p = opts.out_dir.join(if i == 0 {
-                    "pdn_impedance.png".to_string()
-                } else {
-                    format!("pdn_impedance_{}.png", i + 1)
-                });
-                render_pdn_png(&circuit.board.name, pdn, &p)?;
+                render_pdn_png(&circuit.board.name, pdn, &indexed_path(&opts.out_dir, "pdn_impedance", "png", i))?;
             }
             for (i, sp) in rep.sparams.iter().enumerate() {
-                let p = opts.out_dir.join(if i == 0 {
-                    "sparams.s2p".to_string()
-                } else {
-                    format!("sparams_{}.s2p", i + 1)
-                });
+                let p = indexed_path(&opts.out_dir, "sparams", "s2p", i);
                 fs::write(&p, generate_touchstone_s2p(&circuit.board.name, sp))
                     .map_err(|e| format!("write {}: {e}", p.display()))?;
             }
@@ -872,47 +861,16 @@ fn run() -> Result<(), String> {
                 println!("{}", sim_j.to_pretty_string());
             } else {
                 println!("Simulated {} successfully -> {}", circuit.board.name, opts.out_dir.display());
-                for d in &stab_diags {
-                    println!("  [{} {}] {}", d.severity.as_str().to_uppercase(), d.code, d.message);
-                }
-                for ps in &rep.param_sweeps {
-                    println!("SPICE ParamSweep ({}, {} pts):", ps.target, ps.points.len());
-                    for pt in &ps.points {
-                        let fc_s = pt
-                            .ac_cutoff_hz
-                            .map(|f| format!(" fc={}", format_eng(f, "Hz")))
-                            .unwrap_or_default();
-                        println!("  {}={:<10}{}", ps.target, format_eng(pt.param_value, ""), fc_s);
-                    }
-                }
-                for wc in &rep.worst_case_corners {
-                    println!(
-                        "SPICE Worst-Case Corner ({:.0}..{:.0}°C, ±{:.1}%, {} solves):",
-                        wc.t_min_c, wc.t_max_c, wc.tol_pct, wc.solves_count
-                    );
-                    for (ch, st) in &wc.channels {
-                        println!(
-                            "  {ch}: nom={:.4}V | WC=[{:.4}V .. {:.4}V] | RSS=±{:.4}V",
-                            st.nominal, st.wc_min, st.wc_max, st.rss_delta
-                        );
-                    }
-                }
+                print_diags(stab_diags.iter());
+                print_sim_summary(&rep);
             }
             Ok(())
         }
         "route" => {
             let opts = parse_opts(&args[2..], false)?;
-            let src = fs::read_to_string(&opts.file)
-                .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let mut circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
-            if let Some(pitch) = opts.stitch_gnd_mm {
-                circuit.board.stitch_gnd_mm = Some(pitch);
-            }
+            let circuit = load_circuit(&opts.file, opts.stitch_gnd_mm)?;
             fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir: {e}"))?;
-            let mut board = auto_place_pcb(&circuit, 0);
-            route_pcb(&circuit, &mut board, 8);
-            generate_copper_pours(&circuit, &mut board);
-            place_silkscreen_labels(&circuit, &mut board);
+            let board = build_routed_board(&circuit);
             render_pcb_png(&circuit, &board, PcbViewSide::Top, &opts.out_dir.join("pcb_top.png"))?;
             render_pcb_png(&circuit, &board, PcbViewSide::Bottom, &opts.out_dir.join("pcb_bottom.png"))?;
             println!(
@@ -927,21 +885,13 @@ fn run() -> Result<(), String> {
         }
         "eval" => {
             let opts = parse_opts(&args[2..], false)?;
-            let src = fs::read_to_string(&opts.file)
-                .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let mut circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
-            if let Some(pitch) = opts.stitch_gnd_mm {
-                circuit.board.stitch_gnd_mm = Some(pitch);
-            }
+            let mut circuit = load_circuit(&opts.file, opts.stitch_gnd_mm)?;
             let ampacity_notes = if opts.autofix {
                 autofix_high_current_net_widths(&mut circuit)
             } else {
                 Vec::new()
             };
-            let mut board = auto_place_pcb(&circuit, 0);
-            route_pcb(&circuit, &mut board, 8);
-            generate_copper_pours(&circuit, &mut board);
-            place_silkscreen_labels(&circuit, &mut board);
+            let mut board = build_routed_board(&circuit);
             let mut ev = evaluate_hardware(&circuit, &mut board, opts.autofix);
             if circuit.sim.analyses.iter().any(|a| {
                 matches!(
@@ -980,15 +930,13 @@ fn run() -> Result<(), String> {
                     ev.si.stackup.default_microstrip_z0_ohm,
                     ev.autofix_attempts
                 );
-                for d in ev
-                    .erc
-                    .iter()
-                    .chain(ev.drc.iter())
-                    .chain(ev.thermal.iter())
-                    .chain(ev.si_diags.iter())
-                {
-                    println!("  [{} {}] {}", d.severity.as_str().to_uppercase(), d.code, d.message);
-                }
+                print_diags(
+                    ev.erc
+                        .iter()
+                        .chain(ev.drc.iter())
+                        .chain(ev.thermal.iter())
+                        .chain(ev.si_diags.iter()),
+                );
             }
             if ev.erc_errors() > 0 || ev.drc_errors() > 0 {
                 return Err("hardware evaluation found errors".to_string());
@@ -997,17 +945,9 @@ fn run() -> Result<(), String> {
         }
         "export" => {
             let opts = parse_opts(&args[2..], true)?;
-            let src = fs::read_to_string(&opts.file)
-                .map_err(|e| format!("failed to read {}: {e}", opts.file.display()))?;
-            let mut circuit = parse_kirch_with_base_dir(&src, opts.file.parent())?;
-            if let Some(pitch) = opts.stitch_gnd_mm {
-                circuit.board.stitch_gnd_mm = Some(pitch);
-            }
+            let circuit = load_circuit(&opts.file, opts.stitch_gnd_mm)?;
             let sch = layout_schematic(&circuit);
-            let mut board = auto_place_pcb(&circuit, 0);
-            route_pcb(&circuit, &mut board, 8);
-            generate_copper_pours(&circuit, &mut board);
-            place_silkscreen_labels(&circuit, &mut board);
+            let mut board = build_routed_board(&circuit);
             let ev = evaluate_hardware(&circuit, &mut board, opts.autofix);
             let manifest = export_all_manufacturing(&circuit, &sch, &board, &opts.out_dir)?;
             let zip_note = if opts.fab_zip {

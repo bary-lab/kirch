@@ -90,6 +90,31 @@ pub struct BuildOutcome {
     pub timings: PipelineTimings,
 }
 
+#[inline(never)]
+fn indexed_png_path(out_dir: &Path, stem: &str, i: usize) -> PathBuf {
+    out_dir.join(if i == 0 {
+        format!("{stem}.png")
+    } else {
+        format!("{stem}_{}.png", i + 1)
+    })
+}
+
+#[inline(never)]
+fn j_opt_r2(v: Option<f64>) -> Json {
+    v.map(|x| Json::Number((x * 100.0).round() / 100.0))
+        .unwrap_or(Json::Null)
+}
+
+#[inline(never)]
+fn j_r2(x: f64) -> Json {
+    Json::Number((x * 100.0).round() / 100.0)
+}
+
+#[inline(never)]
+fn j_r4(x: f64) -> Json {
+    Json::Number((x * 1e4).round() / 1e4)
+}
+
 /// Run the full closed-loop EDA pipeline from `.kirch` DSL text to verified manufacturing artifacts.
 pub fn run_full_build(src: &str, out_dir: &Path, autofix: bool) -> Result<BuildOutcome, String> {
     run_full_build_ex(src, None, out_dir, autofix, false)
@@ -159,72 +184,42 @@ pub fn run_full_build_opts(
 
     let mut transient_pngs = Vec::new();
     for (i, tr) in sim.transients.iter().enumerate() {
-        let name = if i == 0 {
-            "waveform_transient.png".to_string()
-        } else {
-            format!("waveform_transient_{}.png", i + 1)
-        };
-        let p = out_dir.join(name);
+        let p = indexed_png_path(out_dir, "waveform_transient", i);
         render_transient_png(&circuit.board.name, tr, &p)?;
         transient_pngs.push(p);
     }
 
     let mut bode_pngs = Vec::new();
     for (i, ac) in sim.ac.iter().enumerate() {
-        let name = if i == 0 {
-            "bode_ac.png".to_string()
-        } else {
-            format!("bode_ac_{}.png", i + 1)
-        };
-        let p = out_dir.join(name);
+        let p = indexed_png_path(out_dir, "bode_ac", i);
         render_bode_png(&circuit.board.name, ac, &p)?;
         bode_pngs.push(p);
     }
 
     let mut dc_pngs = Vec::new();
     for (i, dc) in sim.dc_sweeps.iter().enumerate() {
-        let name = if i == 0 {
-            "dc_sweep.png".to_string()
-        } else {
-            format!("dc_sweep_{}.png", i + 1)
-        };
-        let p = out_dir.join(name);
+        let p = indexed_png_path(out_dir, "dc_sweep", i);
         render_dc_sweep_png(&circuit.board.name, dc, &p)?;
         dc_pngs.push(p);
     }
 
     let mut noise_pngs = Vec::new();
     for (i, ns) in sim.noise.iter().enumerate() {
-        let name = if i == 0 {
-            "noise_psd.png".to_string()
-        } else {
-            format!("noise_psd_{}.png", i + 1)
-        };
-        let p = out_dir.join(name);
+        let p = indexed_png_path(out_dir, "noise_psd", i);
         render_noise_png(&circuit.board.name, ns, &p)?;
         noise_pngs.push(p);
     }
 
     let mut fft_pngs = Vec::new();
     for (i, ff) in sim.fft.iter().enumerate() {
-        let name = if i == 0 {
-            "fft_spectrum.png".to_string()
-        } else {
-            format!("fft_spectrum_{}.png", i + 1)
-        };
-        let p = out_dir.join(name);
+        let p = indexed_png_path(out_dir, "fft_spectrum", i);
         render_fft_png(&circuit.board.name, ff, &p)?;
         fft_pngs.push(p);
     }
 
     let mut pdn_pngs = Vec::new();
     for (i, pdn) in sim.pdn.iter().enumerate() {
-        let name = if i == 0 {
-            "pdn_impedance.png".to_string()
-        } else {
-            format!("pdn_impedance_{}.png", i + 1)
-        };
-        let p = out_dir.join(name);
+        let p = indexed_png_path(out_dir, "pdn_impedance", i);
         render_pdn_png(&circuit.board.name, pdn, &p)?;
         pdn_pngs.push(p);
     }
@@ -481,54 +476,17 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .map(|a| {
             Json::obj(vec![
                 ("output_net", Json::str_val(&a.output_net)),
-                ("passband_db", Json::Number((a.passband_db * 100.0).round() / 100.0)),
-                (
-                    "cutoff_3db_hz",
-                    a.cutoff_3db_hz
-                        .map(|f| Json::Number((f * 100.0).round() / 100.0))
-                        .unwrap_or(Json::Null),
-                ),
-                (
-                    "phase_at_cutoff_deg",
-                    a.phase_at_cutoff_deg
-                        .map(|p| Json::Number((p * 100.0).round() / 100.0))
-                        .unwrap_or(Json::Null),
-                ),
+                ("passband_db", j_r2(a.passband_db)),
+                ("cutoff_3db_hz", j_opt_r2(a.cutoff_3db_hz)),
+                ("phase_at_cutoff_deg", j_opt_r2(a.phase_at_cutoff_deg)),
                 (
                     "stability",
                     Json::obj(vec![
-                        (
-                            "unity_gain_hz",
-                            a.stability
-                                .unity_gain_hz
-                                .map(|f| Json::Number((f * 100.0).round() / 100.0))
-                                .unwrap_or(Json::Null),
-                        ),
-                        (
-                            "phase_margin_deg",
-                            a.stability
-                                .phase_margin_deg
-                                .map(|p| Json::Number((p * 100.0).round() / 100.0))
-                                .unwrap_or(Json::Null),
-                        ),
-                        (
-                            "phase_180_hz",
-                            a.stability
-                                .phase_180_hz
-                                .map(|f| Json::Number((f * 100.0).round() / 100.0))
-                                .unwrap_or(Json::Null),
-                        ),
-                        (
-                            "gain_margin_db",
-                            a.stability
-                                .gain_margin_db
-                                .map(|g| Json::Number((g * 100.0).round() / 100.0))
-                                .unwrap_or(Json::Null),
-                        ),
-                        (
-                            "resonant_peaking_db",
-                            Json::Number((a.stability.resonant_peaking_db * 100.0).round() / 100.0),
-                        ),
+                        ("unity_gain_hz", j_opt_r2(a.stability.unity_gain_hz)),
+                        ("phase_margin_deg", j_opt_r2(a.stability.phase_margin_deg)),
+                        ("phase_180_hz", j_opt_r2(a.stability.phase_180_hz)),
+                        ("gain_margin_db", j_opt_r2(a.stability.gain_margin_db)),
+                        ("resonant_peaking_db", j_r2(a.stability.resonant_peaking_db)),
                     ]),
                 ),
             ])
@@ -546,12 +504,12 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                     (
                         ch.clone(),
                         Json::obj(vec![
-                            ("min_v", Json::Number((st.min * 1e4).round() / 1e4)),
-                            ("max_v", Json::Number((st.max * 1e4).round() / 1e4)),
-                            ("avg_v", Json::Number((st.avg * 1e4).round() / 1e4)),
-                            ("vpp_v", Json::Number((st.vpp * 1e4).round() / 1e4)),
-                            ("rms_v", Json::Number((st.rms * 1e4).round() / 1e4)),
-                            ("ripple_vpp_v", Json::Number((st.ripple_vpp * 1e4).round() / 1e4)),
+                            ("min_v", j_r4(st.min)),
+                            ("max_v", j_r4(st.max)),
+                            ("avg_v", j_r4(st.avg)),
+                            ("vpp_v", j_r4(st.vpp)),
+                            ("rms_v", j_r4(st.rms)),
+                            ("ripple_vpp_v", j_r4(st.ripple_vpp)),
                         ]),
                     )
                 })
