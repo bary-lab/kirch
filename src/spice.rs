@@ -408,6 +408,27 @@ pub struct WorstCaseCornerResult {
     pub ac_cutoff_hz: Option<CornerChannelStats>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PdnPoint {
+    pub freq_hz: f64,
+    pub z_ohm: f64,
+    pub phase_deg: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PdnResult {
+    pub rail_net: String,
+    pub z_target_ohm: f64,
+    pub points: Vec<PdnPoint>,
+    pub z_min_ohm: f64,
+    pub f_min_hz: f64,
+    pub z_max_ohm: f64,
+    pub f_max_hz: f64,
+    /// Detected anti-resonance peaks `(freq_hz, z_ohm)` sorted descending by impedance.
+    pub anti_resonances: Vec<(f64, f64)>,
+    pub exceeds_target: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -421,6 +442,7 @@ pub struct SimReport {
     pub param_sweeps: Vec<ParamSweepResult>,
     pub sparams: Vec<SParamResult>,
     pub worst_case_corners: Vec<WorstCaseCornerResult>,
+    pub pdn: Vec<PdnResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -1959,6 +1981,25 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
             }
             AnalysisSpec::Stability { .. } => {
                 // Stability margins are extracted on every AC curve and audited via `audit_ac_stability`
+            }
+            AnalysisSpec::Pdn {
+                rail_net,
+                z_target_ohm,
+                f_start,
+                f_stop,
+                points,
+            } => {
+                let p = crate::spice_ac::run_pdn_analysis(
+                    circuit,
+                    &netlist,
+                    &x_op,
+                    rail_net,
+                    *z_target_ohm,
+                    *f_start,
+                    *f_stop,
+                    *points,
+                )?;
+                report.pdn.push(p);
             }
         }
     }

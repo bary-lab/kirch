@@ -297,6 +297,7 @@ pub fn place_silkscreen_labels(circuit: &Circuit, board: &mut PcbBoard) {
             y: cy_rect.min_y - half_h,
             height_mm: h_mm,
             rot_deg: 0.0,
+            bottom: pl.bottom,
         };
         let mut best_score = f64::INFINITY;
 
@@ -308,6 +309,7 @@ pub fn place_silkscreen_labels(circuit: &Circuit, board: &mut PcbBoard) {
                 y: cy,
                 height_mm: h_mm,
                 rot_deg: rot,
+                bottom: pl.bottom,
             };
             let bb = cand.bbox();
             let mut score = (ci as f64) * 1.5;
@@ -679,22 +681,28 @@ pub fn render_pcb_png(
         }
     }
 
-    // 6. Top Silkscreen (Component outlines, Pin 1 indicators, non-overlapping reference labels)
-    if side == PcbViewSide::Top {
+    // 6. Side-specific Silkscreen (Top F.SilkS on Top view, Bottom B.SilkS mirrored on Bottom view)
+    {
+        let view_bottom = side == PcbViewSide::Bottom;
         let silk_w = (0.14 * sc).clamp(1.2, 2.2);
         for pl in &board.placements {
+            if pl.bottom != view_bottom {
+                continue;
+            }
             let part = &circuit.parts[pl.part_idx];
             let br = pl.body_rect(circuit);
-            let x0 = to_px_x(br.min_x);
+            let x0 = to_px_x(br.min_x).min(to_px_x(br.max_x));
             let y0 = to_px_y(br.min_y);
             let bw = (br.width() as f32) * sc;
             let bh = (br.height() as f32) * sc;
 
-            // Subtle component silkscreen frame (for ICs/Modules/Connectors/Diodes draw crisp perimeter;
-            // for small 2-pin SMD draw side rails avoiding pads)
+            // On Bottom view, draw subtle dark SMD package body fill under silkscreen for clear visual feedback
+            if view_bottom && part.spec.kind != PartKind::TestPoint {
+                c.fill_rounded_rect(x0 + 0.8, y0 + 0.8, (bw - 1.6).max(1.0), (bh - 1.6).max(1.0), 1.5, Color::rgba(28, 32, 40, 175));
+            }
+
             if part.spec.kind.is_ic_or_module() || matches!(part.spec.kind, PartKind::Connector | PartKind::Crystal | PartKind::Switch) {
                 c.stroke_rounded_rect(x0, y0, bw, bh, 2.0, silk_w, pal.silk.with_alpha(230));
-                // Pin-1 polarity dot on ICs & connectors
                 if let Some(pin1) = part.spec.pins.first() {
                     let off = Point::new(pin1.pad_x, pin1.pad_y).rotate_deg(pl.rot_deg);
                     let dot_x = to_px_x(pl.x + off.x * 0.55);
@@ -702,7 +710,6 @@ pub fn render_pcb_png(
                     c.fill_circle(dot_x, dot_y, (0.32 * sc).clamp(2.5, 5.0), pal.silk);
                 }
             } else {
-                // Two parallel silkscreen brackets on long edges so silkscreen never crosses pads
                 let rot_90 = ((pl.rot_deg.round() as i32).rem_euclid(180)) == 90;
                 if rot_90 {
                     c.draw_line(x0, y0 + bh * 0.15, x0, y0 + bh * 0.85, silk_w, pal.silk);
@@ -711,7 +718,6 @@ pub fn render_pcb_png(
                     c.draw_line(x0 + bw * 0.15, y0, x0 + bw * 0.85, y0, silk_w, pal.silk);
                     c.draw_line(x0 + bw * 0.15, y0 + bh, x0 + bw * 0.85, y0 + bh, silk_w, pal.silk);
                 }
-                // Cathode polarity bar on Diodes / LEDs
                 if matches!(part.spec.kind, PartKind::Diode | PartKind::Schottky | PartKind::Zener | PartKind::Led) {
                     let k_off = Point::new(part.spec.body_w * 0.36, 0.0).rotate_deg(pl.rot_deg);
                     let kx = to_px_x(pl.x + k_off.x);
@@ -721,8 +727,11 @@ pub fn render_pcb_png(
             }
         }
 
-        // Pad-avoiding reference designators
+        // Pad-avoiding reference designators for the active side
         for lbl in &board.silk_labels {
+            if lbl.bottom != view_bottom {
+                continue;
+            }
             let lx = to_px_x(lbl.x);
             let ly = to_px_y(lbl.y) - (lbl.height_mm as f32 * sc * 0.5);
             let h_px = ((lbl.height_mm as f32) * sc).clamp(10.0, 22.0);

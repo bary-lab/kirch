@@ -157,6 +157,7 @@ pub struct SilkLabel {
     pub y: f64,
     pub height_mm: f64,
     pub rot_deg: f64,
+    pub bottom: bool,
 }
 
 impl SilkLabel {

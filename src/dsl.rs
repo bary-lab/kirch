@@ -1385,6 +1385,76 @@ impl Parser {
                         output_net,
                     });
                 }
+                "pdn" => {
+                    // pdn rail(V3V3) [z_target=0.25] [v_ripple=50mV i_step=0.2A] [f_start=1e3 f_stop=1e8] [points=60]
+                    let mut rail_net = String::new();
+                    let mut z_target_ohm: Option<f64> = None;
+                    let mut v_ripple: Option<f64> = None;
+                    let mut i_step: Option<f64> = None;
+                    let mut f_start = 1e3_f64;
+                    let mut f_stop = 1e8_f64;
+                    let mut points = 80usize;
+                    loop {
+                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
+                            && let TokKind::Ident(k) = self.peek().kind.clone()
+                        {
+                            self.bump();
+                            self.expect_tok(&TokKind::Eq)?;
+                            let v = self.expect_eng()?;
+                            match k.to_ascii_lowercase().as_str() {
+                                "z_target" | "ztarget" | "target" => z_target_ohm = Some(v.max(1e-4)),
+                                "v_ripple" | "vripple" | "dv" => v_ripple = Some(v.abs()),
+                                "i_step" | "istep" | "di" => i_step = Some(v.abs()),
+                                "f_start" | "fstart" => f_start = v.max(1.0),
+                                "f_stop" | "fstop" => f_stop = v.max(10.0),
+                                "points" | "pts" => points = (v.round() as usize).clamp(16, 2000),
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        if matches!(self.peek().kind, TokKind::Ident(_))
+                            && matches!(self.peek_offset(1).kind, TokKind::DotDot)
+                        {
+                            f_start = self.expect_eng()?.max(1.0);
+                            self.expect_tok(&TokKind::DotDot)?;
+                            f_stop = self.expect_eng()?.max(10.0);
+                            continue;
+                        }
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
+                            match next_kw.to_ascii_lowercase().as_str() {
+                                "rail" | "net" | "probe" | "output" => {
+                                    self.bump();
+                                    let list = self.parse_name_list_parens()?;
+                                    if let Some(r) = list.first() {
+                                        rail_net = r.clone();
+                                    }
+                                    continue;
+                                }
+                                "pts" | "points" => {
+                                    self.bump();
+                                    points = (self.expect_eng()?.round() as usize).clamp(16, 2000);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    if rail_net.is_empty() {
+                        return Err(format!("line {line}:{col}: pdn analysis requires rail(NET)"));
+                    }
+                    let z_target = z_target_ohm.unwrap_or_else(|| match (v_ripple, i_step) {
+                        (Some(dv), Some(di)) if di > 1e-9 => (dv / di).max(1e-4),
+                        _ => 0.25,
+                    });
+                    sim.analyses.push(AnalysisSpec::Pdn {
+                        rail_net,
+                        z_target_ohm: z_target,
+                        f_start,
+                        f_stop: f_stop.max(f_start * 10.0),
+                        points,
+                    });
+                }
                 "noise" => {
                     let f_start = self.expect_eng()?;
                     self.expect_tok(&TokKind::DotDot)?;

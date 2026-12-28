@@ -6,7 +6,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 
-use kirch::check::{audit_ac_stability, autofix_high_current_net_widths, evaluate_hardware, run_erc};
+use kirch::check::{
+    audit_ac_stability, audit_pdn_impedance, autofix_high_current_net_widths, evaluate_hardware,
+    run_erc,
+};
 use kirch::dfm::{analyze_dfm, dfm_to_json, format_bom_table};
 use kirch::diff::{diff_circuits, diff_to_json, format_diff_text};
 use kirch::dsl::parse_kirch_with_base_dir;
@@ -711,6 +714,18 @@ fn run() -> Result<(), String> {
                         );
                     }
                 }
+                for pdn in &out.sim.pdn {
+                    println!(
+                        "SPICE PDN ({}): Zmin={:.4}Ω @ {} | Zmax={:.4}Ω @ {} | target={:.3}Ω [{}]",
+                        pdn.rail_net,
+                        pdn.z_min_ohm,
+                        format_eng(pdn.f_min_hz, "Hz"),
+                        pdn.z_max_ohm,
+                        format_eng(pdn.f_max_hz, "Hz"),
+                        pdn.z_target_ohm,
+                        if pdn.exceeds_target { "OVER" } else { "PASS" }
+                    );
+                }
                 for a in &out.sim.assertions {
                     println!(
                         "Assert [{}]: {} (actual={:.4})",
@@ -833,7 +848,8 @@ fn run() -> Result<(), String> {
                 fs::write(&p, generate_touchstone_s2p(&circuit.board.name, sp))
                     .map_err(|e| format!("write {}: {e}", p.display()))?;
             }
-            let stab_diags = audit_ac_stability(&circuit, &rep);
+            let mut stab_diags = audit_ac_stability(&circuit, &rep);
+            stab_diags.extend(audit_pdn_impedance(&rep));
             if opts.json {
                 let mut sim_j = sim_to_json(&rep);
                 if let Json::Object(ref mut kvs) = sim_j {
@@ -916,14 +932,15 @@ fn run() -> Result<(), String> {
             generate_copper_pours(&circuit, &mut board);
             place_silkscreen_labels(&circuit, &mut board);
             let mut ev = evaluate_hardware(&circuit, &mut board, opts.autofix);
-            if circuit
-                .sim
-                .analyses
-                .iter()
-                .any(|a| matches!(a, kirch::circuit::AnalysisSpec::Ac { .. }))
-                && let Ok(sim_r) = run_all_simulations(&circuit)
+            if circuit.sim.analyses.iter().any(|a| {
+                matches!(
+                    a,
+                    kirch::circuit::AnalysisSpec::Ac { .. } | kirch::circuit::AnalysisSpec::Pdn { .. }
+                )
+            }) && let Ok(sim_r) = run_all_simulations(&circuit)
             {
                 ev.si_diags.extend(audit_ac_stability(&circuit, &sim_r));
+                ev.si_diags.extend(audit_pdn_impedance(&sim_r));
             }
             if !ampacity_notes.is_empty() {
                 ev.autofix_attempts += ampacity_notes.len();

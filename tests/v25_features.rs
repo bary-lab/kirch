@@ -8,8 +8,8 @@ use std::fs;
 use std::process::Command;
 
 use kirch::check::{
-    Severity, audit_ac_stability, autofix_high_current_net_widths, evaluate_hardware, run_drc,
-    run_erc,
+    Severity, audit_ac_stability, audit_pdn_impedance, autofix_high_current_net_widths,
+    evaluate_hardware, run_drc, run_erc,
 };
 use kirch::dfm::{analyze_dfm, compute_stencil_audit, ipc7525_area_ratio};
 use kirch::diff::{diff_circuits, format_diff_text};
@@ -1987,4 +1987,188 @@ fn test_v2510_double_sided_3d_glb_top_and_bottom_vertices() {
     // Both top (+Y > +2.0mm) AND bottom (-Y < -2.0mm) 3D component vertices present!
     assert!(ds_max_y > 0.0020, "expected top component vertices y > +2.0mm, got {ds_max_y}");
     assert!(ds_min_y < -0.0020, "expected @bottom component vertices y < -2.0mm, got {ds_min_y}");
+}
+
+#[test]
+fn test_v2511_pdn_single_cap_srf_and_parallel_anti_resonance_si_pdn() {
+    // 1. Single capacitor exact SRF valley: C = 100nF, ESR = 0.05 Ohm, ESL = 1.0 nH
+    //    Exact f_SRF = 1 / (2*pi*sqrt(1e-7 * 1e-9)) = 15.915494 MHz, |Z(f_SRF)| = 0.0500 Ohm
+    let single_cap = r#"
+        board "Single Cap PDN SRF" { size: 35mm x 25mm }
+        parts {
+            C1: cap_0603 = 100nF (esr=0.05, esl=1nH)
+        }
+        nets {
+            V3V3 { C1.1 }
+            GND  { C1.2 } @pour
+        }
+        sim {
+            supply V3V3 = dc(3.3V)
+            pdn rail(V3V3) z_target=0.25 f_start=100kHz f_stop=100MHz points=80
+        }
+    "#;
+    let c1 = parse_kirch(single_cap).expect("parse single cap pdn");
+    let sim1 = run_all_simulations(&c1).expect("sim single cap pdn");
+    assert_eq!(sim1.pdn.len(), 1);
+    let p1 = &sim1.pdn[0];
+    let exact_srf = 1.0 / (std::f64::consts::TAU * (100e-9_f64 * 1.0e-9_f64).sqrt());
+    let srf_err_pct = ((p1.f_min_hz - exact_srf) / exact_srf).abs() * 100.0;
+    let esr_err_pct = ((p1.z_min_ohm - 0.05) / 0.05).abs() * 100.0;
+    assert!(
+        srf_err_pct < 1.0,
+        "SRF={:.1}Hz vs exact {:.1}Hz (err={srf_err_pct:.3}%)",
+        p1.f_min_hz,
+        exact_srf
+    );
+    assert!(
+        esr_err_pct < 1.0,
+        "Z_min(SRF)={:.6}Ohm vs ESR=0.05Ohm (err={esr_err_pct:.3}%)",
+        p1.z_min_ohm
+    );
+
+    // 2. Dual parallel 10uF + 100nF low-ESR capacitors produce exact mid-band anti-resonance peak
+    //    Loop inductance L_loop = L1 + L2 = 1.8 nH, C_eq = (C1*C2)/(C1+C2) = 99.01 nF
+    //    Exact f_anti = 1 / (2*pi*sqrt(L_loop * C_eq)) = 11.922 MHz, exact Z_anti = |Z1 || Z2| ≈ 0.2704 Ohm
+    let dual_cap = r#"
+        board "Dual Cap Anti-Resonance PDN" { size: 40mm x 28mm }
+        parts {
+            C1: cap_0805 = 10uF (esr=0.015, esl=1.2nH)
+            C2: cap_0603 = 100nF (esr=0.015, esl=0.6nH)
+        }
+        nets {
+            V3V3 { C1.1, C2.1 }
+            GND  { C1.2, C2.2 } @pour
+        }
+        sim {
+            supply V3V3 = dc(3.3V)
+            pdn rail(V3V3) z_target=0.25 f_start=100kHz f_stop=30MHz points=120
+        }
+    "#;
+    let c2 = parse_kirch(dual_cap).expect("parse dual cap");
+    let sim2 = run_all_simulations(&c2).expect("sim dual cap");
+    let p2 = &sim2.pdn[0];
+    assert!(
+        !p2.anti_resonances.is_empty(),
+        "expected anti-resonance peak between 10uF and 100nF caps"
+    );
+    let (f_anti, z_anti) = p2.anti_resonances[0];
+    let c_eq = (10e-6_f64 * 100e-9_f64) / (10e-6_f64 + 100e-9_f64);
+    let f_anti_exact = 1.0 / (std::f64::consts::TAU * (1.8e-9_f64 * c_eq).sqrt());
+    assert!(
+        ((f_anti - f_anti_exact) / f_anti_exact).abs() * 100.0 < 2.0 && (z_anti - 0.2704).abs() < 0.01,
+        "expected anti-resonance ~{f_anti_exact:.1}Hz & ~0.2704Ohm, got ({f_anti:.1}Hz, {z_anti:.4}Ohm)"
+    );
+    assert!(p2.exceeds_target, "0.2704Ohm anti-resonance must exceed 0.25Ohm target");
+    let diags_over = audit_pdn_impedance(&sim2);
+    assert!(
+        diags_over.iter().any(|d| d.code == "SI-PDN" && d.message.contains("anti-resonance")),
+        "expected SI-PDN diagnostic with anti-resonance detail, got: {diags_over:?}"
+    );
+
+    // Relaxing target via v_ripple/i_step (500mV / 0.1A = 5.0 Ohm) clears SI-PDN
+    let pass_dsl = dual_cap.replace("z_target=0.25", "v_ripple=500mV i_step=0.1A");
+    let c_pass = parse_kirch(&pass_dsl).expect("parse pass pdn");
+    let sim_pass = run_all_simulations(&c_pass).expect("sim pass pdn");
+    assert!(!sim_pass.pdn[0].exceeds_target);
+    assert!(audit_pdn_impedance(&sim_pass).is_empty());
+
+    // WASM JSON serialization exposes `pdn_audit`
+    let wasm_j = compile_and_simulate_json(dual_cap).expect("wasm pdn sim");
+    let j = Json::parse(&wasm_j).expect("valid pdn JSON");
+    let pdn_arr = match j.get("simulation").and_then(|s| s.get("pdn_audit")) {
+        Some(Json::Array(a)) => a,
+        other => panic!("expected pdn_audit array, got {other:?}"),
+    };
+    assert_eq!(pdn_arr.len(), 1);
+    assert_eq!(pdn_arr[0].get("exceeds_target").and_then(Json::as_bool), Some(true));
+}
+
+#[test]
+fn test_v2511_double_sided_pcb_bottom_png_and_panel_paste_gerbers() {
+    let ds_dsl = r#"
+        board "Double-Sided Panel & Bottom PNG" {
+            size: 46mm x 30mm
+            layers: 2
+        }
+        parts {
+            U1: ldo_sot223 = AMS1117-3.3 @ (22mm, 15mm, 0deg)
+            R1: res_0805 = 1k @ (34mm, 15mm, 0deg)
+            C1: cap_0603 = 10uF @ (12mm, 15mm, 0deg, bottom)
+            R2: res_0603 = 10k @ (30mm, 22mm, 0deg) @bottom
+        }
+        nets {
+            VIN  { U1.IN, C1.1 } @power(width=0.5mm)
+            V3V3 { U1.OUT, R1.1, R2.1 } @power(width=0.4mm)
+            GND  { U1.GND, C1.2, R1.2, R2.2 } @pour
+        }
+        sim { supply VIN = dc(5V); op }
+    "#;
+    let tmp = std::env::temp_dir().join("kirch_v2511_ds_panel");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build(ds_dsl, &tmp, true).expect("build double-sided board");
+    assert_eq!(out.eval.erc_errors(), 0);
+    assert_eq!(out.eval.drc_errors(), 0);
+
+    // 1. Verify silkscreen labels track `bottom` side and `pcb_bottom.png` exists with non-trivial size
+    assert!(out.board.silk_labels.iter().any(|l| l.text == "C1" && l.bottom));
+    assert!(out.board.silk_labels.iter().any(|l| l.text == "R2" && l.bottom));
+    assert!(out.board.silk_labels.iter().any(|l| l.text == "U1" && !l.bottom));
+    let bot_png = fs::read(&out.artifacts.pcb_bottom_png).expect("read pcb_bottom.png");
+    assert!(bot_png.len() > 20_000 && &bot_png[0..8] == b"\x89PNG\r\n\x1a\n");
+
+    // 2. Panelize 2x2 and verify F.Paste.gtp, B.Paste.gbp, B.SilkS.gbo & panel CPL top/bottom
+    let panel_dir = tmp.join("panel_2x2");
+    let cfg = kirch::panel::PanelConfig {
+        cols: 2,
+        rows: 2,
+        rail_mm: 5.0,
+        gap_mm: 0.0,
+        vscore: true,
+    };
+    let pm = kirch::panel::export_panel_manufacturing(
+        &out.circuit,
+        &out.board,
+        &cfg,
+        &panel_dir,
+        true,
+    )
+    .expect("export 2x2 double-sided panel");
+
+    let fp = pm
+        .gerber_files
+        .iter()
+        .find(|p| p.to_string_lossy().ends_with("F.Paste.gtp"))
+        .expect("panel F.Paste.gtp");
+    let bp = pm
+        .gerber_files
+        .iter()
+        .find(|p| p.to_string_lossy().ends_with("B.Paste.gbp"))
+        .expect("panel B.Paste.gbp");
+    let bs = pm
+        .gerber_files
+        .iter()
+        .find(|p| p.to_string_lossy().ends_with("B.SilkS.gbo"))
+        .expect("panel B.SilkS.gbo");
+    let fp_txt = fs::read_to_string(fp).expect("read panel F.Paste");
+    let bp_txt = fs::read_to_string(bp).expect("read panel B.Paste");
+    let bs_txt = fs::read_to_string(bs).expect("read panel B.SilkS");
+    validate_gerber_syntax(&fp_txt).expect("valid panel F.Paste");
+    validate_gerber_syntax(&bp_txt).expect("valid panel B.Paste");
+    validate_gerber_syntax(&bs_txt).expect("valid panel B.SilkS");
+
+    // 4 tiles * (4 U1 pads + 2 R1 pads) = 24 top paste flashes; 4 tiles * (2 C1 + 2 R2) = 16 bottom paste flashes
+    assert_eq!(fp_txt.lines().filter(|l| l.ends_with("D03*")).count(), 24);
+    assert_eq!(bp_txt.lines().filter(|l| l.ends_with("D03*")).count(), 16);
+
+    let zip_bytes = fs::read(pm.fab_zip.as_ref().expect("panel zip")).expect("read panel zip");
+    let entries = kirch::zip::validate_zip_archive(&zip_bytes).expect("valid panel zip");
+    assert!(entries.iter().any(|(n, _)| n.ends_with("F.Paste.gtp")));
+    assert!(entries.iter().any(|(n, _)| n.ends_with("B.Paste.gbp")));
+    assert!(entries.iter().any(|(n, _)| n.ends_with("B.SilkS.gbo")));
+
+    let cpl = fs::read_to_string(&pm.cpl_file).expect("read panel CPL");
+    assert!(cpl.contains("_U1,") && cpl.contains(",top"));
+    assert!(cpl.contains("_C1,") && cpl.contains(",bottom"));
+
+    let _ = fs::remove_dir_all(&tmp);
 }

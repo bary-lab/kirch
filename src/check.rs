@@ -1038,6 +1038,38 @@ pub fn audit_ac_stability(circuit: &Circuit, sim: &crate::spice::SimReport) -> V
     diags
 }
 
+/// Audit PDN power-rail target impedance spectrum (`SI-PDN` when `Z_max > Z_target` or anti-resonance peaks exceed target).
+pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    for pdn in &sim.pdn {
+        if pdn.exceeds_target {
+            let ar_note = pdn
+                .anti_resonances
+                .first()
+                .map(|(fa, za)| {
+                    format!(
+                        "; anti-resonance peak {:.3}Ω @ {}",
+                        za,
+                        crate::math::format_eng(*fa, "Hz")
+                    )
+                })
+                .unwrap_or_default();
+            diags.push(Diagnostic {
+                code: "SI-PDN".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "PDN impedance on '{}' exceeds target: Z_max={:.3}Ω > {:.3}Ω @ {}{ar_note}",
+                    pdn.rail_net,
+                    pdn.z_max_ohm,
+                    pdn.z_target_ohm,
+                    crate::math::format_eng(pdn.f_max_hz, "Hz")
+                ),
+            });
+        }
+    }
+    diags
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1444,6 +1444,14 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
             AnalysisSpec::Stability { min_pm_deg, min_gm_db, .. } => {
                 let _ = writeln!(s, "* stability audit min_pm={min_pm_deg:.1}deg min_gm={min_gm_db:.1}dB");
             }
+            AnalysisSpec::Pdn { rail_net, z_target_ohm, f_start, f_stop, points } => {
+                let _ = writeln!(
+                    s,
+                    "* pdn rail={rail_net} z_target={z_target_ohm:.4}ohm {}..{} pts={points}",
+                    fmt_spice_num(*f_start),
+                    fmt_spice_num(*f_stop)
+                );
+            }
         }
     }
 

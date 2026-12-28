@@ -3,10 +3,12 @@
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
+use crate::circuit::Circuit;
+use crate::library::PartKind;
 use crate::math::{Complex64, solve_linear_complex};
 use crate::spice::{
-    AcResult, NoiseResult, SParamPoint, SParamResult, SpiceElem, SpiceNetlist, StabilityMetrics,
-    diode_iv, ldo_reg_eval, vswitch_eval,
+    AcResult, NoiseResult, PdnPoint, PdnResult, SParamPoint, SParamResult, SpiceElem, SpiceNetlist,
+    StabilityMetrics, diode_iv, ldo_reg_eval, vswitch_eval,
 };
 
 const VT: f64 = 0.025_851_99;
@@ -625,7 +627,7 @@ pub(crate) fn run_sparam_analysis(
     let log_start = f_start.log10();
     let log_stop = f_stop.log10();
 
-    let mut out_pts = Vec::with_capacity(pts);
+    let mut out_pts: Vec<SParamPoint> = Vec::with_capacity(pts);
     let mut min_rl = f64::INFINITY;
     let mut max_rl = f64::NEG_INFINITY;
     let mut min_il = f64::INFINITY;
@@ -709,6 +711,245 @@ pub(crate) fn run_sparam_analysis(
         max_return_loss_db: max_rl,
         min_insertion_loss_db: min_il,
         max_vswr,
+    })
+}
+
+/// Package-realistic default decoupling capacitor series parasitics `(ESR_ohm, ESL_henry)`.
+pub fn default_cap_parasitics(footprint: &str) -> (f64, f64) {
+    let fp = footprint.to_ascii_lowercase();
+    if fp.contains("cp_") || fp.contains("radial") || fp.contains("elec") {
+        (0.250, 5.0e-9)
+    } else if fp.contains("0402") {
+        (0.015, 0.35e-9)
+    } else if fp.contains("0603") {
+        (0.020, 0.55e-9)
+    } else if fp.contains("0805") {
+        (0.018, 0.75e-9)
+    } else if fp.contains("1206") {
+        (0.015, 1.00e-9)
+    } else {
+        (0.020, 0.60e-9)
+    }
+}
+
+/// PDN Target Impedance & Anti-Resonance Spectrum Analysis (`1 A AC` injection on `rail_net` vs `GND`).
+/// Models every capacitor with physical series RLC (`ESR` + `ESL` + `C`) to capture SRF valleys and
+/// multi-capacitor parallel anti-resonance peaks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_pdn_analysis(
+    circuit: &Circuit,
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    rail_net: &str,
+    z_target_ohm: f64,
+    f_start: f64,
+    f_stop: f64,
+    points: usize,
+) -> Result<PdnResult, String> {
+    let dim = netlist.dim();
+    let Some(rail_node) = netlist.node_id(rail_net) else {
+        return Err(format!("PDN rail net '{rail_net}' not found"));
+    };
+    if rail_node == 0 {
+        return Err("PDN rail net cannot be GND".to_string());
+    }
+    if f_start <= 0.0 || f_stop <= f_start {
+        return Err(format!("invalid PDN frequency range {f_start}..{f_stop} Hz"));
+    }
+
+    // Build a PDN-ready copy of the netlist:
+    // 1. Strip ideal capacitor & `{des}_ESR` elements (we stamp exact physical ESR+ESL+C directly between pin nodes)
+    // 2. Open-circuit any ideal DC VSource connected directly across `(rail_node, GND)` so decoupling banks are visible
+    let mut pdn_nl = netlist.clone();
+    let mut cap_models: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
+    let mut cap_esr_nodes: Vec<usize> = Vec::new();
+
+    for (p_idx, part) in circuit.parts.iter().enumerate() {
+        if part.spec.kind != PartKind::Capacitor {
+            continue;
+        }
+        let n1 = part
+            .spec
+            .find_pin("1")
+            .and_then(|(pi, _)| circuit.pin_net(p_idx, pi))
+            .and_then(|ni| netlist.node_id(&circuit.nets[ni].name));
+        let n2 = part
+            .spec
+            .find_pin("2")
+            .and_then(|(pi, _)| circuit.pin_net(p_idx, pi))
+            .and_then(|ni| netlist.node_id(&circuit.nets[ni].name));
+        if let (Some(a), Some(b)) = (n1, n2) {
+            let c_val = part.numeric_value.unwrap_or(100e-9).max(1e-15);
+            let (def_esr, def_esl) = default_cap_parasitics(&part.spec.footprint_name);
+            let esr = part.param("esr").unwrap_or(def_esr).max(1e-6);
+            let esl = part.param("esl").unwrap_or(def_esl).max(0.0);
+            cap_models.push((a, b, c_val, esr, esl));
+        }
+    }
+
+    let mut direct_rail_branches: Vec<usize> = Vec::new();
+    pdn_nl.elements.retain(|elem| match elem {
+        SpiceElem::Capacitor { .. } => false,
+        SpiceElem::Resistor { name, n2, .. } if name.ends_with("_ESR") => {
+            if *n2 > 0 {
+                cap_esr_nodes.push(*n2);
+            }
+            false
+        }
+        SpiceElem::VSource { n_pos, n_neg, branch, .. }
+            if (*n_pos == rail_node && *n_neg == 0) || (*n_pos == 0 && *n_neg == rail_node) =>
+        {
+            direct_rail_branches.push(*branch);
+            false
+        }
+        _ => true,
+    });
+
+    let eval_z = |freq: f64| -> Result<Complex64, String> {
+        let omega = 2.0 * PI * freq;
+        let (mut a, _, _) = assemble_ac_system(&pdn_nl, x_op, omega, None);
+        // Tie off removed ESR internal nodes & opened direct-rail VSource branch rows cleanly
+        for &nid in &cap_esr_nodes {
+            a[(nid - 1) * dim + (nid - 1)] += Complex64::ONE;
+        }
+        for &br in &direct_rail_branches {
+            let row = pdn_nl.num_nodes + br;
+            a[row * dim + row] = Complex64::ONE;
+        }
+        // Stamp exact physical series RLC admittance Y_c = 1 / (ESR + j*(w*ESL - 1/(w*C)))
+        for &(n1, n2, c_val, esr, esl) in &cap_models {
+            let z_c = Complex64::new(esr, omega * esl - 1.0 / (omega * c_val));
+            let y_c = Complex64::ONE / z_c;
+            c_stamp_y(&mut a, dim, n1, n2, y_c);
+        }
+        let mut b = vec![Complex64::ZERO; dim];
+        b[rail_node - 1] = Complex64::ONE; // 1 A AC current injection into rail_net
+        let x = solve_linear_complex(dim, &a, &b)?;
+        Ok(x[rail_node - 1])
+    };
+
+    let pts = points.clamp(16, 2000);
+    let log_start = f_start.log10();
+    let log_stop = f_stop.log10();
+    let mut out_pts: Vec<PdnPoint> = Vec::with_capacity(pts);
+    let mut min_idx = 0usize;
+    let mut max_idx = 0usize;
+
+    for k in 0..pts {
+        let frac = (k as f64) / ((pts - 1) as f64);
+        let freq = 10.0_f64.powf(log_start + frac * (log_stop - log_start));
+        let z = eval_z(freq)?;
+        let z_ohm = z.abs();
+        let phase_deg = z.arg_deg();
+        if k > 0 {
+            if z_ohm < out_pts[min_idx].z_ohm {
+                min_idx = k;
+            }
+            if z_ohm > out_pts[max_idx].z_ohm {
+                max_idx = k;
+            }
+        }
+        out_pts.push(PdnPoint {
+            freq_hz: freq,
+            z_ohm,
+            phase_deg,
+        });
+    }
+
+    // Refine exact minimum impedance valley (SRF) via golden-section search in log-frequency space
+    let refine_ext = |idx: usize, find_max: bool| -> (f64, f64) {
+        let mut lo = out_pts[idx.saturating_sub(1)].freq_hz.log10();
+        let mut hi = out_pts[(idx + 1).min(out_pts.len() - 1)].freq_hz.log10();
+        let mut best_f = out_pts[idx].freq_hz;
+        let mut best_z = out_pts[idx].z_ohm;
+        if (hi - lo).abs() < 1e-12 {
+            return (best_f, best_z);
+        }
+        let phi = 0.618_033_988_749_895_f64;
+        for _ in 0..22 {
+            let m1 = hi - phi * (hi - lo);
+            let m2 = lo + phi * (hi - lo);
+            let f1 = 10.0_f64.powf(m1);
+            let f2 = 10.0_f64.powf(m2);
+            let z1 = eval_z(f1).map(|z| z.abs()).unwrap_or(best_z);
+            let z2 = eval_z(f2).map(|z| z.abs()).unwrap_or(best_z);
+            if find_max {
+                if z1 > best_z {
+                    best_z = z1;
+                    best_f = f1;
+                }
+                if z2 > best_z {
+                    best_z = z2;
+                    best_f = f2;
+                }
+                if z1 > z2 {
+                    hi = m2;
+                } else {
+                    lo = m1;
+                }
+            } else {
+                if z1 < best_z {
+                    best_z = z1;
+                    best_f = f1;
+                }
+                if z2 < best_z {
+                    best_z = z2;
+                    best_f = f2;
+                }
+                if z1 < z2 {
+                    hi = m2;
+                } else {
+                    lo = m1;
+                }
+            }
+        }
+        (best_f, best_z)
+    };
+
+    let (f_min_hz, z_min_ohm) = refine_ext(min_idx, false);
+    let (mut f_max_hz, mut z_max_ohm) = refine_ext(max_idx, true);
+
+    // Detect interior anti-resonance peaks (local maxima with > 5% prominence above adjacent valleys)
+    let mut anti_resonances: Vec<(f64, f64)> = Vec::new();
+    for i in 1..(out_pts.len() - 1) {
+        let zc = out_pts[i].z_ohm;
+        if zc > out_pts[i - 1].z_ohm && zc > out_pts[i + 1].z_ohm {
+            let left_min = out_pts[..i]
+                .iter()
+                .rev()
+                .take(8)
+                .map(|p| p.z_ohm)
+                .fold(zc, f64::min);
+            let right_min = out_pts[(i + 1)..]
+                .iter()
+                .take(8)
+                .map(|p| p.z_ohm)
+                .fold(zc, f64::min);
+            if zc > 1.05 * left_min.max(right_min) {
+                let (fp, zp) = refine_ext(i, true);
+                if zp > z_max_ohm {
+                    z_max_ohm = zp;
+                    f_max_hz = fp;
+                }
+                anti_resonances.push((fp, zp));
+            }
+        }
+    }
+    anti_resonances.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let z_tgt = z_target_ohm.max(1e-4);
+    let exceeds_target = z_max_ohm > z_tgt;
+
+    Ok(PdnResult {
+        rail_net: rail_net.to_string(),
+        z_target_ohm: z_tgt,
+        points: out_pts,
+        z_min_ohm,
+        f_min_hz,
+        z_max_ohm,
+        f_max_hz,
+        anti_resonances,
+        exceeds_target,
     })
 }
 

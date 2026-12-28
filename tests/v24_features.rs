@@ -178,7 +178,7 @@ fn test_v24_industrial_pcb_panelization_cli_and_artifacts() {
     let zip_path = report.get("fab_zip").and_then(Json::as_str).unwrap();
     let zip_bytes = fs::read(zip_path).unwrap();
     let entries = validate_zip_archive(&zip_bytes).unwrap();
-    assert_eq!(entries.len(), 7); // 6 Gerbers + 1 Excellon .drl
+    assert_eq!(entries.len(), 8); // 7 Gerbers (incl. F.Paste.gtp) + 1 Excellon .drl
     for (name, data) in &entries {
         let s = std::str::from_utf8(data).unwrap();
         if name.ends_with(".drl") {

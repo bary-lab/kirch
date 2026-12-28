@@ -344,3 +344,14 @@
 - **`release-lite` 无损二进制瘦身 (`src/library.rs`, `src/canvas.rs`, `src/panel.rs`, `src/html_viewer.rs`, `src/mcp.rs`, `src/export.rs`, `src/main.rs`)**：
   - 将 `library.rs` 152 处 `&[&str]` 引脚别名切片改为紧凑 `&str`、将 `canvas.rs` 矢量笔画字体表从 `(f32,f32,f32,f32)`（16 B）量化压缩为 `[u8; 4]`（4 B）、复用 `export.rs` `ApertureTable` 消除 `panel.rs` 重复实现、精简 `html_viewer.rs`/`mcp.rs` 模板字符串与合并静态 `writeln!`——在新增两大特性的同时将 `release-lite` 体积反降 **16.5 KB** 至 **`969,168 B`（`946.5 KB <= 960 KB`）**！
 - **验证状态**：**83/83** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **969,168 B (946.5 KB <= 960 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.11` — PDN 电源目标阻抗谱与反谐振峰审计 (`SI-PDN`) + 双面 2D `pcb_bottom.png` 与拼板钢网全链路闭环
+- **PDN 电源分配网络目标阻抗谱与反谐振峰审计 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/check.rs`, `src/pipeline.rs`, `src/main.rs`)**：
+  - 支持 `sim { pdn rail(V3V3) [z_target=0.25 | v_ripple=50mV i_step=0.2A] [f_start=1e3 f_stop=1e8] [points=80] }`，对目标电源轨相对 `GND` 注入单位交流电流 `1 A AC`，按封装默认或显式 `esr=`/`esl=` 参数建模去耦电容串联 RLC 寄生，通过黄金分割对数频域细化精确锁定自谐振谷（单颗 `100nF, 0.05Ω, 1nH` 实测 $f_{\text{SRF}}$ 与 ESR 误差 `< 1%`）及多并联电容反谐振峰（`10µF || 100nF` 实测 `11.785 MHz / 0.2704 Ω` 精确匹配闭式解析解）。
+  - 新增 **`SI-PDN`** 诊断并在 `sim_to_json` / `wasm_api` / CLI 输出 `pdn_audit` 结构化字段。
+- **双面 2D `pcb_bottom.png` 真实渲染与拼板同步钢网层 (`src/pcb.rs`, `src/pcb_render.rs`, `src/panel.rs`)**：
+  - `SilkLabel` 新增 `bottom: bool`；`render_pcb_png` 在 `PcbViewSide::Bottom` 视图水平镜像渲染 `@bottom` 器件底面外形、Pin-1 极性点与避让焊盘位号（`pcb_bottom.png`）。
+  - `export_panel_manufacturing` 同步阵列输出 `{prefix}-F.Paste.gtp`（双面板同步输出 `B.Paste.gbp`、`B.SilkS.gbo` 与双面 CPL `top`/`bottom`），一并打包进 `panel_fab_gerber.zip`。
+- **验证状态**：**85/85** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **969,280 B (946.6 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

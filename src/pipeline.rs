@@ -29,7 +29,8 @@ impl Timer {
 }
 
 use crate::check::{
-    Diagnostic, EvalReport, audit_ac_stability, autofix_high_current_net_widths, evaluate_hardware,
+    Diagnostic, EvalReport, audit_ac_stability, audit_pdn_impedance,
+    autofix_high_current_net_widths, evaluate_hardware,
 };
 use crate::circuit::Circuit;
 use crate::dfm::{analyze_dfm, dfm_to_json};
@@ -138,6 +139,7 @@ pub fn run_full_build_opts(
     place_silkscreen_labels(&circuit, &mut board);
     let mut eval = evaluate_hardware(&circuit, &mut board, autofix);
     eval.si_diags.extend(audit_ac_stability(&circuit, &sim));
+    eval.si_diags.extend(audit_pdn_impedance(&sim));
     if !ampacity_notes.is_empty() {
         eval.autofix_attempts += ampacity_notes.len();
         eval.autofix_applied.extend(ampacity_notes);
@@ -736,6 +738,34 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let pdn_json: Vec<Json> = sim
+        .pdn
+        .iter()
+        .map(|p| {
+            let r4 = |v: f64| (v * 1e4).round() / 1e4;
+            let ars: Vec<Json> = p
+                .anti_resonances
+                .iter()
+                .map(|&(fa, za)| {
+                    Json::obj(vec![
+                        ("freq_hz", Json::Number((fa * 100.0).round() / 100.0)),
+                        ("z_ohm", Json::Number(r4(za))),
+                    ])
+                })
+                .collect();
+            Json::obj(vec![
+                ("rail_net", Json::str_val(&p.rail_net)),
+                ("z_target_ohm", Json::Number(r4(p.z_target_ohm))),
+                ("z_min_ohm", Json::Number(r4(p.z_min_ohm))),
+                ("f_min_hz", Json::Number((p.f_min_hz * 100.0).round() / 100.0)),
+                ("z_max_ohm", Json::Number(r4(p.z_max_ohm))),
+                ("f_max_hz", Json::Number((p.f_max_hz * 100.0).round() / 100.0)),
+                ("anti_resonances", Json::Array(ars)),
+                ("exceeds_target", Json::Bool(p.exceeds_target)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -747,6 +777,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("param_sweeps", Json::Array(param_sweeps)),
         ("sparams", Json::Array(sparams_json)),
         ("worst_case_corners", Json::Array(corners_json)),
+        ("pdn_audit", Json::Array(pdn_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }

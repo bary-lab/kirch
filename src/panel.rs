@@ -269,17 +269,17 @@ fn build_panel_copper_gerber(
     finish_gerber(fn_attr, &format!("{} {}x{} Panel", circuit.board.name, geom.cols, geom.rows), &ap, &body)
 }
 
-fn build_panel_mask_gerber(
+fn build_panel_pad_flash_gerber(
     circuit: &Circuit,
     board: &PcbBoard,
     geom: &PanelGeometry,
     layer: CopperLayer,
     fn_attr: &str,
+    is_paste: bool,
 ) -> String {
     let mut ap = ApertureTable::new();
     let mut body = String::new();
     let mut cur = None;
-    let expand = 0.10;
     let fy = |y: f64| geom.panel_h_mm - y;
 
     for &(_, _, ox, oy) in &geom.tile_origins {
@@ -287,9 +287,26 @@ fn build_panel_mask_gerber(
             if !pad.on_layer(layer) {
                 continue;
             }
+            if is_paste {
+                if pad.is_through_hole() {
+                    continue;
+                }
+                if circuit
+                    .parts
+                    .get(pad.part_idx)
+                    .is_some_and(|p| p.spec.kind == PartKind::TestPoint)
+                {
+                    continue;
+                }
+            }
+            let (pw, ph) = if is_paste {
+                ((pad.w * 0.95).max(0.05), (pad.h * 0.95).max(0.05))
+            } else {
+                (pad.w + 0.10, pad.h + 0.10)
+            };
             let aid = match pad.shape {
-                PadShape::Circle => ap.get_circle(pad.w.max(pad.h) + expand),
-                _ => ap.get_rect(pad.w + expand, pad.h + expand),
+                PadShape::Circle => ap.get_circle(pw.max(ph)),
+                _ => ap.get_rect(pw, ph),
             };
             if cur != Some(aid) {
                 let _ = writeln!(body, "D{aid}*");
@@ -299,7 +316,7 @@ fn build_panel_mask_gerber(
         }
     }
 
-    if layer == CopperLayer::FCu {
+    if !is_paste && layer == CopperLayer::FCu {
         for &(fx, f_y, _, mask_d) in &geom.fiducials {
             let aid = ap.get_circle(mask_d);
             if cur != Some(aid) {
@@ -313,7 +330,13 @@ fn build_panel_mask_gerber(
     finish_gerber(fn_attr, &circuit.board.name, &ap, &body)
 }
 
-fn build_panel_silk_gerber(circuit: &Circuit, board: &PcbBoard, geom: &PanelGeometry) -> String {
+fn build_panel_silk_gerber(
+    circuit: &Circuit,
+    board: &PcbBoard,
+    geom: &PanelGeometry,
+    bottom_side: bool,
+    fn_attr: &str,
+) -> String {
     let mut ap = ApertureTable::new();
     let line_ap = ap.get_circle(0.15);
     let mut body = format!("D{line_ap}*\n");
@@ -323,6 +346,9 @@ fn build_panel_silk_gerber(circuit: &Circuit, board: &PcbBoard, geom: &PanelGeom
     };
     for &(_, _, ox, oy) in &geom.tile_origins {
         for pl in &board.placements {
+            if pl.bottom != bottom_side {
+                continue;
+            }
             let br = pl.body_rect(circuit);
             emit(ox + br.min_x, oy + br.min_y, ox + br.max_x, oy + br.min_y);
             emit(ox + br.max_x, oy + br.min_y, ox + br.max_x, oy + br.max_y);
@@ -330,7 +356,7 @@ fn build_panel_silk_gerber(circuit: &Circuit, board: &PcbBoard, geom: &PanelGeom
             emit(ox + br.min_x, oy + br.max_y, ox + br.min_x, oy + br.min_y);
         }
     }
-    finish_gerber("Legend,Top", &circuit.board.name, &ap, &body)
+    finish_gerber(fn_attr, &circuit.board.name, &ap, &body)
 }
 
 fn build_panel_outline_gerber(circuit: &Circuit, geom: &PanelGeometry) -> String {
@@ -429,7 +455,7 @@ fn build_panel_cpl_csv(circuit: &Circuit, board: &PcbBoard, geom: &PanelGeometry
             let py = geom.panel_h_mm - (oy + pl.y);
             let _ = writeln!(
                 out,
-                "P{}_{}_{},\"{}\",\"{}\",{:.4}mm,{:.4}mm,{:.1},top",
+                "P{}_{}_{},\"{}\",\"{}\",{:.4}mm,{:.4}mm,{:.1},{}",
                 c + 1,
                 r + 1,
                 p.designator,
@@ -437,7 +463,8 @@ fn build_panel_cpl_csv(circuit: &Circuit, board: &PcbBoard, geom: &PanelGeometry
                 p.spec.footprint_name,
                 px,
                 py,
-                pl.rot_deg
+                pl.rot_deg,
+                if pl.bottom { "bottom" } else { "top" }
             );
         }
     }
@@ -626,21 +653,37 @@ pub fn export_panel_manufacturing(
         gerber_files.push(p);
     }
 
-    for (layer, name, ext, attr) in [
-        (CopperLayer::FCu, "F.Mask", "gts", "Soldermask,Top"),
-        (CopperLayer::BCu, "B.Mask", "gbs", "Soldermask,Bot"),
+    let has_bottom_parts = board.placements.iter().any(|p| p.bottom);
+    for (layer, name, ext, attr, is_paste) in [
+        (CopperLayer::FCu, "F.Mask", "gts", "Soldermask,Top", false),
+        (CopperLayer::BCu, "B.Mask", "gbs", "Soldermask,Bot", false),
+        (CopperLayer::FCu, "F.Paste", "gtp", "Paste,Top", true),
     ] {
-        let txt = build_panel_mask_gerber(circuit, board, &geom, layer, attr);
+        let txt = build_panel_pad_flash_gerber(circuit, board, &geom, layer, attr, is_paste);
         validate_gerber_syntax(&txt)?;
         let p = gerber_dir.join(format!("{prefix}-{name}.{ext}"));
         fs::write(&p, txt).map_err(|e| format!("write {}: {e}", p.display()))?;
         gerber_files.push(p);
     }
+    if has_bottom_parts {
+        let txt = build_panel_pad_flash_gerber(circuit, board, &geom, CopperLayer::BCu, "Paste,Bot", true);
+        validate_gerber_syntax(&txt)?;
+        let p = gerber_dir.join(format!("{prefix}-B.Paste.gbp"));
+        fs::write(&p, txt).map_err(|e| format!("write {}: {e}", p.display()))?;
+        gerber_files.push(p);
+    }
 
     {
-        let txt = build_panel_silk_gerber(circuit, board, &geom);
+        let txt = build_panel_silk_gerber(circuit, board, &geom, false, "Legend,Top");
         validate_gerber_syntax(&txt)?;
         let p = gerber_dir.join(format!("{prefix}-F.SilkS.gto"));
+        fs::write(&p, txt).map_err(|e| format!("write {}: {e}", p.display()))?;
+        gerber_files.push(p);
+    }
+    if has_bottom_parts {
+        let txt = build_panel_silk_gerber(circuit, board, &geom, true, "Legend,Bot");
+        validate_gerber_syntax(&txt)?;
+        let p = gerber_dir.join(format!("{prefix}-B.SilkS.gbo"));
         fs::write(&p, txt).map_err(|e| format!("write {}: {e}", p.display()))?;
         gerber_files.push(p);
     }

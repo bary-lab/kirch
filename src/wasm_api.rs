@@ -223,6 +223,7 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
                 AnalysisSpec::SParam { .. } => "sparam",
                 AnalysisSpec::WorstCaseCorner { .. } => "corner",
                 AnalysisSpec::Stability { .. } => "stability",
+                AnalysisSpec::Pdn { .. } => "pdn",
             };
             Json::str_val(tag)
         })

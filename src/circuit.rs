@@ -455,6 +455,13 @@ pub enum AnalysisSpec {
         max_peaking_db: f64,
         output_net: Option<String>,
     },
+    Pdn {
+        rail_net: String,
+        z_target_ohm: f64,
+        f_start: f64,
+        f_stop: f64,
+        points: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
