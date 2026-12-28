@@ -96,7 +96,7 @@ fn classify_column(circuit: &Circuit, part_idx: usize) -> usize {
         PartKind::Fuse | PartKind::Schottky | PartKind::Diode | PartKind::Zener => 1,
         PartKind::Ldo | PartKind::OpAmp | PartKind::Timer555 | PartKind::Mcu | PartKind::VSwitch => 2,
         PartKind::Npn | PartKind::Pnp | PartKind::Nmos | PartKind::Pmos => 2,
-        PartKind::Sensor | PartKind::Led => 4,
+        PartKind::Sensor | PartKind::Led | PartKind::TestPoint => 4,
         PartKind::Crystal | PartKind::Switch => 1,
         PartKind::Resistor | PartKind::Capacitor | PartKind::Inductor => {
             let mut touches_left = false;

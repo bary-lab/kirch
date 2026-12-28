@@ -441,6 +441,12 @@ pub enum AnalysisSpec {
         port1_net: String,
         port2_net: String,
     },
+    WorstCaseCorner {
+        t_min_c: f64,
+        t_max_c: f64,
+        tol_override: Option<f64>,
+        probes: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]

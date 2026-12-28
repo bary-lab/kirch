@@ -1361,3 +1361,209 @@ fn test_v257_physical_board_mass_and_symmetric_cog_telemetry() {
     let bj = Json::parse(&String::from_utf8_lossy(&bom_json.stdout)).expect("valid bom JSON");
     assert!(bj.get("physical").and_then(|p| p.get("fr4_mass_g")).and_then(Json::as_f64).unwrap_or(0.0) > 1.0);
 }
+
+#[test]
+fn test_v258_deterministic_worst_case_corner_divider_and_rc_ac_exact() {
+    // 1. Voltage divider R1=10k ±5%, R2=10k ±5%, VIN=10V
+    // Exact analytical WC bounds:
+    //   V_min = 10 * (9.5 / (10.5 + 9.5)) = 4.7500 V
+    //   V_max = 10 * (10.5 / (9.5 + 10.5)) = 5.2500 V
+    let div_dsl = r#"
+        board "WC Divider" { size: 35mm x 25mm }
+        parts {
+            R1: res_0603 = 10k
+            R2: res_0603 = 10k
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, R2.1 }
+            GND  { R2.2 } @pour
+        }
+        sim {
+            supply VIN = dc(10V)
+            op
+            corner temp=-40C..85C tol=5% probe(VOUT)
+        }
+    "#;
+    let c_div = parse_kirch(div_dsl).expect("parse wc divider");
+    let rep = run_all_simulations(&c_div).expect("sim wc divider");
+    assert_eq!(rep.worst_case_corners.len(), 1);
+    let wc = &rep.worst_case_corners[0];
+    assert_eq!(wc.t_min_c, -40.0);
+    assert_eq!(wc.t_max_c, 85.0);
+    assert!((wc.tol_pct - 5.0).abs() < 1e-6);
+    assert!(wc.solves_count <= 10, "expected O(K+2) solves, got {}", wc.solves_count);
+
+    let vout = wc.channels.get("VOUT").expect("VOUT corner stats");
+    let min_err_pct = ((vout.wc_min - 4.75) / 4.75).abs() * 100.0;
+    let max_err_pct = ((vout.wc_max - 5.25) / 5.25).abs() * 100.0;
+    assert!((vout.nominal - 5.0).abs() < 1e-6);
+    assert!(min_err_pct < 0.1, "wc_min={:.6} vs 4.75 (err={min_err_pct:.4}%)", vout.wc_min);
+    assert!(max_err_pct < 0.1, "wc_max={:.6} vs 5.25 (err={max_err_pct:.4}%)", vout.wc_max);
+    assert!(vout.rss_delta > 0.10 && vout.rss_delta < 0.25, "unexpected rss={}", vout.rss_delta);
+    assert!(
+        vout.min_corner_desc.contains("R1:+5.0%") && vout.min_corner_desc.contains("R2:-5.0%"),
+        "unexpected min_corner_desc: {}",
+        vout.min_corner_desc
+    );
+    assert!(
+        vout.max_corner_desc.contains("R1:-5.0%") && vout.max_corner_desc.contains("R2:+5.0%"),
+        "unexpected max_corner_desc: {}",
+        vout.max_corner_desc
+    );
+
+    // 2. RC LPF worst-case AC -3dB cutoff bounds (R=1k ±5%, C=100nF ±5%)
+    // fc_nom = 1/(2*pi*1k*100nF) = 1591.5494 Hz
+    // fc_min = fc_nom / (1.05 * 1.05) = 1443.5822 Hz
+    // fc_max = fc_nom / (0.95 * 0.95) = 1763.4897 Hz
+    let rc_dsl = r#"
+        board "WC RC Filter" { size: 35mm x 25mm }
+        parts {
+            R1: res_0603 = 1k
+            C1: cap_0603 = 100nF
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, C1.1 }
+            GND  { C1.2 } @pour
+        }
+        sim {
+            supply VIN = ac(mag=1, dc=0V)
+            ac 100Hz..100kHz pts 120 input(V_VIN) output(VOUT)
+            corner temp=27C tol=5% probe(VOUT)
+        }
+    "#;
+    let c_rc = parse_kirch(rc_dsl).expect("parse wc rc");
+    let rep_rc = run_all_simulations(&c_rc).expect("sim wc rc");
+    let fc = rep_rc.worst_case_corners[0]
+        .ac_cutoff_hz
+        .as_ref()
+        .expect("AC cutoff corner stats");
+    let fc_nom_th = 1.0 / (std::f64::consts::TAU * 1000.0 * 100e-9);
+    let fc_min_th = fc_nom_th / (1.05 * 1.05);
+    let fc_max_th = fc_nom_th / (0.95 * 0.95);
+    assert!(((fc.wc_min - fc_min_th) / fc_min_th).abs() * 100.0 < 0.5, "got fc_min={} vs {fc_min_th}", fc.wc_min);
+    assert!(((fc.wc_max - fc_max_th) / fc_max_th).abs() * 100.0 < 0.5, "got fc_max={} vs {fc_max_th}", fc.wc_max);
+
+    // 3. JSON & WASM serialization expose `worst_case_corners`
+    let wasm_str = compile_and_simulate_json(div_dsl).expect("wasm compile_and_simulate_json");
+    let wj = Json::parse(&wasm_str).expect("valid wasm sim JSON");
+    let arr = match wj.get("simulation").and_then(|s| s.get("worst_case_corners")) {
+        Some(Json::Array(a)) => a,
+        other => panic!("expected worst_case_corners array, got {other:?}"),
+    };
+    assert_eq!(arr.len(), 1);
+    let j_min = arr[0]
+        .get("channels")
+        .and_then(|c| c.get("VOUT"))
+        .and_then(|v| v.get("wc_min"))
+        .and_then(Json::as_f64)
+        .expect("wc_min in JSON");
+    assert!((j_min - 4.75).abs() < 1e-3);
+}
+
+#[test]
+fn test_v258_tp_1mm_testpoint_and_ict_test_coverage_audit() {
+    // 1. Verify `tp_1mm` is the 44th built-in footprint
+    assert_eq!(kirch::library::all_canonical_types().len(), 44);
+    let tp_spec = kirch::library::lookup_component("tp_1mm").expect("tp_1mm exists");
+    assert_eq!(tp_spec.footprint_name, "TestPoint_Pad_D1.0mm");
+    assert_eq!(tp_spec.pins.len(), 1);
+
+    // 2. All-SMD board with 0 testpoints -> 0% ICT coverage, all 3 nets uncovered
+    let smd_only = r#"
+        board "SMD No Testpoints" { size: 35mm x 25mm }
+        parts {
+            R1: res_0603 = 10k
+            R2: res_0603 = 10k
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, R2.1 }
+            GND  { R2.2 } @pour
+        }
+        sim { supply VIN = dc(5V); op }
+    "#;
+    let c0 = parse_kirch(smd_only).expect("parse smd_only");
+    let dfm0 = analyze_dfm(&c0, None, 10);
+    assert_eq!(dfm0.ict.total_nets, 3);
+    assert_eq!(dfm0.ict.covered_nets, 0);
+    assert!((dfm0.ict.test_coverage_pct - 0.0).abs() < 1e-6);
+    assert_eq!(dfm0.ict.uncovered_nets.len(), 3);
+
+    // 3. Add 2 dedicated `tp_1mm` pads (VIN, VOUT) -> 66.67% coverage, GND uncovered
+    let partial_tp = r#"
+        board "Partial TP Board" { size: 40mm x 26mm }
+        parts {
+            R1: res_0603 = 10k
+            R2: res_0603 = 10k
+            TP1: tp_1mm
+            TP2: tp_1mm
+        }
+        nets {
+            VIN  { R1.1, TP1.1 }
+            VOUT { R1.2, R2.1, TP2.1 }
+            GND  { R2.2 } @pour
+        }
+        sim { supply VIN = dc(5V); op }
+    "#;
+    let c2 = parse_kirch(partial_tp).expect("parse partial_tp");
+    let dfm2 = analyze_dfm(&c2, None, 10);
+    assert_eq!(dfm2.ict.testpoint_count, 2);
+    assert_eq!(dfm2.ict.covered_nets, 2);
+    assert!((dfm2.ict.test_coverage_pct - (200.0 / 3.0)).abs() < 0.05);
+    assert_eq!(dfm2.ict.uncovered_nets, vec!["GND".to_string()]);
+
+    // 4. Add TP3 on GND -> 100% ICT coverage, full build + Gerber + IPC-D-356 + GLB with 0 ERC/DRC
+    let full_tp = r#"
+        board "Full 100pct ICT Board" { size: 40mm x 26mm }
+        parts {
+            R1: res_0603 = 10k
+            R2: res_0603 = 10k
+            TP1: tp_1mm
+            TP2: tp_1mm
+            TP3: tp_1mm
+        }
+        nets {
+            VIN  { R1.1, TP1.1 }
+            VOUT { R1.2, R2.1, TP2.1 }
+            GND  { R2.2, TP3.1 } @pour
+        }
+        sim { supply VIN = dc(5V); op }
+    "#;
+    let tmp = std::env::temp_dir().join("kirch_v258_tp_full");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build(full_tp, &tmp, true).expect("build full_tp");
+    assert_eq!(out.eval.erc_errors(), 0, "ERC errors: {:?}", out.eval.erc);
+    assert_eq!(out.eval.drc_errors(), 0, "DRC errors: {:?}", out.eval.drc);
+    let dfm_full = analyze_dfm(&out.circuit, Some(&out.board), 10);
+    assert!((dfm_full.ict.test_coverage_pct - 100.0).abs() < 1e-6);
+    assert!(dfm_full.ict.uncovered_nets.is_empty());
+    let glb = fs::read(&out.artifacts.export.model_3d_glb).expect("read glb");
+    validate_glb_syntax(&glb).expect("valid glb with tp_1mm");
+
+    // 5. Verify WASM `inspect_dsl_json` and CLI `kirch inspect` surface `test_coverage_pct` & `uncovered_nets`
+    let ins_str = inspect_dsl_json(partial_tp).expect("wasm inspect");
+    let ij = Json::parse(&ins_str).expect("valid inspect JSON");
+    let cov = ij
+        .get("dfm_summary")
+        .and_then(|d| d.get("test_coverage_pct"))
+        .and_then(Json::as_f64)
+        .expect("test_coverage_pct");
+    assert!((cov - 66.67).abs() < 0.1, "expected 66.67%, got {cov}");
+
+    let p_file = tmp.join("partial.kirch");
+    fs::write(&p_file, partial_tp).expect("write partial.kirch");
+    let exe = env!("CARGO_BIN_EXE_kirch");
+    let cli_txt = Command::new(exe)
+        .args(["inspect", p_file.to_str().expect("p_file")])
+        .output()
+        .expect("run kirch inspect");
+    assert!(cli_txt.status.success());
+    let txt = String::from_utf8_lossy(&cli_txt.stdout);
+    assert!(
+        txt.contains("ICT Testability: 2/3 nets (66.7%)") && txt.contains("Uncovered: GND"),
+        "unexpected inspect output:\n{txt}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}

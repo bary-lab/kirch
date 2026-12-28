@@ -180,7 +180,7 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
             | PartKind::Sensor
             | PartKind::VSwitch => n_active += 1,
             PartKind::Connector => n_conn += 1,
-            PartKind::Fuse | PartKind::Crystal | PartKind::Switch => n_other += 1,
+            PartKind::Fuse | PartKind::Crystal | PartKind::Switch | PartKind::TestPoint => n_other += 1,
         }
     }
 
@@ -219,6 +219,7 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
                 AnalysisSpec::Fft { .. } => "fft",
                 AnalysisSpec::ParamSweep { .. } => "param_sweep",
                 AnalysisSpec::SParam { .. } => "sparam",
+                AnalysisSpec::WorstCaseCorner { .. } => "corner",
             };
             Json::str_val(tag)
         })

@@ -1,6 +1,6 @@
 # `kirch` — AI-Native Closed-Loop Hardware EDA Engine in Pure Rust
 
-> **One `930 KB` zero-dependency `#![forbid(unsafe_code)]` pure-Rust binary + Browser `wasm32` API** taking declarative parameterized hierarchical circuits (`subckt` with `$param` + 43 built-in parts incl. `sw`/BGA-16/QFN-32 + native KiCad `.kicad_mod` & `.kicad_sch` importers) all the way from **instant zero-sim diagnostics (`kirch inspect`) & DFM/BOM cost + physical mass/CoG telemetry (`kirch bom`) → schematic → real MNA SPICE simulation (DC/AC/Transient with PWM breakpoint clamping/2-Port S-Parameters & Touchstone `.s2p`/Parametric Sweep/Temp/Monte Carlo/Noise PSD/FFT THD+SFDR+ENOB/Coupled Inductors `K`/PWL/Switching Buck DC-DC) → multi-layer 45° PCB auto-layout, BGA dog-bone via fanout, trombone length-matching, DRC-safe GND via stitching (`stitch_gnd`), courtyard overlap autofix (`DRC-010`), keepouts & teardrops → IPC-2141 Impedance + IPC-2221 Trace Ampacity & Thermal Autofix + Parallel-Run Crosstalk/3W Rule (`SI-004`) → semantic hardware diff (`kirch diff`) → multi-board V-score PCB Panelization (`kirch panel`) → 1-click JLCPCB/PCBWay `fab_gerber.zip`, Gerber/Excellon/IPC-D-356/BOM/CPL, standard SPICE3 `.cir` & Touchstone `.s2p`, native KiCad projects, binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
+> **One `946 KB` zero-dependency `#![forbid(unsafe_code)]` pure-Rust binary + Browser `wasm32` API** taking declarative parameterized hierarchical circuits (`subckt` with `$param` + 44 built-in parts incl. `sw`/`tp_1mm`/BGA-16/QFN-32 + native KiCad `.kicad_mod` & `.kicad_sch` importers) all the way from **instant zero-sim diagnostics (`kirch inspect`) & DFM/BOM cost + physical mass/CoG + ICT test coverage telemetry (`kirch bom`) → schematic → real MNA SPICE simulation (DC/AC/Transient with PWM breakpoint clamping/2-Port S-Parameters & Touchstone `.s2p`/Parametric Sweep/Temp/Monte Carlo/Deterministic Worst-Case Corner/Noise PSD/FFT THD+SFDR+ENOB/Coupled Inductors `K`/PWL/Switching Buck DC-DC) → multi-layer 45° PCB auto-layout, BGA dog-bone via fanout, trombone length-matching, DRC-safe GND via stitching (`stitch_gnd`), courtyard overlap autofix (`DRC-010`), keepouts & teardrops → IPC-2141 Impedance + IPC-2221 Trace Ampacity & Thermal Autofix + Parallel-Run Crosstalk/3W Rule (`SI-004`) → semantic hardware diff (`kirch diff`) → multi-board V-score PCB Panelization (`kirch panel`) → 1-click JLCPCB/PCBWay `fab_gerber.zip`, Gerber/Excellon/IPC-D-356/BOM/CPL, standard SPICE3 `.cir` & Touchstone `.s2p`, native KiCad projects, binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
 
 [简体中文文档 (README_CN.md)](README_CN.md) · [Competitor Analysis](COMPETITOR_ANALYSIS.md) · [Benchmark Report](BENCHMARK_REPORT.md) · [Iteration Log](ITERATION_LOG.md)
 
@@ -24,16 +24,16 @@
 
 ## Why `kirch`?
 
-Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 930 KB Rust binary** with **zero external crates, compiler-enforced `#![forbid(unsafe_code)]`, zero production `.unwrap()/.expect()`, a browser-ready `wasm32` public API (`wasm_api`), and zero runtime dependencies**:
+Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 946 KB Rust binary** with **zero external crates, compiler-enforced `#![forbid(unsafe_code)]`, zero production `.unwrap()/.expect()`, a browser-ready `wasm32` public API (`wasm_api`), and zero runtime dependencies**:
 
-| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.7)** |
+| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.8)** |
 | :--- | :--- | :--- | :--- |
-| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **930 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, Browser `wasm_api`** |
-| **Circuit DSL & Library** | GUI / verbose netlists | Python / TSX boilerplate | **Parameterized `subckt` + 43 parts (`sw`/BGA-16/QFN-32) + native `.kicad_mod` & `.kicad_sch`** |
-| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA + 2-Port S-Params (`.s2p`) + SPICE3 `.cir` + ParamSweep/Noise/FFT/Transformers `K`/`sw` Buck** |
+| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **946 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, Browser `wasm_api`** |
+| **Circuit DSL & Library** | GUI / verbose netlists | Python / TSX boilerplate | **Parameterized `subckt` + 44 parts (`sw`/`tp_1mm`/BGA-16/QFN-32) + native `.kicad_mod` & `.kicad_sch`** |
+| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA + Worst-Case Corner + 2-Port S-Params (`.s2p`) + SPICE3 `.cir` + ParamSweep/Noise/FFT/Buck** |
 | **High-Speed SI & PCB** | Manual / external tools | External handoff or partial | **IPC-2141 `Z0`/`Zdiff` + IPC-2221 Ampacity + Parallel Crosstalk/3W (`SI-004`) + GND Stitching + `DRC-010` Autofix** |
 | **Visual & 3D Interop** | GUI screenshots / STEP | Browser / headless Chrome | **Zero-dep SDF PNG/SVG + Pure-Rust glTF 2.0 `.glb` + Single-File HTML5 Inspector (`--html`)** |
-| **AI Closed Loop** | Manual | Partial | **`kirch inspect` + `kirch bom` DFM/Cost/Mass/CoG + `eval --autofix` + `kirch diff` + Slim 5-tool MCP** |
+| **AI Closed Loop** | Manual | Partial | **`kirch inspect` + `kirch bom` DFM/Cost/Mass/CoG/ICT + `eval --autofix` + `kirch diff` + Slim 5-tool MCP** |
 | **Manufacturing Output** | KiCad / Gerber | Via KiCad or custom | **V-Score PCB Panelizer + `fab_gerber.zip` + Gerber/Excellon/IPC-D-356/BOM/CPL/KiCad/GLB** |
 
 ---
@@ -71,7 +71,7 @@ Existing EDA toolchains force AI agents and engineers into fragmented multi-giga
 
 ## Quick Start
 
-### Build Ultra-Compact Single Binary (`930 KB`)
+### Build Ultra-Compact Single Binary (`946 KB`)
 
 ```bash
 cargo build --profile release-lite
@@ -112,7 +112,7 @@ kirch bom    examples/01_usbc_ldo.kirch --qty 100 --json # Consolidated BOM & IP
 kirch import-footprint path/to/part.kicad_mod --json
 kirch import-kicad-sch path/to/design.kicad_sch -o imported.kirch --json
 kirch bench                               # Full 5-board benchmark suite + binary size + GLB/Gerber check
-kirch parts                               # List all 43 built-in IPC-7351 components (incl. sw/BGA-16/QFN-32)
+kirch parts                               # List all 44 built-in IPC-7351 components (incl. sw/tp_1mm/BGA-16/QFN-32)
 kirch mcp                                 # Start Slim 5-tool MCP JSON-RPC 2.0 server
 ```
 

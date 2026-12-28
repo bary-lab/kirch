@@ -1269,6 +1269,68 @@ impl Parser {
                         probes,
                     });
                 }
+                "corner" | "worst_case" | "wc" => {
+                    // corner [temp=-40C..85C] [tol=5%] [probe(VOUT, ...)]
+                    let mut t_min_c = -40.0_f64;
+                    let mut t_max_c = 85.0_f64;
+                    let mut tol_override: Option<f64> = None;
+                    let mut probes = Vec::new();
+                    loop {
+                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
+                            && let TokKind::Ident(k) = self.peek().kind.clone()
+                        {
+                            self.bump();
+                            self.expect_tok(&TokKind::Eq)?;
+                            match k.to_ascii_lowercase().as_str() {
+                                "temp" | "t" => {
+                                    let a = self.expect_eng()?;
+                                    if matches!(self.peek().kind, TokKind::DotDot) {
+                                        self.bump();
+                                        let b = self.expect_eng()?;
+                                        t_min_c = a.min(b).clamp(-100.0, 250.0);
+                                        t_max_c = a.max(b).clamp(-100.0, 250.0);
+                                    } else {
+                                        let tc = a.clamp(-100.0, 250.0);
+                                        t_min_c = tc;
+                                        t_max_c = tc;
+                                    }
+                                }
+                                "tol" | "tolerance" => {
+                                    let v = self.expect_eng()?;
+                                    tol_override = Some(v.clamp(0.0001, 0.5));
+                                }
+                                _ => {
+                                    let _ = self.expect_eng()?;
+                                }
+                            }
+                            continue;
+                        }
+                        if let TokKind::Ident(next_kw) = self.peek().kind.clone()
+                            && matches!(next_kw.to_ascii_lowercase().as_str(), "probe" | "output" | "out")
+                        {
+                            self.bump();
+                            probes = self.parse_name_list_parens()?;
+                            continue;
+                        }
+                        if matches!(self.peek().kind, TokKind::Ident(_))
+                            && matches!(self.peek_offset(1).kind, TokKind::DotDot)
+                        {
+                            let a = self.expect_eng()?;
+                            self.expect_tok(&TokKind::DotDot)?;
+                            let b = self.expect_eng()?;
+                            t_min_c = a.min(b).clamp(-100.0, 250.0);
+                            t_max_c = a.max(b).clamp(-100.0, 250.0);
+                            continue;
+                        }
+                        break;
+                    }
+                    sim.analyses.push(AnalysisSpec::WorstCaseCorner {
+                        t_min_c,
+                        t_max_c,
+                        tol_override,
+                        probes,
+                    });
+                }
                 "noise" => {
                     let f_start = self.expect_eng()?;
                     self.expect_tok(&TokKind::DotDot)?;

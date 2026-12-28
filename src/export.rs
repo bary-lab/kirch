@@ -1253,7 +1253,7 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
                     let _ = writeln!(s, "C{des}_C0 {x1} {x2} 5e-12");
                 }
             }
-            PartKind::Timer555 | PartKind::Connector => {}
+            PartKind::Timer555 | PartKind::Connector | PartKind::TestPoint => {}
         }
     }
 
@@ -1453,6 +1453,10 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
                     fmt_spice_num(*f_stop),
                     fmt_spice_num(*z0_ohm)
                 );
+            }
+            AnalysisSpec::WorstCaseCorner { t_min_c, t_max_c, tol_override, .. } => {
+                let tol = tol_override.unwrap_or(0.05) * 100.0;
+                let _ = writeln!(s, "* worst-case corner temp={t_min_c:.1}C..{t_max_c:.1}C tol={tol:.2}%");
             }
         }
     }

@@ -311,3 +311,13 @@
 - **物理整板质量、铜重与 2D 重心遥测 (`src/dfm.rs`, `src/main.rs`)**：
   - 在 `src/dfm.rs` 新增 `PhysicalMassReport`（`fr4_mass_g`, `copper_mass_g`, `components_mass_g`, `total_mass_g`, `cog_x_mm`, `cog_y_mm`），基于真实 FR-4 密度 ($1.85\,\text{g/cm}^3$)、铜箔密度 ($8.96\,\text{g/cm}^3$)、层数/铜厚及已布局器件坐标计算整板质量与 2D 质心，输出至 `dfm_summary.physical` JSON、`kirch inspect` 与 `kirch bom` 终端报表（对称布局质心误差 `< 1e-4 mm`，非对称连接器正确偏移质心）。
 - **验证状态**：**77/77** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **952,544 B (930.2 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.8` — 确定性最坏极值角分析 (`corner`) + `tp_1mm` 测试点与 ICT 针床测试覆盖率审计
+- **确定性最坏极值角分析 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/pipeline.rs`, `src/main.rs`)**：
+  - 支持在 `sim { ... }` 中声明 `corner temp=-40C..85C tol=5% [probe(VOUT, ...)]`，通过局部灵敏度 $\partial y / \partial p_k$ 仅以 $O(K+2)$ 次求解（替代 $2^K$ 指数组合）确定性锁定全部阻/容/感/LDO 容差与温度极值组合，输出精确 DC 节点电压与 AC `-3 dB` 截止频率最坏极值 `[wc_min, wc_max]`、RSS 容差与极值角配置说明，同步接入 CLI、`worst_case_corners` JSON、`wasm_api` 与 MCP `kirch_simulate`（10V 分压器 $\pm 5\%$ 精确验证 `4.7500V / 5.2500V` 误差 `< 0.1%`，RC 低通 `-3 dB` 截止频率上下界误差 `< 0.5%`）。
+- **`tp_1mm` 测试点与 ICT 针床测试覆盖率审计 (`src/library.rs`, `src/dfm.rs`, `src/export.rs`, `src/export_3d.rs`, `src/schematic.rs`, `src/main.rs`)**：
+  - 内置第 44 种标准封装 **`tp_1mm`**（`PartKind::TestPoint`，1.0 mm 圆形 ENIG SMD 测试焊盘，无塑料 3D 壳体且质量/物料成本归零）。
+  - 在 `src/dfm.rs` 新增 `IctCoverageReport`（`total_nets`, `covered_nets`, `testpoint_count`, `tht_accessible_nets`, `test_coverage_pct`, `uncovered_nets`），统计通过专用测试点或通孔引脚可触达的 ICT 针床覆盖率并同步输出至 `dfm_summary` JSON、`kirch inspect` 与 `kirch bom`。
+- **验证状态**：**79/79** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **969,120 B (946.4 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

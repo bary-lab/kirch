@@ -426,6 +426,18 @@ fn run() -> Result<(), String> {
                     dfm.process_tier
                 );
                 println!(
+                    "ICT Testability: {}/{} nets ({:.1}%) | TPs={} | Uncovered: {}",
+                    dfm.ict.covered_nets,
+                    dfm.ict.total_nets,
+                    dfm.ict.test_coverage_pct,
+                    dfm.ict.testpoint_count,
+                    if dfm.ict.uncovered_nets.is_empty() {
+                        "none".to_string()
+                    } else {
+                        dfm.ict.uncovered_nets.join(", ")
+                    }
+                );
+                println!(
                     "Source: {} lines, {} bytes (~{} tokens) | Static ERC: {} errors, {} warnings",
                     src.lines().count(),
                     src.len(),
@@ -692,6 +704,26 @@ fn run() -> Result<(), String> {
                         println!("  {}={:<10} | {}{}", ps.target, format_eng(pt.param_value, ""), ops.join(" "), fc_s);
                     }
                 }
+                for wc in &out.sim.worst_case_corners {
+                    println!(
+                        "SPICE Worst-Case Corner ({:.0}..{:.0}°C, ±{:.1}%, {} params, {} solves):",
+                        wc.t_min_c, wc.t_max_c, wc.tol_pct, wc.param_count, wc.solves_count
+                    );
+                    for (ch, st) in &wc.channels {
+                        println!(
+                            "  {ch}: nom={:.4}V | WC=[{:.4}V .. {:.4}V] | RSS=±{:.4}V",
+                            st.nominal, st.wc_min, st.wc_max, st.rss_delta
+                        );
+                    }
+                    if let Some(fc) = &wc.ac_cutoff_hz {
+                        println!(
+                            "  AC -3dB fc: nom={} | WC=[{} .. {}]",
+                            format_eng(fc.nominal, "Hz"),
+                            format_eng(fc.wc_min, "Hz"),
+                            format_eng(fc.wc_max, "Hz")
+                        );
+                    }
+                }
                 for a in &out.sim.assertions {
                     println!(
                         "Assert [{}]: {} (actual={:.4})",
@@ -826,6 +858,18 @@ fn run() -> Result<(), String> {
                             .map(|f| format!(" fc={}", format_eng(f, "Hz")))
                             .unwrap_or_default();
                         println!("  {}={:<10}{}", ps.target, format_eng(pt.param_value, ""), fc_s);
+                    }
+                }
+                for wc in &rep.worst_case_corners {
+                    println!(
+                        "SPICE Worst-Case Corner ({:.0}..{:.0}°C, ±{:.1}%, {} solves):",
+                        wc.t_min_c, wc.t_max_c, wc.tol_pct, wc.solves_count
+                    );
+                    for (ch, st) in &wc.channels {
+                        println!(
+                            "  {ch}: nom={:.4}V | WC=[{:.4}V .. {:.4}V] | RSS=±{:.4}V",
+                            st.nominal, st.wc_min, st.wc_max, st.rss_delta
+                        );
                     }
                 }
             }

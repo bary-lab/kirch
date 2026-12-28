@@ -372,6 +372,27 @@ pub struct SParamResult {
     pub max_vswr: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct CornerChannelStats {
+    pub nominal: f64,
+    pub wc_min: f64,
+    pub wc_max: f64,
+    pub rss_delta: f64,
+    pub min_corner_desc: String,
+    pub max_corner_desc: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorstCaseCornerResult {
+    pub t_min_c: f64,
+    pub t_max_c: f64,
+    pub tol_pct: f64,
+    pub param_count: usize,
+    pub solves_count: usize,
+    pub channels: BTreeMap<String, CornerChannelStats>,
+    pub ac_cutoff_hz: Option<CornerChannelStats>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -384,6 +405,7 @@ pub struct SimReport {
     pub fft: Vec<FftResult>,
     pub param_sweeps: Vec<ParamSweepResult>,
     pub sparams: Vec<SParamResult>,
+    pub worst_case_corners: Vec<WorstCaseCornerResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -727,7 +749,7 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
                     });
                 }
             }
-            PartKind::Connector => {}
+            PartKind::Connector | PartKind::TestPoint => {}
         }
     }
 
@@ -1903,6 +1925,23 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                 )?;
                 report.sparams.push(sp);
             }
+            AnalysisSpec::WorstCaseCorner {
+                t_min_c,
+                t_max_c,
+                tol_override,
+                probes,
+            } => {
+                let wc = run_worst_case_corners(
+                    circuit,
+                    &netlist,
+                    &x_op,
+                    *t_min_c,
+                    *t_max_c,
+                    *tol_override,
+                    probes,
+                )?;
+                report.worst_case_corners.push(wc);
+            }
         }
     }
 
@@ -2192,6 +2231,324 @@ fn run_monte_carlo(
         ac_cutoff_hz,
         assertions_passed,
         assertions_total,
+    })
+}
+
+fn scale_spice_elem(elem: &mut SpiceElem, factor: f64) {
+    match elem {
+        SpiceElem::Resistor { r, .. } => *r = (*r * factor).max(1e-6),
+        SpiceElem::Capacitor { c, .. } => *c = (*c * factor).max(1e-15),
+        SpiceElem::Inductor { l, .. } => *l = (*l * factor).max(1e-12),
+        SpiceElem::Ldo { v_ref, .. } => *v_ref = (*v_ref * factor).max(0.5),
+        _ => {}
+    }
+}
+
+/// Deterministic sensitivity-driven Extreme Value / Worst-Case Corner Analysis in O(K + 2M) solves.
+fn run_worst_case_corners(
+    circuit: &Circuit,
+    base: &SpiceNetlist,
+    x_nom: &[f64],
+    t_min_c: f64,
+    t_max_c: f64,
+    tol_override: Option<f64>,
+    probes: &[String],
+) -> Result<WorstCaseCornerResult, String> {
+    let probe_nets: Vec<String> = if probes.is_empty() {
+        circuit
+            .nets
+            .iter()
+            .filter(|n| !n.is_ground)
+            .take(4)
+            .map(|n| n.name.clone())
+            .collect()
+    } else {
+        probes.to_vec()
+    };
+
+    // Collect all tolerance-bearing component parameters (element index, label, relative tolerance)
+    let mut tol_params: Vec<(usize, String, f64)> = Vec::new();
+    for (idx, elem) in base.elements.iter().enumerate() {
+        let info = match elem {
+            SpiceElem::Resistor { part_idx, .. } => part_idx.and_then(|pi| {
+                circuit.parts.get(pi).map(|p| {
+                    let tol = p.param("tol").or(tol_override).unwrap_or(0.01);
+                    (p.designator.clone(), tol)
+                })
+            }),
+            SpiceElem::Capacitor { part_idx, .. } => part_idx.and_then(|pi| {
+                circuit.parts.get(pi).map(|p| {
+                    let tol = p.param("tol").or(tol_override).unwrap_or(0.05);
+                    (p.designator.clone(), tol)
+                })
+            }),
+            SpiceElem::Inductor { part_idx, .. } => part_idx.and_then(|pi| {
+                circuit.parts.get(pi).map(|p| {
+                    let tol = p.param("tol").or(tol_override).unwrap_or(0.10);
+                    (p.designator.clone(), tol)
+                })
+            }),
+            SpiceElem::Ldo { part_idx, .. } => part_idx.and_then(|pi| {
+                circuit.parts.get(pi).map(|p| {
+                    let tol = p.param("tol").or(tol_override.map(|t| t.min(0.02))).unwrap_or(0.01);
+                    (p.designator.clone(), tol)
+                })
+            }),
+            _ => None,
+        };
+        if let Some((label, tol)) = info
+            && tol > 1e-9
+        {
+            tol_params.push((idx, label, tol));
+        }
+    }
+
+    let first_ac = circuit.sim.analyses.iter().find_map(|a| {
+        if let AnalysisSpec::Ac {
+            f_start,
+            f_stop,
+            points,
+            input_source,
+            output_net,
+        } = a
+        {
+            Some((*f_start, *f_stop, (*points).min(120), input_source.clone(), output_net.clone()))
+        } else {
+            None
+        }
+    });
+
+    let nom_v: Vec<f64> = probe_nets
+        .iter()
+        .map(|p| base.node_id(p).map(|nid| node_v(x_nom, nid)).unwrap_or(0.0))
+        .collect();
+    let nom_ac_fc = if let Some((fs, fe, pts, ref inp, ref outn)) = first_ac {
+        crate::spice_ac::run_ac_analysis(base, x_nom, fs, fe, pts, inp, outn)
+            .ok()
+            .and_then(|a| a.cutoff_3db_hz)
+    } else {
+        None
+    };
+
+    let mut solves_count = 1usize; // Nominal OP already solved
+    let eps = 0.005_f64; // +0.5% local finite-difference perturbation
+
+    // Sensitivity pass: O(K) solves -> partial derivatives dV/dp_k and dfc/dp_k
+    let mut sens_v: Vec<Vec<f64>> = vec![vec![0.0; tol_params.len()]; probe_nets.len()];
+    let mut sens_fc: Vec<f64> = vec![0.0; tol_params.len()];
+
+    for (k, &(elem_idx, _, _)) in tol_params.iter().enumerate() {
+        let mut nl_p = base.clone();
+        scale_spice_elem(&mut nl_p.elements[elem_idx], 1.0 + eps);
+        let (sol_p, _) = solve_dc_point(&nl_p, None, Some(x_nom))?;
+        solves_count += 1;
+        for (pi, pnet) in probe_nets.iter().enumerate() {
+            let vp = nl_p.node_id(pnet).map(|nid| node_v(&sol_p, nid)).unwrap_or(0.0);
+            sens_v[pi][k] = (vp - nom_v[pi]) / eps;
+        }
+        if let (Some(nom_fc), Some((fs, fe, pts, inp, outn))) = (nom_ac_fc, first_ac.as_ref())
+            && let Ok(ac_p) = crate::spice_ac::run_ac_analysis(&nl_p, &sol_p, *fs, *fe, *pts, inp, outn)
+            && let Some(fc_p) = ac_p.cutoff_3db_hz
+        {
+            sens_fc[k] = (fc_p - nom_fc) / eps;
+        }
+    }
+
+    // Temperature extreme sensitivity (2 solves when t_min_c < t_max_c)
+    let has_temp_span = (t_max_c - t_min_c).abs() > 0.1;
+    let mut t_low_v = nom_v.clone();
+    let mut t_high_v = nom_v.clone();
+    let mut t_low_fc = nom_ac_fc;
+    let mut t_high_fc = nom_ac_fc;
+    if has_temp_span {
+        for (tc, out_v, out_fc) in [
+            (t_min_c, &mut t_low_v, &mut t_low_fc),
+            (t_max_c, &mut t_high_v, &mut t_high_fc),
+        ] {
+            let nl_t = netlist_at_temp(base, circuit, tc);
+            let (sol_t, _) = solve_dc_point(&nl_t, None, Some(x_nom))?;
+            solves_count += 1;
+            for (pi, pnet) in probe_nets.iter().enumerate() {
+                out_v[pi] = nl_t.node_id(pnet).map(|nid| node_v(&sol_t, nid)).unwrap_or(0.0);
+            }
+            if let Some((fs, fe, pts, inp, outn)) = first_ac.as_ref() {
+                *out_fc = crate::spice_ac::run_ac_analysis(&nl_t, &sol_t, *fs, *fe, *pts, inp, outn)
+                    .ok()
+                    .and_then(|a| a.cutoff_3db_hz);
+            }
+        }
+    }
+
+    let build_corner_nl = |signs: &[f64], tc: f64| -> (SpiceNetlist, String) {
+        let mut nl = if (tc - 27.0).abs() > 0.1 {
+            netlist_at_temp(base, circuit, tc)
+        } else {
+            base.clone()
+        };
+        let mut tags = Vec::new();
+        for (&(elem_idx, ref label, tol), &sgn) in tol_params.iter().zip(signs.iter()) {
+            if sgn.abs() > 0.5 {
+                let factor = 1.0 + sgn * tol;
+                scale_spice_elem(&mut nl.elements[elem_idx], factor);
+                if tags.len() < 6 {
+                    let sign_ch = if sgn > 0.0 { '+' } else { '-' };
+                    tags.push(format!("{label}:{sign_ch}{:.1}%", tol * 100.0));
+                }
+            }
+        }
+        tags.push(format!("T:{tc:.0}C"));
+        (nl, tags.join(", "))
+    };
+
+    let mut channels = BTreeMap::new();
+    for (pi, pnet) in probe_nets.iter().enumerate() {
+        let nom = nom_v[pi];
+        let mut min_signs = vec![0.0_f64; tol_params.len()];
+        let mut max_signs = vec![0.0_f64; tol_params.len()];
+        let mut rss_sq = 0.0_f64;
+        for (k, &(_, _, tol)) in tol_params.iter().enumerate() {
+            let dv = sens_v[pi][k];
+            rss_sq += (dv * tol).powi(2);
+            if dv.abs() > 1e-9 {
+                min_signs[k] = if dv > 0.0 { -1.0 } else { 1.0 };
+                max_signs[k] = if dv > 0.0 { 1.0 } else { -1.0 };
+            }
+        }
+        let temp_min_c = if has_temp_span {
+            let mut best = (27.0_f64, nom);
+            if t_low_v[pi] < best.1 {
+                best = (t_min_c, t_low_v[pi]);
+            }
+            if t_high_v[pi] < best.1 {
+                best = (t_max_c, t_high_v[pi]);
+            }
+            best.0
+        } else {
+            t_min_c
+        };
+        let temp_max_c = if has_temp_span {
+            let mut best = (27.0_f64, nom);
+            if t_low_v[pi] > best.1 {
+                best = (t_min_c, t_low_v[pi]);
+            }
+            if t_high_v[pi] > best.1 {
+                best = (t_max_c, t_high_v[pi]);
+            }
+            best.0
+        } else {
+            t_max_c
+        };
+        if has_temp_span {
+            let dt_dev = (t_low_v[pi] - nom).abs().max((t_high_v[pi] - nom).abs());
+            rss_sq += dt_dev * dt_dev;
+        }
+
+        let (nl_min, min_desc) = build_corner_nl(&min_signs, temp_min_c);
+        let (sol_min, _) = solve_dc_point(&nl_min, None, Some(x_nom))?;
+        solves_count += 1;
+        let v_min = nl_min.node_id(pnet).map(|nid| node_v(&sol_min, nid)).unwrap_or(nom);
+
+        let (nl_max, max_desc) = build_corner_nl(&max_signs, temp_max_c);
+        let (sol_max, _) = solve_dc_point(&nl_max, None, Some(x_nom))?;
+        solves_count += 1;
+        let v_max = nl_max.node_id(pnet).map(|nid| node_v(&sol_max, nid)).unwrap_or(nom);
+
+        channels.insert(
+            pnet.clone(),
+            CornerChannelStats {
+                nominal: nom,
+                wc_min: v_min.min(v_max).min(nom),
+                wc_max: v_min.max(v_max).max(nom),
+                rss_delta: rss_sq.sqrt(),
+                min_corner_desc: min_desc,
+                max_corner_desc: max_desc,
+            },
+        );
+    }
+
+    let ac_cutoff_hz = if let (Some(nom_fc), Some((fs, fe, pts, inp, outn))) =
+        (nom_ac_fc, first_ac.as_ref())
+    {
+        let mut min_signs = vec![0.0_f64; tol_params.len()];
+        let mut max_signs = vec![0.0_f64; tol_params.len()];
+        let mut rss_sq = 0.0_f64;
+        for (k, &(_, _, tol)) in tol_params.iter().enumerate() {
+            let df = sens_fc[k];
+            rss_sq += (df * tol).powi(2);
+            if df.abs() > 1e-6 {
+                min_signs[k] = if df > 0.0 { -1.0 } else { 1.0 };
+                max_signs[k] = if df > 0.0 { 1.0 } else { -1.0 };
+            }
+        }
+        let tc_min = if has_temp_span {
+            let mut best = (27.0_f64, nom_fc);
+            if let Some(f) = t_low_fc
+                && f < best.1
+            {
+                best = (t_min_c, f);
+            }
+            if let Some(f) = t_high_fc
+                && f < best.1
+            {
+                best = (t_max_c, f);
+            }
+            best.0
+        } else {
+            t_min_c
+        };
+        let tc_max = if has_temp_span {
+            let mut best = (27.0_f64, nom_fc);
+            if let Some(f) = t_low_fc
+                && f > best.1
+            {
+                best = (t_min_c, f);
+            }
+            if let Some(f) = t_high_fc
+                && f > best.1
+            {
+                best = (t_max_c, f);
+            }
+            best.0
+        } else {
+            t_max_c
+        };
+
+        let (nl_min, min_desc) = build_corner_nl(&min_signs, tc_min);
+        let (sol_min, _) = solve_dc_point(&nl_min, None, Some(x_nom))?;
+        solves_count += 1;
+        let fc_min = crate::spice_ac::run_ac_analysis(&nl_min, &sol_min, *fs, *fe, *pts, inp, outn)
+            .ok()
+            .and_then(|a| a.cutoff_3db_hz)
+            .unwrap_or(nom_fc);
+
+        let (nl_max, max_desc) = build_corner_nl(&max_signs, tc_max);
+        let (sol_max, _) = solve_dc_point(&nl_max, None, Some(x_nom))?;
+        solves_count += 1;
+        let fc_max = crate::spice_ac::run_ac_analysis(&nl_max, &sol_max, *fs, *fe, *pts, inp, outn)
+            .ok()
+            .and_then(|a| a.cutoff_3db_hz)
+            .unwrap_or(nom_fc);
+
+        Some(CornerChannelStats {
+            nominal: nom_fc,
+            wc_min: fc_min.min(fc_max).min(nom_fc),
+            wc_max: fc_min.max(fc_max).max(nom_fc),
+            rss_delta: rss_sq.sqrt(),
+            min_corner_desc: min_desc,
+            max_corner_desc: max_desc,
+        })
+    } else {
+        None
+    };
+
+    Ok(WorstCaseCornerResult {
+        t_min_c,
+        t_max_c,
+        tol_pct: tol_override.unwrap_or(0.05) * 100.0,
+        param_count: tol_params.len() + usize::from(has_temp_span),
+        solves_count,
+        channels,
+        ac_cutoff_hz,
     })
 }
 

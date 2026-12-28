@@ -241,6 +241,7 @@ fn component_height_mm(kind: PartKind, footprint: &str) -> f64 {
         PartKind::Crystal => 0.9,
         PartKind::Switch => 2.5,
         PartKind::VSwitch => 1.2,
+        PartKind::TestPoint => 0.0,
         PartKind::Connector => {
             if footprint.contains("USB_C") {
                 3.25
@@ -367,6 +368,9 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
             PartKind::Led => {
                 m_passive.push_box(cx, y_top + pad_h + h_m * 0.22, cz, sx, h_m * 0.44, sz);
                 m_led.push_box(cx, y_top + pad_h + h_m * 0.72, cz, sx * 0.65, h_m * 0.56, sz * 0.75);
+            }
+            PartKind::TestPoint => {
+                // Exposed ENIG pad already emitted in step 3; no 3D plastic housing
             }
             PartKind::Connector => {
                 if part.spec.footprint_name.contains("USB_C") {

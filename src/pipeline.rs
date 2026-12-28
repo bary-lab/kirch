@@ -661,6 +661,41 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let corners_json: Vec<Json> = sim
+        .worst_case_corners
+        .iter()
+        .map(|wc| {
+            let r5 = |v: f64| (v * 1e5).round() / 1e5;
+            let ch_to_j = |c: &crate::spice::CornerChannelStats| {
+                Json::obj(vec![
+                    ("nominal", Json::Number(r5(c.nominal))),
+                    ("wc_min", Json::Number(r5(c.wc_min))),
+                    ("wc_max", Json::Number(r5(c.wc_max))),
+                    ("rss_delta", Json::Number(r5(c.rss_delta))),
+                    ("min_corner", Json::str_val(&c.min_corner_desc)),
+                    ("max_corner", Json::str_val(&c.max_corner_desc)),
+                ])
+            };
+            let chs: Vec<(String, Json)> = wc
+                .channels
+                .iter()
+                .map(|(k, st)| (k.clone(), ch_to_j(st)))
+                .collect();
+            Json::obj(vec![
+                ("t_min_c", Json::Number(wc.t_min_c)),
+                ("t_max_c", Json::Number(wc.t_max_c)),
+                ("tol_pct", Json::Number((wc.tol_pct * 100.0).round() / 100.0)),
+                ("param_count", Json::Number(wc.param_count as f64)),
+                ("solves_count", Json::Number(wc.solves_count as f64)),
+                ("channels", Json::Object(chs)),
+                (
+                    "ac_cutoff_hz",
+                    wc.ac_cutoff_hz.as_ref().map(ch_to_j).unwrap_or(Json::Null),
+                ),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -671,6 +706,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("fft", Json::Array(fft_json)),
         ("param_sweeps", Json::Array(param_sweeps)),
         ("sparams", Json::Array(sparams_json)),
+        ("worst_case_corners", Json::Array(corners_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }

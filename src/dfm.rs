@@ -46,6 +46,16 @@ pub struct PhysicalMassReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct IctCoverageReport {
+    pub total_nets: usize,
+    pub covered_nets: usize,
+    pub testpoint_count: usize,
+    pub tht_accessible_nets: usize,
+    pub test_coverage_pct: f64,
+    pub uncovered_nets: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct DfmSummary {
     pub board_area_cm2: f64,
     pub layers: u8,
@@ -62,6 +72,7 @@ pub struct DfmSummary {
     pub total_drills: usize,
     pub unique_drill_tools: usize,
     pub physical: PhysicalMassReport,
+    pub ict: IctCoverageReport,
     pub bom: Vec<BomLineItem>,
     pub requested_quote: QtyQuote,
     pub price_breaks: Vec<QtyQuote>,
@@ -104,6 +115,7 @@ fn component_mass_g(kind: PartKind, body_w: f64, body_h: f64, pin_count: usize, 
         PartKind::Switch => 0.18,
         PartKind::Sensor => 0.05,
         PartKind::Mcu => (body_w * body_h * 0.006).clamp(0.15, 2.8),
+        PartKind::TestPoint => 0.0,
         PartKind::Connector => {
             if fp.contains("usb_c") {
                 0.85
@@ -202,6 +214,7 @@ fn base_unit_cost_usd(kind: PartKind, footprint: &str) -> f64 {
         PartKind::Switch => 0.12,
         PartKind::Sensor => 1.85,
         PartKind::Mcu => 2.40,
+        PartKind::TestPoint => 0.0,
         PartKind::Connector => {
             if fp.contains("usb_c") { 0.55 } else { 0.30 }
         }
@@ -395,6 +408,7 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
         .collect();
 
     let physical = compute_physical_mass(circuit, board);
+    let ict = compute_ict_coverage(circuit);
 
     DfmSummary {
         board_area_cm2: area_cm2,
@@ -412,9 +426,74 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
         total_drills,
         unique_drill_tools: drill_tools_50um.len(),
         physical,
+        ict,
         bom,
         requested_quote,
         price_breaks,
+    }
+}
+
+fn compute_ict_coverage(circuit: &Circuit) -> IctCoverageReport {
+    let testpoint_count = circuit
+        .parts
+        .iter()
+        .filter(|p| {
+            p.spec.kind == PartKind::TestPoint
+                || p.spec.type_name.to_ascii_lowercase().starts_with("tp_")
+                || p.spec.footprint_name.to_ascii_lowercase().contains("testpoint")
+        })
+        .count();
+
+    let mut total_nets = 0usize;
+    let mut covered_nets = 0usize;
+    let mut tht_accessible_nets = 0usize;
+    let mut uncovered_nets = Vec::new();
+
+    for net in &circuit.nets {
+        if net.pins.is_empty() {
+            continue;
+        }
+        total_nets += 1;
+        let mut has_tp = false;
+        let mut has_tht = false;
+        for pr in &net.pins {
+            if let Some(part) = circuit.parts.get(pr.part_idx) {
+                if part.spec.kind == PartKind::TestPoint
+                    || part.spec.type_name.to_ascii_lowercase().starts_with("tp_")
+                    || part.spec.footprint_name.to_ascii_lowercase().contains("testpoint")
+                {
+                    has_tp = true;
+                }
+                if let Some(pin) = part.spec.pins.get(pr.pin_idx)
+                    && pin.drill.is_some()
+                {
+                    has_tht = true;
+                }
+            }
+        }
+        if has_tht {
+            tht_accessible_nets += 1;
+        }
+        if has_tp || has_tht {
+            covered_nets += 1;
+        } else {
+            uncovered_nets.push(net.name.clone());
+        }
+    }
+
+    let test_coverage_pct = if total_nets == 0 {
+        100.0
+    } else {
+        (covered_nets as f64 / total_nets as f64) * 100.0
+    };
+
+    IctCoverageReport {
+        total_nets,
+        covered_nets,
+        testpoint_count,
+        tht_accessible_nets,
+        test_coverage_pct,
+        uncovered_nets,
     }
 }
 
@@ -481,6 +560,21 @@ pub fn dfm_to_json(dfm: &DfmSummary) -> Json {
                 ("cog_y_mm", Json::Number(r2(dfm.physical.cog_y_mm))),
             ]),
         ),
+        ("test_coverage_pct", Json::Number(r2(dfm.ict.test_coverage_pct))),
+        (
+            "ict",
+            Json::obj(vec![
+                ("total_nets", Json::Number(dfm.ict.total_nets as f64)),
+                ("covered_nets", Json::Number(dfm.ict.covered_nets as f64)),
+                ("testpoint_count", Json::Number(dfm.ict.testpoint_count as f64)),
+                ("tht_accessible_nets", Json::Number(dfm.ict.tht_accessible_nets as f64)),
+                ("test_coverage_pct", Json::Number(r2(dfm.ict.test_coverage_pct))),
+                (
+                    "uncovered_nets",
+                    Json::Array(dfm.ict.uncovered_nets.iter().map(Json::str_val).collect()),
+                ),
+            ]),
+        ),
         ("requested_quote", quote_to_json(&dfm.requested_quote)),
         ("price_breaks", Json::Array(dfm.price_breaks.iter().map(quote_to_json).collect())),
         ("bom", Json::Array(bom_j)),
@@ -521,6 +615,19 @@ pub fn format_bom_table(board_name: &str, dfm: &DfmSummary) -> String {
         dfm.physical.components_mass_g,
         dfm.physical.cog_x_mm,
         dfm.physical.cog_y_mm
+    );
+    let _ = writeln!(
+        s,
+        "ICT Test: {}/{} nets ({:.1}%) | TPs={} | Uncovered: {}",
+        dfm.ict.covered_nets,
+        dfm.ict.total_nets,
+        dfm.ict.test_coverage_pct,
+        dfm.ict.testpoint_count,
+        if dfm.ict.uncovered_nets.is_empty() {
+            "none".to_string()
+        } else {
+            dfm.ict.uncovered_nets.join(", ")
+        }
     );
     let _ = writeln!(
         s,

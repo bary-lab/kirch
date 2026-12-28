@@ -23,6 +23,7 @@ pub enum PartKind {
     Mcu,
     Sensor,
     Connector,
+    TestPoint,
     Crystal,
     Switch,
     VSwitch,
@@ -744,6 +745,31 @@ pub fn lookup_component(raw_type: &str) -> Option<ComponentSpec> {
         "header_1x4" | "conn_1x4" => build_header_1xn("header_1x4", 4),
         "header_1x6" | "conn_1x6" => build_header_1xn("header_1x6", 6),
         "header_2x4" | "conn_2x4" => build_header_2xn("header_2x4", 4),
+        "tp_1mm" | "tp" | "testpoint" | "testpoint_1mm" => ComponentSpec {
+            type_name: "tp_1mm".to_string(),
+            kind: PartKind::TestPoint,
+            footprint_name: "TestPoint_Pad_D1.0mm".to_string(),
+            symbol: SymbolStyle::Connector,
+            body_w: 1.0,
+            body_h: 1.0,
+            courtyard_w: 1.8,
+            courtyard_h: 1.8,
+            rtheta_ja: 100.0,
+            max_power_w: 0.5,
+            pins: vec![pin(
+                "1",
+                "TP",
+                &["P", "PAD", "IN", "SIG"],
+                PinElecType::Passive,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                PadShape::Circle,
+                None,
+                SchSide::Left,
+            )],
+        },
         _ => return None,
     };
     Some(spec)
@@ -1078,6 +1104,7 @@ pub fn all_canonical_types() -> &'static [&'static str] {
         "header_1x4",
         "header_1x6",
         "header_2x4",
+        "tp_1mm",
     ]
 }
 
