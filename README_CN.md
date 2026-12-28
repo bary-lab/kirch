@@ -26,6 +26,7 @@
 
 传统硬件自动化不得不拼装庞大的异构工具链（`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node 胶水脚本`）。**`kirch`** 将全部物理仿真、高速信号完整性、自动布线、光学渲染和 3D/制造导出全部用纯 Rust 标准库从零实现，编译成 **832.8 KB**（`release-lite`）的单一可执行文件，让 AI Agent 在 **255–342 毫秒内**一次性闭环验证电路“能不能通电、开关电源纹波稳不稳、阻抗等长达不达标、板子能不能直接打出来”。
 
+- **参数化层次子电路与工业级 ERC 加固（v2.5.1）**：`subckt` 现支持命名默认参数与 `$param` 实例化覆写（如 `subckt rc_lpf(IN, OUT, GND; r=10k, c=10nF)` / `use S1: rc_lpf(..., r=4.7k, c=4.7nF)`），支持器件值与行内参数替换及精准错误提示；ERC 新增 **`ERC-006`**（短路独立电压源/冲突电源轨输出报错）与 **`ERC-007`**（有源 IC 电源引脚缺失去耦电容告警）；优化 CI 触发避免 `main`+tag 双重排队。
 - **压控开关 `sw` + Buck DC-DC 开关电源仿真 + 波形断点钳位（v2.5.0）**：实现 $C^\infty$ 对数电导 Logistic 平滑压控开关模型（`ron`/`roff`/`vth`/`vhyst`）及 SPICE 级 PWM/Step/PWL 精确断点钳位与电感电流探针 `I(L1)`；内置 `examples/05_buck_dcdc_converter.kirch`（12V→5V 50kHz Buck 变换器），稳态输出电压精准匹配 $D \cdot V_{\text{in}}$（误差 `< 5%`）、CCM 电感电流纹波精准匹配 $\Delta I_L = \frac{(V_{\text{in}}-V_{\text{out}})D}{f_{\text{sw}}L}$。
 - **原生 KiCad `.kicad_sch` 原理图双向导入器（`kirch import-kicad-sch`，v2.5.0）**：复用零依赖 S-Expression 解析器解析 KiCad v7/v8/v9 `.kicad_sch`（含 `lib_symbols`、`symbol`、`wire`、`junction`、`label`/`global_label` 及 `power:*` 电源符号），并查集几何提取完整网表并反译为可直接编译的 `.kirch` DSL，通过 14 器件全板导出→再导入 100% 往返一致验证。
 - **浏览器 WASM 内存公共 API（`src/wasm_api.rs`，v2.5.0）**：提供零文件 I/O、零外部依赖的 `compile_and_simulate_json`、`compile_and_render_svg`、`evaluate_dsl_json` 与 `import_kicad_sch_dsl` 接口，全面通过 `wasm32-unknown-unknown` 零告警编译验证。
@@ -121,7 +122,7 @@ RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown
 RUSTFLAGS="-D warnings" cargo test
 ```
 
-全部 **63 项单元、SPICE 解析物理（含 Buck DC-DC 开关电源 `sw`、`.noise`、Radix-2 FFT `THD`/`SFDR`/`ENOB`、互感变压器 `K` 与 `pwl`）、原生 KiCad `.kicad_sch` 往返与外部 v8 导入、浏览器 `wasm_api` 内存调用、工业拼板 `kirch panel`、层次化 `subckt`、KiCad `.kicad_mod`、HTML5 检查器、纯 Rust PKZIP `--fab-zip`、BGA-16 狗骨扇出 + QFN-32、高速 SI/禁布区/泪滴/3D-GLB、畸形输入零崩溃及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
+全部 **65 项单元、SPICE 解析物理（含 Buck DC-DC 开关电源 `sw`、`.noise`、Radix-2 FFT `THD`/`SFDR`/`ENOB`、互感变压器 `K` 与 `pwl`）、参数化 `subckt`（`$param` 覆写）、工业级 ERC（`ERC-006` 电源冲突 / `ERC-007` 缺失去耦电容）、原生 KiCad `.kicad_sch` 往返与外部 v8 导入、浏览器 `wasm_api` 内存调用、工业拼板 `kirch panel`、KiCad `.kicad_mod`、HTML5 检查器、纯 Rust PKZIP `--fab-zip`、BGA-16 狗骨扇出 + QFN-32、高速 SI/禁布区/泪滴/3D-GLB、畸形输入零崩溃及真实子进程 5 工具 MCP 集成测试** 100% 全绿通过。
 
 ## 许可协议
 

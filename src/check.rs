@@ -1,6 +1,8 @@
 //! Hardware health evaluation engine: ERC, exact Euclidean DRC, SPICE power/thermal audit, and `--autofix` loop.
 
-use crate::circuit::Circuit;
+use std::collections::BTreeMap;
+
+use crate::circuit::{Circuit, SourceKind};
 use crate::library::{PartKind, PinElecType};
 use crate::math::{Point, point_to_segment_dist, segment_to_rect_dist, segment_to_segment_dist};
 use crate::pcb::{CopperLayer, PcbBoard, auto_place_pcb};
@@ -106,16 +108,18 @@ pub fn run_erc(circuit: &Circuit) -> Vec<Diagnostic> {
             .iter()
             .any(|s| s.pos_net.eq_ignore_ascii_case(&net.name) || s.neg_net.eq_ignore_ascii_case(&net.name));
 
-        let mut has_power_out = false;
+        let mut power_out_pins: Vec<String> = Vec::new();
         let mut has_ground = net.is_ground;
         let mut has_driver = has_sim_source;
         let mut input_count = 0usize;
 
         for pr in &net.pins {
-            let et = circuit.parts[pr.part_idx].spec.pins[pr.pin_idx].elec_type;
+            let part = &circuit.parts[pr.part_idx];
+            let pin = &part.spec.pins[pr.pin_idx];
+            let et = pin.elec_type;
             match et {
                 PinElecType::PowerOut => {
-                    has_power_out = true;
+                    power_out_pins.push(format!("{}.{}", part.designator, pin.name));
                     has_driver = true;
                 }
                 PinElecType::Ground => {
@@ -132,13 +136,26 @@ pub fn run_erc(circuit: &Circuit) -> Vec<Diagnostic> {
             }
         }
 
-        if has_power_out && has_ground {
+        if !power_out_pins.is_empty() && has_ground {
             diags.push(Diagnostic {
                 code: "ERC-003".to_string(),
                 severity: Severity::Error,
                 message: format!(
                     "Power-to-ground short detected on net '{}': PowerOut pin shorted to Ground",
                     net.name
+                ),
+            });
+        }
+
+        // Conflicting power rail outputs driving the same net
+        if power_out_pins.len() >= 2 {
+            diags.push(Diagnostic {
+                code: "ERC-006".to_string(),
+                severity: Severity::Error,
+                message: format!(
+                    "Conflicting power outputs shorted on net '{}': {}",
+                    net.name,
+                    power_out_pins.join(", ")
                 ),
             });
         }
@@ -187,6 +204,68 @@ pub fn run_erc(circuit: &Circuit) -> Vec<Diagnostic> {
                     message: format!(
                         "LED {} is wired directly between power rail '{}' and '{}' without a series current-limiting resistor",
                         part.designator, circuit.nets[ia].name, circuit.nets[ik].name
+                    ),
+                });
+            }
+        }
+    }
+
+    // 4. Shorted independent voltage sources across the same net pair (ERC-006)
+    let mut vsrc_pairs: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for src in &circuit.sim.sources {
+        if src.kind != SourceKind::Voltage {
+            continue;
+        }
+        let a = src.pos_net.to_ascii_uppercase();
+        let b = src.neg_net.to_ascii_uppercase();
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        vsrc_pairs.entry(pair).or_default().push(src.name.clone());
+    }
+    for ((n1, n2), names) in vsrc_pairs {
+        if names.len() >= 2 {
+            diags.push(Diagnostic {
+                code: "ERC-006".to_string(),
+                severity: Severity::Error,
+                message: format!(
+                    "Shorted independent voltage sources ({}) driving the same net pair ({}, {})",
+                    names.join(", "),
+                    n1,
+                    n2
+                ),
+            });
+        }
+    }
+
+    // 5. Missing local decoupling capacitor on active IC power pins (ERC-007 Warning)
+    for (p_idx, part) in circuit.parts.iter().enumerate() {
+        if !matches!(
+            part.spec.kind,
+            PartKind::OpAmp | PartKind::Ldo | PartKind::Mcu | PartKind::Sensor | PartKind::Timer555
+        ) {
+            continue;
+        }
+        for (pin_idx, pin) in part.spec.pins.iter().enumerate() {
+            if pin.elec_type != PinElecType::PowerIn {
+                continue;
+            }
+            let Some(net_idx) = circuit.pin_net(p_idx, pin_idx) else {
+                continue;
+            };
+            let net = &circuit.nets[net_idx];
+            if net.is_ground {
+                continue;
+            }
+            let has_decoupling_cap = net
+                .pins
+                .iter()
+                .any(|pr| circuit.parts[pr.part_idx].spec.kind == PartKind::Capacitor);
+            if !has_decoupling_cap {
+                diags.push(Diagnostic {
+                    code: "ERC-007".to_string(),
+                    severity: Severity::Warning,
+                    message: format!(
+                        "Missing decoupling capacitor on active IC {} power pin {}.{} (net '{}')",
+                        part.designator, part.designator, pin.name, net.name
                     ),
                 });
             }
@@ -470,6 +549,68 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
                     message: format!(
                         "Component {} courtyard intrudes into keepout zone '{}'",
                         circuit.parts[pl.part_idx].designator, ko.name
+                    ),
+                });
+            }
+        }
+    }
+
+    // 4. Shorted independent voltage sources across the same net pair (ERC-006)
+    let mut vsrc_pairs: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for src in &circuit.sim.sources {
+        if src.kind != SourceKind::Voltage {
+            continue;
+        }
+        let a = src.pos_net.to_ascii_uppercase();
+        let b = src.neg_net.to_ascii_uppercase();
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        vsrc_pairs.entry(pair).or_default().push(src.name.clone());
+    }
+    for ((n1, n2), names) in vsrc_pairs {
+        if names.len() >= 2 {
+            diags.push(Diagnostic {
+                code: "ERC-006".to_string(),
+                severity: Severity::Error,
+                message: format!(
+                    "Shorted independent voltage sources ({}) driving the same net pair ({}, {})",
+                    names.join(", "),
+                    n1,
+                    n2
+                ),
+            });
+        }
+    }
+
+    // 5. Missing local decoupling capacitor on active IC power pins (ERC-007 Warning)
+    for (p_idx, part) in circuit.parts.iter().enumerate() {
+        if !matches!(
+            part.spec.kind,
+            PartKind::OpAmp | PartKind::Ldo | PartKind::Mcu | PartKind::Sensor | PartKind::Timer555
+        ) {
+            continue;
+        }
+        for (pin_idx, pin) in part.spec.pins.iter().enumerate() {
+            if pin.elec_type != PinElecType::PowerIn {
+                continue;
+            }
+            let Some(net_idx) = circuit.pin_net(p_idx, pin_idx) else {
+                continue;
+            };
+            let net = &circuit.nets[net_idx];
+            if net.is_ground {
+                continue;
+            }
+            let has_decoupling_cap = net
+                .pins
+                .iter()
+                .any(|pr| circuit.parts[pr.part_idx].spec.kind == PartKind::Capacitor);
+            if !has_decoupling_cap {
+                diags.push(Diagnostic {
+                    code: "ERC-007".to_string(),
+                    severity: Severity::Warning,
+                    message: format!(
+                        "Missing decoupling capacitor on active IC {} power pin {}.{} (net '{}')",
+                        part.designator, part.designator, pin.name, net.name
                     ),
                 });
             }

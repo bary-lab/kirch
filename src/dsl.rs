@@ -332,7 +332,7 @@ impl Parser {
                 "couple" => {
                     sim.couplings.push(self.parse_couple_stmt(line, col)?);
                 }
-                "parts" => self.parse_parts(&mut parts, &mut part_index, &mut top_uses, &mut sim.couplings)?,
+                "parts" => self.parse_parts(&mut parts, &mut part_index, &mut top_uses, &mut sim.couplings, None)?,
                 "nets" => self.parse_nets(&mut raw_nets)?,
                 "sim" => self.parse_sim(&mut sim)?,
                 other => {
@@ -350,6 +350,7 @@ impl Parser {
                 &subckts,
                 u,
                 "",
+                None,
                 None,
                 &mut parts,
                 &mut part_index,
@@ -619,15 +620,33 @@ impl Parser {
 
     fn parse_subckt(&mut self, subckts: &mut HashMap<String, SubcktDef>) -> Result<(), String> {
         let (name, line, col) = self.expect_atom()?;
-        let ports = if matches!(self.peek().kind, TokKind::LParen) {
-            self.parse_name_list_parens()?
-        } else {
-            Vec::new()
-        };
+        let mut ports = Vec::new();
+        let mut default_params = BTreeMap::new();
+        if matches!(self.peek().kind, TokKind::LParen) {
+            self.bump();
+            while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
+                if matches!(self.peek_offset(1).kind, TokKind::Eq) {
+                    let (pk, _, _) = self.expect_atom()?;
+                    self.expect_tok(&TokKind::Eq)?;
+                    let (pv, _, _) = self.expect_atom()?;
+                    default_params.insert(pk.to_ascii_lowercase(), pv);
+                } else {
+                    let (port_name, _, _) = self.expect_atom()?;
+                    ports.push(port_name);
+                }
+                if matches!(self.peek().kind, TokKind::Comma | TokKind::Semi) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect_tok(&TokKind::RParen)?;
+        }
         self.expect_tok(&TokKind::LBrace)?;
         self.skip_semis();
 
         let mut parts = Vec::new();
+        let mut part_param_exprs = Vec::new();
         let mut part_index = HashMap::new();
         let mut nets = Vec::new();
         let mut uses = Vec::new();
@@ -637,7 +656,13 @@ impl Parser {
             match kw.to_ascii_lowercase().as_str() {
                 "parts" => {
                     let mut dummy_couplings = Vec::new();
-                    self.parse_parts(&mut parts, &mut part_index, &mut uses, &mut dummy_couplings)?;
+                    self.parse_parts(
+                        &mut parts,
+                        &mut part_index,
+                        &mut uses,
+                        &mut dummy_couplings,
+                        Some(&mut part_param_exprs),
+                    )?;
                 }
                 "nets" => self.parse_nets(&mut nets)?,
                 "use" => uses.push(self.parse_use_stmt(sline, scol)?),
@@ -659,7 +684,9 @@ impl Parser {
             key,
             SubcktDef {
                 ports,
+                default_params,
                 parts,
+                part_param_exprs,
                 nets,
                 uses,
             },
@@ -726,6 +753,7 @@ impl Parser {
         part_index: &mut HashMap<String, usize>,
         uses: &mut Vec<SubcktUse>,
         couplings: &mut Vec<CouplingSpec>,
+        mut part_param_exprs: Option<&mut Vec<BTreeMap<String, String>>>,
     ) -> Result<(), String> {
         self.expect_tok(&TokKind::LBrace)?;
         self.skip_semis();
@@ -777,11 +805,17 @@ impl Parser {
             let mut value_str = spec.type_name.clone();
             let mut numeric_value: Option<f64> = None;
             let mut params = BTreeMap::new();
+            let mut p_exprs = BTreeMap::new();
             let mut fixed_placement: Option<(f64, f64, f64)> = None;
 
             if matches!(self.peek().kind, TokKind::Eq) {
                 self.bump();
-                let (val_tok, _, _) = self.expect_atom()?;
+                let (val_tok, vline, vcol) = self.expect_atom()?;
+                if val_tok.starts_with('$') && part_param_exprs.is_none() {
+                    return Err(format!(
+                        "line {vline}:{vcol}: parameter reference '{val_tok}' is only valid inside a subckt"
+                    ));
+                }
                 if let Ok(v) = parse_eng_value(&val_tok) {
                     numeric_value = Some(v);
                 }
@@ -795,8 +829,24 @@ impl Parser {
                     while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
                         let (pk, _, _) = self.expect_atom()?;
                         self.expect_tok(&TokKind::Eq)?;
-                        let pv = self.expect_eng()?;
-                        params.insert(pk.to_ascii_lowercase(), pv);
+                        let (raw_v, pline, pcol) = self.expect_atom()?;
+                        if raw_v.starts_with('$') {
+                            if part_param_exprs.is_none() {
+                                return Err(format!(
+                                    "line {pline}:{pcol}: parameter reference '{raw_v}' is only valid inside a subckt"
+                                ));
+                            }
+                            p_exprs.insert(pk.to_ascii_lowercase(), raw_v);
+                        } else {
+                            let pv = parse_eng_value(&raw_v)
+                                .map_err(|e| format!("line {pline}:{pcol}: {e}"))?;
+                            if !pv.is_finite() {
+                                return Err(format!(
+                                    "line {pline}:{pcol}: non-finite numeric value '{raw_v}'"
+                                ));
+                            }
+                            params.insert(pk.to_ascii_lowercase(), pv);
+                        }
                         if matches!(self.peek().kind, TokKind::Comma) {
                             self.bump();
                         } else {
@@ -833,6 +883,9 @@ impl Parser {
                 params,
                 fixed_placement,
             });
+            if let Some(ref mut expr_list) = part_param_exprs {
+                expr_list.push(p_exprs);
+            }
             self.skip_semis();
         }
         self.expect_tok(&TokKind::RBrace)?;
@@ -959,7 +1012,7 @@ impl Parser {
             self.expect_tok(&TokKind::Eq)?;
             let (v, _, _) = self.expect_atom()?;
             map.insert(k.to_ascii_lowercase(), v);
-            if matches!(self.peek().kind, TokKind::Comma) {
+            if matches!(self.peek().kind, TokKind::Comma | TokKind::Semi) {
                 self.bump();
             } else {
                 break;
@@ -1560,7 +1613,9 @@ struct RawNet {
 
 struct SubcktDef {
     ports: Vec<String>,
+    default_params: BTreeMap<String, String>,
     parts: Vec<PartInstance>,
+    part_param_exprs: Vec<BTreeMap<String, String>>,
     nets: Vec<RawNet>,
     uses: Vec<SubcktUse>,
 }
@@ -1575,12 +1630,37 @@ struct SubcktUse {
     col: usize,
 }
 
+fn resolve_subckt_param_ref(
+    raw: &str,
+    params: &BTreeMap<String, String>,
+    subckt_name: &str,
+    line: usize,
+    col: usize,
+) -> Result<String, String> {
+    if let Some(pname) = raw.strip_prefix('$') {
+        if pname.is_empty() {
+            return Err(format!(
+                "line {line}:{col}: empty parameter reference '$' in subckt '{subckt_name}'"
+            ));
+        }
+        let key = pname.to_ascii_lowercase();
+        params.get(&key).cloned().ok_or_else(|| {
+            format!(
+                "line {line}:{col}: undefined parameter '${pname}' in subckt '{subckt_name}'"
+            )
+        })
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand_subckt_use(
     subckts: &HashMap<String, SubcktDef>,
     use_stmt: &SubcktUse,
     prefix: &str,
     parent_port_map: Option<&BTreeMap<String, String>>,
+    parent_params: Option<&BTreeMap<String, String>>,
     out_parts: &mut Vec<PartInstance>,
     part_index: &mut HashMap<String, usize>,
     out_nets: &mut Vec<RawNet>,
@@ -1606,21 +1686,81 @@ fn expand_subckt_use(
         format!("{prefix}_{}", use_stmt.inst_name)
     };
 
-    // Resolve port map through parent mapping when nested
+    // Resolve port map & parameter overrides (validating unknown overrides)
     let mut resolved_ports: BTreeMap<String, String> = BTreeMap::new();
+    let mut resolved_params: BTreeMap<String, String> = def.default_params.clone();
+    let empty_params = BTreeMap::new();
+    let p_params = parent_params.unwrap_or(&empty_params);
+
     for (pk, pv) in &use_stmt.port_map {
-        let mapped = if let Some(pm) = parent_port_map {
-            pm.get(&pv.to_ascii_lowercase()).cloned().unwrap_or_else(|| pv.clone())
+        let low = pk.to_ascii_lowercase();
+        let is_port = def.ports.iter().any(|p| p.eq_ignore_ascii_case(&low));
+        if is_port {
+            let mapped = if let Some(pm) = parent_port_map {
+                pm.get(&pv.to_ascii_lowercase()).cloned().unwrap_or_else(|| pv.clone())
+            } else {
+                pv.clone()
+            };
+            resolved_ports.insert(low, mapped);
+        } else if def.default_params.contains_key(&low) {
+            let val = resolve_subckt_param_ref(
+                pv,
+                p_params,
+                &use_stmt.subckt_name,
+                use_stmt.line,
+                use_stmt.col,
+            )?;
+            resolved_params.insert(low, val);
         } else {
-            pv.clone()
-        };
-        resolved_ports.insert(pk.to_ascii_lowercase(), mapped);
+            return Err(format!(
+                "line {}:{}: unknown port or parameter '{}' for subckt '{}'",
+                use_stmt.line, use_stmt.col, pk, use_stmt.subckt_name
+            ));
+        }
     }
 
-    // Emit flat hierarchical parts (`S1_R1`, `S1_C1`, ...)
-    for p in &def.parts {
+    // Emit flat hierarchical parts (`S1_R1`, `S1_C1`, ...) with `$param` substitution
+    for (p_idx, p) in def.parts.iter().enumerate() {
         let mut cloned = p.clone();
         cloned.designator = format!("{inst_prefix}_{}", p.designator);
+
+        if cloned.value_str.starts_with('$') {
+            let sub_val = resolve_subckt_param_ref(
+                &cloned.value_str,
+                &resolved_params,
+                &use_stmt.subckt_name,
+                use_stmt.line,
+                use_stmt.col,
+            )?;
+            cloned.numeric_value = parse_eng_value(&sub_val).ok().filter(|v| v.is_finite());
+            cloned.value_str = sub_val;
+        }
+
+        if let Some(exprs) = def.part_param_exprs.get(p_idx) {
+            for (k, raw_expr) in exprs {
+                let sub_val = resolve_subckt_param_ref(
+                    raw_expr,
+                    &resolved_params,
+                    &use_stmt.subckt_name,
+                    use_stmt.line,
+                    use_stmt.col,
+                )?;
+                let pv = parse_eng_value(&sub_val).map_err(|e| {
+                    format!(
+                        "line {}:{}: parameter '{}' resolved to '{}' for '{}.{}': {e}",
+                        use_stmt.line, use_stmt.col, raw_expr, sub_val, cloned.designator, k
+                    )
+                })?;
+                if !pv.is_finite() {
+                    return Err(format!(
+                        "line {}:{}: non-finite parameter value '{sub_val}' for '{}.{}'",
+                        use_stmt.line, use_stmt.col, cloned.designator, k
+                    ));
+                }
+                cloned.params.insert(k.clone(), pv);
+            }
+        }
+
         if let Some((ox, oy)) = use_stmt.offset {
             if let Some((px, py, rot)) = cloned.fixed_placement {
                 cloned.fixed_placement = Some((px + ox, py + oy, rot));
@@ -1672,6 +1812,7 @@ fn expand_subckt_use(
             child,
             &inst_prefix,
             Some(&resolved_ports),
+            Some(&resolved_params),
             out_parts,
             part_index,
             out_nets,

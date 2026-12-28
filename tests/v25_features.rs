@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::Command;
 
+use kirch::check::{Severity, run_erc};
 use kirch::dsl::parse_kirch;
 use kirch::json::Json;
 use kirch::kicad_sch::{import_kicad_sch_to_dsl, parse_kicad_sch};
@@ -281,4 +282,191 @@ fn test_v25_browser_wasm_public_api_in_memory() {
     // 4. import_kicad_sch_dsl in-memory error handling (never panics on malformed input)
     assert!(import_kicad_sch_dsl("(not_a_sch)").is_err());
     assert!(compile_and_simulate_json("broken dsl {{{").is_err());
+}
+
+#[test]
+fn test_v251_parameterized_subckt_multistage_ac_and_errors() {
+    let dsl = r#"
+        board "Parameterized Subckt Dual LPF" {
+            size: 46mm x 30mm
+            layers: 2
+        }
+        subckt rc_lpf(IN, OUT, GND; r=10k, c=10nF, esr=0.01) {
+            parts {
+                R1: res_0603 = $r
+                C1: cap_0603 = $c (esr=$esr)
+            }
+            nets {
+                IN  { R1.1 }
+                OUT { R1.2, C1.1 }
+                GND { C1.2 }
+            }
+        }
+        parts {
+            use S1: rc_lpf(IN=VIN, OUT=VOUT1, GND=GND)
+            use S2: rc_lpf(IN=VIN, OUT=VOUT2, GND=GND, r=4.7k, c=4.7nF, esr=0.02)
+        }
+        nets {
+            GND {} @pour
+        }
+        sim {
+            supply VIN = ac(1V)
+            ac 10Hz..1MHz pts 160 input(V_VIN) output(VOUT1)
+            ac 10Hz..1MHz pts 160 input(V_VIN) output(VOUT2)
+        }
+    "#;
+    let c = parse_kirch(dsl).expect("parse parameterized subckt");
+    assert_eq!(c.parts.len(), 4);
+    let s1_r1 = c.parts.iter().find(|p| p.designator == "S1_R1").expect("S1_R1");
+    let s2_r1 = c.parts.iter().find(|p| p.designator == "S2_R1").expect("S2_R1");
+    let s2_c1 = c.parts.iter().find(|p| p.designator == "S2_C1").expect("S2_C1");
+    assert!((s1_r1.numeric_value.expect("S1_R1 val") - 10_000.0).abs() < 1e-6);
+    assert!((s2_r1.numeric_value.expect("S2_R1 val") - 4_700.0).abs() < 1e-6);
+    assert!((s2_c1.numeric_value.expect("S2_C1 val") - 4.7e-9).abs() < 1e-15);
+    assert!((s2_c1.param("esr").expect("S2_C1 esr") - 0.02).abs() < 1e-9);
+
+    let sim = run_all_simulations(&c).expect("simulate parameterized subckts");
+    assert_eq!(sim.ac.len(), 2);
+    let fc1_exact = 1.0 / (2.0 * std::f64::consts::PI * 10_000.0 * 10e-9); // 1591.55 Hz
+    let fc2_exact = 1.0 / (2.0 * std::f64::consts::PI * 4_700.0 * 4.7e-9); // 7204.93 Hz
+    let fc1_sim = sim.ac[0].cutoff_3db_hz.expect("fc1");
+    let fc2_sim = sim.ac[1].cutoff_3db_hz.expect("fc2");
+    let err1 = ((fc1_sim - fc1_exact) / fc1_exact).abs();
+    let err2 = ((fc2_sim - fc2_exact) / fc2_exact).abs();
+    assert!(err1 < 0.005, "S1 fc mismatch: sim={fc1_sim:.2}Hz vs exact={fc1_exact:.2}Hz");
+    assert!(err2 < 0.005, "S2 fc mismatch: sim={fc2_sim:.2}Hz vs exact={fc2_exact:.2}Hz");
+
+    // Undefined $param inside subckt produces clean error
+    let bad_undef = r#"
+        subckt bad(IN, OUT; r=10k) {
+            parts { R1: res_0603 = $missing }
+            nets { IN { R1.1 }; OUT { R1.2 } }
+        }
+        parts { use S1: bad(IN=A, OUT=B) }
+    "#;
+    let err_undef = parse_kirch(bad_undef).expect_err("undefined $missing must fail");
+    assert!(err_undef.contains("undefined parameter '$missing'"), "got: {err_undef}");
+
+    // Unknown override name in `use` produces clean error
+    let bad_override = r#"
+        subckt ok_rc(IN, OUT; r=10k) {
+            parts { R1: res_0603 = $r }
+            nets { IN { R1.1 }; OUT { R1.2 } }
+        }
+        parts { use S1: ok_rc(IN=A, OUT=B, bogus=5k) }
+    "#;
+    let err_ov = parse_kirch(bad_override).expect_err("unknown override must fail");
+    assert!(err_ov.contains("unknown port or parameter 'bogus'"), "got: {err_ov}");
+
+    // Top-level `$param` outside subckt produces clean error
+    let bad_top = r#"
+        parts { R1: res_0603 = $r }
+        nets { A { R1.1 }; B { R1.2 } }
+    "#;
+    assert!(parse_kirch(bad_top).is_err());
+}
+
+#[test]
+fn test_v251_erc_006_shorted_supplies_and_erc_007_missing_decoupling() {
+    // 1. ERC-006: Two independent voltage sources shorted across the same net pair (VCC, GND)
+    let shorted_vsrc = r#"
+        parts { R1: res_0603 = 1k }
+        nets {
+            VCC { R1.1 }
+            GND { R1.2 }
+        }
+        sim {
+            vsource V1(VCC, GND) = dc(5V)
+            vsource V2(VCC, GND) = dc(3.3V)
+        }
+    "#;
+    let c1 = parse_kirch(shorted_vsrc).expect("parse shorted vsrc");
+    let erc1 = run_erc(&c1);
+    assert!(
+        erc1.iter().any(|d| d.code == "ERC-006" && d.severity == Severity::Error),
+        "expected ERC-006 error for shorted independent voltage sources, got: {erc1:?}"
+    );
+
+    // 2. ERC-006: Two LDO PowerOut pins shorted on the same net
+    let shorted_rails = r#"
+        parts {
+            U1: ldo_sot223 = AMS1117-3.3
+            U2: ldo_sot223 = AMS1117-5.0
+            C1: cap_0805 = 10uF
+            R1: res_0603 = 1k
+        }
+        nets {
+            VIN  { U1.IN, U2.IN, C1.1 }
+            VOUT { U1.OUT, U2.OUT, R1.1 }
+            GND  { U1.GND, U2.GND, C1.2, R1.2 }
+        }
+        sim { supply VIN = dc(6V) }
+    "#;
+    let c2 = parse_kirch(shorted_rails).expect("parse shorted rails");
+    let erc2 = run_erc(&c2);
+    assert!(
+        erc2.iter().any(|d| d.code == "ERC-006" && d.severity == Severity::Error),
+        "expected ERC-006 error for conflicting PowerOut pins, got: {erc2:?}"
+    );
+
+    // 3. ERC-007 (Warning): Missing decoupling capacitor on active IC power pin
+    let no_decap = r#"
+        parts {
+            U1: ldo_sot223 = AMS1117-3.3
+            U2: i2c_sensor_lga8 = BME280
+            R1: res_0603 = 10k
+        }
+        nets {
+            VIN  { U1.IN }
+            V3V3 { U1.OUT, U2.VDD, R1.1 }
+            SDA  { U2.SDA, R1.2 }
+            GND  { U1.GND, U2.GND }
+        }
+        sim { supply VIN = dc(5V) }
+    "#;
+    let c3 = parse_kirch(no_decap).expect("parse no_decap");
+    let erc3 = run_erc(&c3);
+    assert!(
+        erc3.iter().any(|d| d.code == "ERC-007" && d.severity == Severity::Warning && d.message.contains("U2")),
+        "expected ERC-007 warning on U2.VDD, got: {erc3:?}"
+    );
+
+    // Adding bypass capacitors on VIN and V3V3 clears ERC-007
+    let with_decap = r#"
+        parts {
+            U1: ldo_sot223 = AMS1117-3.3
+            U2: i2c_sensor_lga8 = BME280
+            C1: cap_0603 = 100nF
+            C2: cap_0603 = 100nF
+            R1: res_0603 = 10k
+        }
+        nets {
+            VIN  { U1.IN, C1.1 }
+            V3V3 { U1.OUT, U2.VDD, C2.1, R1.1 }
+            SDA  { U2.SDA, R1.2 }
+            GND  { U1.GND, U2.GND, C1.2, C2.2 }
+        }
+        sim { supply VIN = dc(5V) }
+    "#;
+    let c4 = parse_kirch(with_decap).expect("parse with_decap");
+    let erc4 = run_erc(&c4);
+    assert!(
+        !erc4.iter().any(|d| d.code == "ERC-007"),
+        "expected no ERC-007 after adding decoupling caps, got: {erc4:?}"
+    );
+
+    // 4. All 5 built-in showcase boards must still have 0 ERC errors
+    for path in [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ] {
+        let src = fs::read_to_string(path).expect("read example");
+        let c = parse_kirch(&src).expect("parse example");
+        let erc = run_erc(&c);
+        let err_cnt = erc.iter().filter(|d| d.severity == Severity::Error).count();
+        assert_eq!(err_cnt, 0, "{path} had ERC errors: {erc:?}");
+    }
 }

@@ -237,3 +237,16 @@
 - **浏览器 WASM 内存公共 API (`src/wasm_api.rs`)**：
   - 暴露零文件 I/O、零外部依赖的 `compile_and_simulate_json`、`compile_and_render_svg`、`evaluate_dsl_json` 与 `import_kicad_sch_dsl`，通过 `RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown` 零告警验证。
 - **验证状态**：**63/63** 全部测试 + `clippy --all-targets -- -D warnings` + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **852,768 B (832.8 KB <= 920 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.1` — 参数化子电路 `subckt($param)`、工业级 ERC 加固 (`ERC-006`/`ERC-007`) 与 CI 队列优化
+- **CI 队列优化 (`.github/workflows/ci.yml`)**：
+  - 移除 `ci.yml` 中冗余的 `tags: ["v*"]` 触发器（保留 `branches: [main]` 与 `pull_request`），避免推送 `main` + `v*` 标签时与 `release.yml` 冲突导致 `macos-latest` 重复排队与取消。
+- **参数化层次子电路 (`src/dsl.rs`)**：
+  - 升级 `subckt` 支持命名默认参数（如 `subckt rc_lpf(IN, OUT, GND; r=10k, c=10nF, esr=0.01)`）及 `use` 实例化参数覆写（如 `use S2: rc_lpf(IN=VIN, OUT=VOUT2, GND=GND, r=4.7k, c=4.7nF, esr=0.02)`），支持器件值与行内 `(k=$param)` 参数替换（含嵌套子电路透传），并对未定义 `$param`、未知覆写键名与顶层误用 `$param` 返回精准行列报错。
+- **工业级 ERC 加固 (`src/check.rs`)**：
+  - 新增 **`ERC-006` (Error)**：检测同节点对上的多个独立电压源短路（如两个不同 DC 电源驱动同一 `(VCC, GND)`）以及同一网络上的多个 `PowerOut` 电源输出冲突。
+  - 新增 **`ERC-007` (Warning)**：检测有源 IC（`OpAmp`/`Ldo`/`Mcu`/`Sensor`/`Timer555`）`PowerIn` 引脚所在电源网络是否缺失去耦电容。
+  - 全部 5 个内置真实硬件工程维持 **0 ERC 错误**。
+- **验证状态**：**65/65** 全部测试 + `clippy --all-targets -- -D warnings` + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **852,816 B (832.8 KB <= 920 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
