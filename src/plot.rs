@@ -4,7 +4,9 @@ use std::path::Path;
 
 use crate::canvas::{Canvas, Color, TextAlign};
 use crate::math::format_eng;
-use crate::spice::{AcResult, DcSweepResult, FftResult, NoiseResult, PdnResult, TransientResult};
+use crate::spice::{
+    AcResult, DcSweepResult, FftResult, MonteCarloResult, NoiseResult, PdnResult, TransientResult,
+};
 
 const BG_OUTER: Color = Color::rgb(10, 15, 24);
 const BG_PLOT: Color = Color::rgb(15, 22, 36);
@@ -918,6 +920,93 @@ pub fn render_pdn_png(title: &str, pdn: &PdnResult, path: &Path) -> Result<(), S
 
     c.draw_text("Impedance |Z_PDN| (Ohms, Log)", px + 14.0, py + 12.0, 12.5, 1.4, col, TextAlign::Left);
     c.draw_text("Frequency (Hz, Log Scale)", px + pw * 0.5, py + ph + 38.0, 13.0, 1.4, TEXT_MUTED, TextAlign::Center);
+    c.save_png(path)
+}
+
+/// Render a Monte Carlo distribution histogram PNG (`mc_hist.png`) with LSL/USL spec lines, mean marker, and Cpk/Yield badge.
+pub fn render_mc_hist_png(title: &str, mc: &MonteCarloResult, path: &Path) -> Result<(), String> {
+    let (w, h) = (1280u32, 720u32);
+    let mut c = Canvas::new(w, h, BG_OUTER);
+
+    // Choose primary metric: first yield assertion if present, else first sampled channel
+    let (metric, samples, lsl, usl, mean, yield_pct, cpk) = if let Some(ys) = mc.yields.first() {
+        (ys.metric.clone(), ys.samples.as_slice(), ys.lsl, ys.usl, ys.mean, Some(ys.yield_pct), ys.cpk)
+    } else if let Some((k, vals)) = mc.raw_samples.iter().next() {
+        let m = mc.channels.get(k).map(|s| s.mean).unwrap_or(0.0);
+        (format!("V({k})"), vals.as_slice(), None, None, m, None, None)
+    } else {
+        return c.save_png(path);
+    };
+
+    let unit = if metric.starts_with("fc(") { "Hz" } else { "V" };
+    let badge = match (yield_pct, cpk) {
+        (Some(yp), Some(cp)) => format!("Yield {yp:.1}% | Cpk {cp:.2} | N={}", mc.runs),
+        _ => format!("N={} | tol {:.1}%", mc.runs, mc.tol_pct),
+    };
+    let ok = yield_pct.is_none_or(|y| y >= 99.0) && cpk.is_none_or(|cp| cp >= 1.33);
+    let bcol = if ok { CH_COLORS[2] } else { Color::rgb(248, 81, 73) };
+    draw_plot_header(
+        &mut c,
+        w,
+        "KIRCH MC",
+        Color::rgb(98, 56, 152),
+        &format!("{title}  —  Monte Carlo Distribution {metric}"),
+        Some((&badge, bcol)),
+    );
+
+    let px = 112.0_f32;
+    let py = 86.0_f32;
+    let pw = (w as f32) - px - 42.0;
+    let ph = (h as f32) - py - 86.0;
+    draw_plot_box(&mut c, px, py, pw, ph);
+    if samples.is_empty() {
+        return c.save_png(path);
+    }
+
+    let mut x_min = samples.iter().copied().fold(f64::INFINITY, f64::min);
+    let mut x_max = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if let Some(lo) = lsl { x_min = x_min.min(lo); }
+    if let Some(hi) = usl { x_max = x_max.max(hi); }
+    let (x_lo, x_hi, x_step) = nice_bounds(x_min, x_max, 8);
+
+    let n_bins = 16usize;
+    let mut bins = [0usize; 16];
+    let span = (x_hi - x_lo).max(1e-12);
+    for &v in samples {
+        let idx = (((v - x_lo) / span) * (n_bins as f64)).floor().clamp(0.0, (n_bins - 1) as f64) as usize;
+        bins[idx] += 1;
+    }
+    let max_cnt = bins.iter().copied().max().unwrap_or(1).max(1) as f64;
+    let (_, y_hi, y_step) = nice_bounds(0.0, max_cnt * 1.12, 5);
+
+    draw_lin_x_grid(&mut c, px, py, pw, ph, x_lo, x_hi, x_step, x_lo, unit);
+    draw_lin_y_grid(&mut c, px, py, pw, ph, 0.0, y_hi, y_step, "", false);
+
+    let map_x = |v: f64| -> f32 { px + (((v - x_lo) / span) as f32) * pw };
+    let bar_w = pw / (n_bins as f32);
+    for (bi, &cnt) in bins.iter().enumerate() {
+        if cnt == 0 { continue; }
+        let bx = px + (bi as f32) * bar_w + 2.0;
+        let bh = ((cnt as f64 / y_hi.max(1.0)) as f32) * ph;
+        let bin_mid = x_lo + ((bi as f64 + 0.5) / n_bins as f64) * span;
+        let in_spec = lsl.is_none_or(|lo| bin_mid >= lo) && usl.is_none_or(|hi| bin_mid <= hi);
+        let col = if in_spec { CH_COLORS[1] } else { Color::rgb(248, 81, 73) };
+        c.fill_rect(bx, py + ph - bh, (bar_w - 4.0).max(2.0), bh, col);
+    }
+
+    let red = Color::rgb(248, 81, 73);
+    for (lbl, lim) in [("LSL", lsl), ("USL", usl)] {
+        if let Some(v) = lim {
+            let sx = map_x(v);
+            c.draw_dashed_line(sx, py + 2.0, sx, py + ph - 2.0, 2.0, 8.0, 5.0, red);
+            c.draw_text(lbl, sx, py + 12.0, 11.5, 1.4, red, TextAlign::Center);
+        }
+    }
+    let mx = map_x(mean);
+    c.draw_dashed_line(mx, py + 2.0, mx, py + ph - 2.0, 2.0, 6.0, 4.0, CH_COLORS[0]);
+    c.draw_text(&format!("Mean {}", format_eng(mean, unit)), mx + 6.0, py + 28.0, 11.5, 1.3, CH_COLORS[0], TextAlign::Left);
+    c.draw_text("Sample Count", px + 14.0, py + 12.0, 12.0, 1.4, TEXT_MUTED, TextAlign::Left);
+    c.draw_text(&format!("{metric} ({unit})"), px + pw * 0.5, py + ph + 38.0, 13.0, 1.4, TEXT_MUTED, TextAlign::Center);
     c.save_png(path)
 }
 

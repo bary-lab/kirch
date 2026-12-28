@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::circuit::{
-    AnalysisSpec, BoardSpec, Circuit, ControlledSourceSpec, CouplingSpec, DesignRules, KeepoutZone,
-    LengthMatchGroup, MaskColor, MountingHole, Net, NetClass, PartInstance, PinRef, SimAssertion,
-    SimSpec, SourceKind, SourceSpec, TLineNetAuditSpec, TLineSpec, Waveform,
+    AnalysisSpec, BoardSpec, Circuit, ControlledSourceSpec, CouplingSpec,
+    CurrentControlledSourceSpec, DesignRules, KeepoutZone, LengthMatchGroup, MaskColor,
+    MountingHole, Net, NetClass, PartInstance, PinRef, SimAssertion, SimSpec, SourceKind,
+    SourceSpec, TLineNetAuditSpec, TLineSpec, Waveform,
 };
 use crate::kicad_mod::load_kicad_mod;
 use crate::library::lookup_component;
@@ -1149,6 +1150,17 @@ impl Parser {
     }
 
     #[inline(never)]
+    fn eat_kw(&mut self, kws: &[&str]) -> bool {
+        if let TokKind::Ident(ref s) = self.peek().kind
+            && kws.iter().any(|k| s.eq_ignore_ascii_case(k))
+        {
+            self.bump();
+            return true;
+        }
+        false
+    }
+
+    #[inline(never)]
     fn try_kv_eng(&mut self) -> Result<Option<(String, f64)>, String> {
         if matches!(self.peek_offset(1).kind, TokKind::Eq)
             && let TokKind::Ident(k) = self.peek().kind.clone()
@@ -1315,6 +1327,49 @@ impl Parser {
                         gain,
                     });
                 }
+                "cccs" | "ccvs" => {
+                    // cccs F1 (OUT, GND) ctrl=V1 gain=50  |  ccvs H1 (OUT, GND) ctrl=V1 rm=100
+                    let is_ccvs = kw.eq_ignore_ascii_case("ccvs");
+                    let (name, _, _) = self.expect_atom()?;
+                    let nodes = self.parse_name_list_parens()?;
+                    let (op, on) = match nodes.len() {
+                        1 => (nodes[0].clone(), "GND".to_string()),
+                        2 => (nodes[0].clone(), nodes[1].clone()),
+                        other => {
+                            return Err(format!(
+                                "line {line}:{col}: {kw} '{name}' expects 1 or 2 output nodes, got {other}"
+                            ));
+                        }
+                    };
+                    let mut ctrl_source = String::new();
+                    let mut gain = 1.0_f64;
+                    while matches!(self.peek_offset(1).kind, TokKind::Eq) {
+                        let (k, _, _) = self.expect_atom()?;
+                        self.expect_tok(&TokKind::Eq)?;
+                        match k.to_ascii_lowercase().as_str() {
+                            "ctrl" | "vctrl" | "src" | "sense" => {
+                                ctrl_source = self.expect_atom()?.0;
+                            }
+                            _ => {
+                                gain = self.expect_eng()?;
+                            }
+                        }
+                        if matches!(self.peek().kind, TokKind::Comma) {
+                            self.bump();
+                        }
+                    }
+                    if ctrl_source.is_empty() {
+                        return Err(format!("line {line}:{col}: {kw} '{name}' requires ctrl=<VSource>"));
+                    }
+                    sim.current_controlled_sources.push(CurrentControlledSourceSpec {
+                        name,
+                        is_ccvs,
+                        out_pos: op,
+                        out_neg: on,
+                        ctrl_source,
+                        gain,
+                    });
+                }
                 "tline_net" | "post_route_si" => {
                     let net_name = if matches!(self.peek().kind, TokKind::LParen) {
                         self.parse_first_name_parens()?
@@ -1359,22 +1414,13 @@ impl Parser {
                     let mut step = (stop - start).abs() / 50.0;
                     let mut probes = Vec::new();
                     loop {
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
-                            match next_kw.to_ascii_lowercase().as_str() {
-                                "step" => {
-                                    self.bump();
-                                    step = self.expect_eng()?;
-                                    continue;
-                                }
-                                "probe" => {
-                                    self.bump();
-                                    probes = self.parse_name_list_parens()?;
-                                    continue;
-                                }
-                                _ => {}
-                            }
+                        if self.eat_kw(&["step"]) {
+                            step = self.expect_eng()?;
+                        } else if self.eat_kw(&["probe"]) {
+                            probes = self.parse_name_list_parens()?;
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     sim.analyses.push(AnalysisSpec::DcSweep {
                         source_name: src_name,
@@ -1392,33 +1438,19 @@ impl Parser {
                     let mut input_source = String::new();
                     let mut output_net = String::new();
                     loop {
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
-                            match next_kw.to_ascii_lowercase().as_str() {
-                                "pts" | "points" => {
-                                    self.bump();
-                                    points = self.expect_eng()? as usize;
-                                    continue;
-                                }
-                                "input" | "in" => {
-                                    self.bump();
-                                    let list = self.parse_name_list_parens()?;
-                                    if let Some(s) = list.first() {
-                                        input_source = s.clone();
-                                    }
-                                    continue;
-                                }
-                                "output" | "out" | "probe" => {
-                                    self.bump();
-                                    let list = self.parse_name_list_parens()?;
-                                    if let Some(s) = list.first() {
-                                        output_net = s.clone();
-                                    }
-                                    continue;
-                                }
-                                _ => {}
+                        if self.eat_kw(&["pts", "points"]) {
+                            points = self.expect_eng()? as usize;
+                        } else if self.eat_kw(&["input", "in"]) {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                input_source = s;
                             }
+                        } else if self.eat_kw(&["output", "out", "probe"]) {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                output_net = s;
+                            }
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     if input_source.is_empty()
                         && let Some(first_src) = sim.sources.first()
@@ -1441,27 +1473,15 @@ impl Parser {
                     let mut uic = false;
                     let mut probes = Vec::new();
                     loop {
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
-                            match next_kw.to_ascii_lowercase().as_str() {
-                                "step" => {
-                                    self.bump();
-                                    t_step = self.expect_eng()?;
-                                    continue;
-                                }
-                                "uic" => {
-                                    self.bump();
-                                    uic = true;
-                                    continue;
-                                }
-                                "probe" => {
-                                    self.bump();
-                                    probes = self.parse_name_list_parens()?;
-                                    continue;
-                                }
-                                _ => {}
-                            }
+                        if self.eat_kw(&["step"]) {
+                            t_step = self.expect_eng()?;
+                        } else if self.eat_kw(&["uic"]) {
+                            uic = true;
+                        } else if self.eat_kw(&["probe"]) {
+                            probes = self.parse_name_list_parens()?;
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     sim.analyses.push(AnalysisSpec::Transient {
                         t_start,
@@ -1478,22 +1498,13 @@ impl Parser {
                     let mut step_c = ((t_stop_c - t_start_c).abs() / 5.0).max(5.0);
                     let mut probes = Vec::new();
                     loop {
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
-                            match next_kw.to_ascii_lowercase().as_str() {
-                                "step" => {
-                                    self.bump();
-                                    step_c = self.expect_eng()?.abs().max(0.5);
-                                    continue;
-                                }
-                                "probe" => {
-                                    self.bump();
-                                    probes = self.parse_name_list_parens()?;
-                                    continue;
-                                }
-                                _ => {}
-                            }
+                        if self.eat_kw(&["step"]) {
+                            step_c = self.expect_eng()?.abs().max(0.5);
+                        } else if self.eat_kw(&["probe"]) {
+                            probes = self.parse_name_list_parens()?;
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     sim.analyses.push(AnalysisSpec::TempSweep {
                         t_start_c: t_start_c.clamp(-100.0, 250.0),
@@ -1515,16 +1526,11 @@ impl Parser {
                                 "seed" => seed = v.abs().round() as u64,
                                 _ => {}
                             }
-                            continue;
-                        }
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone()
-                            && next_kw.eq_ignore_ascii_case("probe")
-                        {
-                            self.bump();
+                        } else if self.eat_kw(&["probe"]) {
                             probes = self.parse_name_list_parens()?;
-                            continue;
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     sim.analyses.push(AnalysisSpec::MonteCarlo {
                         runs,
@@ -1601,16 +1607,11 @@ impl Parser {
                                 "peak" | "max_peak" | "peaking" => max_peaking_db = v.clamp(0.0, 40.0),
                                 _ => {}
                             }
-                            continue;
-                        }
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone()
-                            && matches!(next_kw.to_ascii_lowercase().as_str(), "output" | "out" | "probe")
-                        {
-                            self.bump();
+                        } else if self.eat_kw(&["output", "out", "probe"]) {
                             output_net = self.parse_first_name_parens()?;
-                            continue;
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     sim.analyses.push(AnalysisSpec::Stability {
                         min_pm_deg,
@@ -1639,31 +1640,18 @@ impl Parser {
                                 "points" | "pts" => points = (v.round() as usize).clamp(16, 2000),
                                 _ => {}
                             }
-                            continue;
-                        }
-                        if let Some((a, b)) = self.try_range_eng()? {
+                        } else if let Some((a, b)) = self.try_range_eng()? {
                             f_start = a.max(1.0);
                             f_stop = b.max(10.0);
-                            continue;
-                        }
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
-                            match next_kw.to_ascii_lowercase().as_str() {
-                                "rail" | "net" | "probe" | "output" => {
-                                    self.bump();
-                                    if let Some(r) = self.parse_first_name_parens()? {
-                                        rail_net = r;
-                                    }
-                                    continue;
-                                }
-                                "pts" | "points" => {
-                                    self.bump();
-                                    points = (self.expect_eng()?.round() as usize).clamp(16, 2000);
-                                    continue;
-                                }
-                                _ => {}
+                        } else if self.eat_kw(&["rail", "net", "probe", "output"]) {
+                            if let Some(r) = self.parse_first_name_parens()? {
+                                rail_net = r;
                             }
+                        } else if self.eat_kw(&["pts", "points"]) {
+                            points = (self.expect_eng()?.round() as usize).clamp(16, 2000);
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     if rail_net.is_empty() {
                         return Err(format!("line {line}:{col}: pdn analysis requires rail(NET)"));
@@ -1688,32 +1676,19 @@ impl Parser {
                     let mut output_net = String::new();
                     let mut ref_signal_vrms = 1.0_f64;
                     loop {
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
-                            match next_kw.to_ascii_lowercase().as_str() {
-                                "pts" | "points" => {
-                                    self.bump();
-                                    points = self.expect_eng()? as usize;
-                                    continue;
-                                }
-                                "output" | "out" | "probe" => {
-                                    self.bump();
-                                    let list = self.parse_name_list_parens()?;
-                                    if let Some(s) = list.first() {
-                                        output_net = s.clone();
-                                    }
-                                    continue;
-                                }
-                                "ref" | "vref" => {
-                                    self.bump();
-                                    self.expect_tok(&TokKind::LParen)?;
-                                    ref_signal_vrms = self.expect_eng()?.abs().max(1e-6);
-                                    self.expect_tok(&TokKind::RParen)?;
-                                    continue;
-                                }
-                                _ => {}
+                        if self.eat_kw(&["pts", "points"]) {
+                            points = self.expect_eng()? as usize;
+                        } else if self.eat_kw(&["output", "out", "probe"]) {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                output_net = s;
                             }
+                        } else if self.eat_kw(&["ref", "vref"]) {
+                            self.expect_tok(&TokKind::LParen)?;
+                            ref_signal_vrms = self.expect_eng()?.abs().max(1e-6);
+                            self.expect_tok(&TokKind::RParen)?;
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     if output_net.is_empty() {
                         return Err(format!("line {line}:{col}: noise analysis requires output(NET)"));
@@ -1730,22 +1705,13 @@ impl Parser {
                     let mut points = 1024usize;
                     let mut probes = Vec::new();
                     loop {
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
-                            match next_kw.to_ascii_lowercase().as_str() {
-                                "pts" | "points" => {
-                                    self.bump();
-                                    points = self.expect_eng()? as usize;
-                                    continue;
-                                }
-                                "probe" | "output" | "out" => {
-                                    self.bump();
-                                    probes = self.parse_name_list_parens()?;
-                                    continue;
-                                }
-                                _ => {}
-                            }
+                        if self.eat_kw(&["pts", "points"]) {
+                            points = self.expect_eng()? as usize;
+                        } else if self.eat_kw(&["probe", "output", "out"]) {
+                            probes = self.parse_name_list_parens()?;
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     sim.analyses.push(AnalysisSpec::Fft {
                         probes,
@@ -1767,32 +1733,17 @@ impl Parser {
                     let mut log_scale = false;
                     let mut probes = Vec::new();
                     loop {
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
-                            match next_kw.to_ascii_lowercase().as_str() {
-                                "pts" | "points" | "steps" => {
-                                    self.bump();
-                                    points = self.expect_eng()?.round() as usize;
-                                    continue;
-                                }
-                                "log" | "dec" => {
-                                    self.bump();
-                                    log_scale = true;
-                                    continue;
-                                }
-                                "lin" | "linear" => {
-                                    self.bump();
-                                    log_scale = false;
-                                    continue;
-                                }
-                                "probe" | "output" | "out" => {
-                                    self.bump();
-                                    probes = self.parse_name_list_parens()?;
-                                    continue;
-                                }
-                                _ => {}
-                            }
+                        if self.eat_kw(&["pts", "points", "steps"]) {
+                            points = self.expect_eng()?.round() as usize;
+                        } else if self.eat_kw(&["log", "dec"]) {
+                            log_scale = true;
+                        } else if self.eat_kw(&["lin", "linear"]) {
+                            log_scale = false;
+                        } else if self.eat_kw(&["probe", "output", "out"]) {
+                            probes = self.parse_name_list_parens()?;
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     if log_scale && (start <= 0.0 || stop <= 0.0) {
                         return Err(format!(
@@ -1822,33 +1773,19 @@ impl Parser {
                             if matches!(k.as_str(), "z0" | "r0" | "zref") {
                                 z0_ohm = v.max(1.0);
                             }
-                            continue;
-                        }
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
-                            match next_kw.to_ascii_lowercase().as_str() {
-                                "pts" | "points" => {
-                                    self.bump();
-                                    points = self.expect_eng()?.round() as usize;
-                                    continue;
-                                }
-                                "port1" | "p1" | "in" | "input" => {
-                                    self.bump();
-                                    if let Some(s) = self.parse_first_name_parens()? {
-                                        port1_net = s;
-                                    }
-                                    continue;
-                                }
-                                "port2" | "p2" | "out" | "output" => {
-                                    self.bump();
-                                    if let Some(s) = self.parse_first_name_parens()? {
-                                        port2_net = s;
-                                    }
-                                    continue;
-                                }
-                                _ => {}
+                        } else if self.eat_kw(&["pts", "points"]) {
+                            points = self.expect_eng()?.round() as usize;
+                        } else if self.eat_kw(&["port1", "p1", "in", "input"]) {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                port1_net = s;
                             }
+                        } else if self.eat_kw(&["port2", "p2", "out", "output"]) {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                port2_net = s;
+                            }
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     if port1_net.is_empty() || port2_net.is_empty() {
                         return Err(format!(
@@ -1878,26 +1815,15 @@ impl Parser {
                                 "points" | "pts" => points = v.round() as usize,
                                 _ => {}
                             }
-                            continue;
-                        }
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
-                            match next_kw.to_ascii_lowercase().as_str() {
-                                "node" | "net" | "port" | "output" | "input" => {
-                                    self.bump();
-                                    if let Some(s) = self.parse_first_name_parens()? {
-                                        node_net = s;
-                                    }
-                                    continue;
-                                }
-                                "pts" | "points" => {
-                                    self.bump();
-                                    points = self.expect_eng()?.round() as usize;
-                                    continue;
-                                }
-                                _ => {}
+                        } else if self.eat_kw(&["node", "net", "port", "output", "input"]) {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                node_net = s;
                             }
+                        } else if self.eat_kw(&["pts", "points"]) {
+                            points = self.expect_eng()?.round() as usize;
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     if node_net.is_empty() {
                         return Err(format!("line {line}:{col}: {kw} requires node(NET)"));
@@ -1926,33 +1852,19 @@ impl Parser {
                                 "points" | "pts" => points = v.round() as usize,
                                 _ => {}
                             }
-                            continue;
-                        }
-                        if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
-                            match next_kw.to_ascii_lowercase().as_str() {
-                                "supply" | "rail" | "in" | "input" => {
-                                    self.bump();
-                                    if let Some(s) = self.parse_first_name_parens()? {
-                                        supply_net = s;
-                                    }
-                                    continue;
-                                }
-                                "output" | "out" => {
-                                    self.bump();
-                                    if let Some(s) = self.parse_first_name_parens()? {
-                                        output_net = s;
-                                    }
-                                    continue;
-                                }
-                                "pts" | "points" => {
-                                    self.bump();
-                                    points = self.expect_eng()?.round() as usize;
-                                    continue;
-                                }
-                                _ => {}
+                        } else if self.eat_kw(&["supply", "rail", "in", "input"]) {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                supply_net = s;
                             }
+                        } else if self.eat_kw(&["output", "out"]) {
+                            if let Some(s) = self.parse_first_name_parens()? {
+                                output_net = s;
+                            }
+                        } else if self.eat_kw(&["pts", "points"]) {
+                            points = self.expect_eng()?.round() as usize;
+                        } else {
+                            break;
                         }
-                        break;
                     }
                     if supply_net.is_empty() || output_net.is_empty() {
                         return Err(format!("line {line}:{col}: psrr requires supply(VCC) and output(VOUT)"));

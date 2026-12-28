@@ -43,8 +43,8 @@ use crate::json::Json;
 use crate::pcb::{PcbBoard, auto_place_pcb};
 use crate::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
 use crate::plot::{
-    render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_pdn_png,
-    render_transient_png,
+    render_bode_png, render_dc_sweep_png, render_fft_png, render_mc_hist_png, render_noise_png,
+    render_pdn_png, render_transient_png,
 };
 use crate::router::route_pcb;
 use crate::schematic::{SchematicLayout, layout_schematic, render_schematic_png, render_schematic_svg};
@@ -71,6 +71,7 @@ pub struct BuildArtifacts {
     pub noise_pngs: Vec<PathBuf>,
     pub fft_pngs: Vec<PathBuf>,
     pub pdn_pngs: Vec<PathBuf>,
+    pub mc_pngs: Vec<PathBuf>,
     pub pcb_top_png: PathBuf,
     pub pcb_bottom_png: PathBuf,
     pub html_viewer: Option<PathBuf>,
@@ -88,6 +89,63 @@ pub struct BuildOutcome {
     pub eval: EvalReport,
     pub artifacts: BuildArtifacts,
     pub timings: PipelineTimings,
+}
+
+#[derive(Debug, Default)]
+pub struct SimPlotPaths {
+    pub transient_pngs: Vec<PathBuf>,
+    pub bode_pngs: Vec<PathBuf>,
+    pub dc_pngs: Vec<PathBuf>,
+    pub noise_pngs: Vec<PathBuf>,
+    pub fft_pngs: Vec<PathBuf>,
+    pub pdn_pngs: Vec<PathBuf>,
+    pub mc_pngs: Vec<PathBuf>,
+}
+
+/// Render all SPICE simulation plots (Transient, Bode, DC, Noise, FFT, PDN, MC Histogram) into `out_dir`.
+#[inline(never)]
+pub fn render_all_sim_plots(
+    board_name: &str,
+    sim: &SimReport,
+    out_dir: &Path,
+) -> Result<SimPlotPaths, String> {
+    let mut out = SimPlotPaths::default();
+    for (i, tr) in sim.transients.iter().enumerate() {
+        let p = indexed_png_path(out_dir, "waveform_transient", i);
+        render_transient_png(board_name, tr, &p)?;
+        out.transient_pngs.push(p);
+    }
+    for (i, ac) in sim.ac.iter().enumerate() {
+        let p = indexed_png_path(out_dir, "bode_ac", i);
+        render_bode_png(board_name, ac, &p)?;
+        out.bode_pngs.push(p);
+    }
+    for (i, dc) in sim.dc_sweeps.iter().enumerate() {
+        let p = indexed_png_path(out_dir, "dc_sweep", i);
+        render_dc_sweep_png(board_name, dc, &p)?;
+        out.dc_pngs.push(p);
+    }
+    for (i, ns) in sim.noise.iter().enumerate() {
+        let p = indexed_png_path(out_dir, "noise_psd", i);
+        render_noise_png(board_name, ns, &p)?;
+        out.noise_pngs.push(p);
+    }
+    for (i, ff) in sim.fft.iter().enumerate() {
+        let p = indexed_png_path(out_dir, "fft_spectrum", i);
+        render_fft_png(board_name, ff, &p)?;
+        out.fft_pngs.push(p);
+    }
+    for (i, pdn) in sim.pdn.iter().enumerate() {
+        let p = indexed_png_path(out_dir, "pdn_impedance", i);
+        render_pdn_png(board_name, pdn, &p)?;
+        out.pdn_pngs.push(p);
+    }
+    for (i, mc) in sim.monte_carlo.iter().enumerate() {
+        let p = indexed_png_path(out_dir, "mc_hist", i);
+        render_mc_hist_png(board_name, mc, &p)?;
+        out.mc_pngs.push(p);
+    }
+    Ok(out)
 }
 
 #[inline(never)]
@@ -207,48 +265,7 @@ pub fn run_full_build_opts(
     render_schematic_svg(&circuit, &schematic, &schematic_svg)?;
     render_schematic_png(&circuit, &schematic, &schematic_png)?;
 
-    let mut transient_pngs = Vec::new();
-    for (i, tr) in sim.transients.iter().enumerate() {
-        let p = indexed_png_path(out_dir, "waveform_transient", i);
-        render_transient_png(&circuit.board.name, tr, &p)?;
-        transient_pngs.push(p);
-    }
-
-    let mut bode_pngs = Vec::new();
-    for (i, ac) in sim.ac.iter().enumerate() {
-        let p = indexed_png_path(out_dir, "bode_ac", i);
-        render_bode_png(&circuit.board.name, ac, &p)?;
-        bode_pngs.push(p);
-    }
-
-    let mut dc_pngs = Vec::new();
-    for (i, dc) in sim.dc_sweeps.iter().enumerate() {
-        let p = indexed_png_path(out_dir, "dc_sweep", i);
-        render_dc_sweep_png(&circuit.board.name, dc, &p)?;
-        dc_pngs.push(p);
-    }
-
-    let mut noise_pngs = Vec::new();
-    for (i, ns) in sim.noise.iter().enumerate() {
-        let p = indexed_png_path(out_dir, "noise_psd", i);
-        render_noise_png(&circuit.board.name, ns, &p)?;
-        noise_pngs.push(p);
-    }
-
-    let mut fft_pngs = Vec::new();
-    for (i, ff) in sim.fft.iter().enumerate() {
-        let p = indexed_png_path(out_dir, "fft_spectrum", i);
-        render_fft_png(&circuit.board.name, ff, &p)?;
-        fft_pngs.push(p);
-    }
-
-    let mut pdn_pngs = Vec::new();
-    for (i, pdn) in sim.pdn.iter().enumerate() {
-        let p = indexed_png_path(out_dir, "pdn_impedance", i);
-        render_pdn_png(&circuit.board.name, pdn, &p)?;
-        pdn_pngs.push(p);
-    }
-
+    let sim_plots = render_all_sim_plots(&circuit.board.name, &sim, out_dir)?;
     let pcb_top_png = out_dir.join("pcb_top.png");
     let pcb_bottom_png = out_dir.join("pcb_bottom.png");
     render_pcb_png(&circuit, &board, PcbViewSide::Top, &pcb_top_png)?;
@@ -295,12 +312,13 @@ pub fn run_full_build_opts(
         artifacts: BuildArtifacts {
             schematic_svg,
             schematic_png,
-            transient_pngs,
-            bode_pngs,
-            dc_pngs,
-            noise_pngs,
-            fft_pngs,
-            pdn_pngs,
+            transient_pngs: sim_plots.transient_pngs,
+            bode_pngs: sim_plots.bode_pngs,
+            dc_pngs: sim_plots.dc_pngs,
+            noise_pngs: sim_plots.noise_pngs,
+            fft_pngs: sim_plots.fft_pngs,
+            pdn_pngs: sim_plots.pdn_pngs,
+            mc_pngs: sim_plots.mc_pngs,
             pcb_top_png,
             pcb_bottom_png,
             html_viewer,
@@ -629,10 +647,26 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                 .iter()
                 .map(|(k, st)| (k.clone(), mc_stats_to_json(st)))
                 .collect();
+            let yields_j: Vec<Json> = mc
+                .yields
+                .iter()
+                .map(|ys| {
+                    Json::obj(vec![
+                        ("metric", Json::str_val(&ys.metric)),
+                        ("lsl", j_opt_r3(ys.lsl)),
+                        ("usl", j_opt_r3(ys.usl)),
+                        ("mean", j_r4(ys.mean)),
+                        ("std_dev", j_r4(ys.std_dev)),
+                        ("yield_pct", j_r2(ys.yield_pct)),
+                        ("cpk", j_opt_r2(ys.cpk)),
+                    ])
+                })
+                .collect();
             Json::obj(vec![
                 ("runs", Json::Number(mc.runs as f64)),
                 ("seed", Json::Number(mc.seed as f64)),
-                ("tol_pct", Json::Number((mc.tol_pct * 100.0).round() / 100.0)),
+                ("tol_pct", j_r2(mc.tol_pct)),
+                ("overall_yield_pct", j_r2(mc.overall_yield_pct)),
                 ("channels", Json::Object(channels)),
                 (
                     "ac_cutoff_hz",
@@ -641,6 +675,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                         .map(mc_stats_to_json)
                         .unwrap_or(Json::Null),
                 ),
+                ("yields", Json::Array(yields_j)),
                 ("assertions_passed", Json::Number(mc.assertions_passed as f64)),
                 ("assertions_total", Json::Number(mc.assertions_total as f64)),
             ])
@@ -885,6 +920,24 @@ pub fn derating_to_json(der: &DeratingSummary) -> Json {
         ),
         ("worst_stress_pct", j_r2(der.worst_stress_pct)),
         ("items", Json::Array(items)),
+    ])
+}
+
+#[inline(never)]
+pub fn eval_summary_json(circuit: &Circuit, board: &PcbBoard, ev: &EvalReport) -> Json {
+    Json::obj(vec![
+        ("erc_errors", Json::Number(ev.erc_errors() as f64)),
+        ("drc_errors", Json::Number(ev.drc_errors() as f64)),
+        ("total_power_mw", j_r3(ev.total_power_w * 1000.0)),
+        ("autofix_attempts", Json::Number(ev.autofix_attempts as f64)),
+        ("autofix_applied", Json::Array(ev.autofix_applied.iter().map(Json::str_val).collect())),
+        ("erc", Json::Array(ev.erc.iter().map(diag_to_json).collect())),
+        ("drc", Json::Array(ev.drc.iter().map(diag_to_json).collect())),
+        ("thermal", Json::Array(ev.thermal.iter().map(diag_to_json).collect())),
+        ("derating", derating_to_json(&ev.derating)),
+        ("si_diagnostics", Json::Array(ev.si_diags.iter().map(diag_to_json).collect())),
+        ("signal_integrity", si_to_json(&ev.si)),
+        ("dfm_summary", dfm_to_json(&analyze_dfm(circuit, Some(board), 10))),
     ])
 }
 

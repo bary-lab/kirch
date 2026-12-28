@@ -10,8 +10,10 @@ use crate::export::{export_all_manufacturing, generate_bom_csv};
 use crate::json::Json;
 use crate::pcb::auto_place_pcb;
 use crate::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
-use crate::pipeline::{diag_to_json, outcome_to_json, run_full_build_opts, si_to_json, sim_to_json};
-use crate::plot::{render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_transient_png};
+use crate::pipeline::{
+    diag_to_json, eval_summary_json, outcome_to_json, render_all_sim_plots, run_full_build_opts,
+    sim_to_json,
+};
 use crate::router::route_pcb;
 use crate::schematic::{layout_schematic, render_schematic_png, render_schematic_svg};
 use crate::spice::run_all_simulations;
@@ -202,32 +204,18 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
         "kirch_simulate" => {
             let circuit = parse_kirch(&src)?;
             let rep = run_all_simulations(&circuit)?;
-            let mut plots = Vec::new();
-            for (i, tr) in rep.transients.iter().enumerate() {
-                let p = out_dir.join(format!("waveform_transient_{}.png", i + 1));
-                render_transient_png(&circuit.board.name, tr, &p)?;
-                plots.push(Json::str_val(p.display().to_string()));
-            }
-            for (i, ac) in rep.ac.iter().enumerate() {
-                let p = out_dir.join(format!("bode_ac_{}.png", i + 1));
-                render_bode_png(&circuit.board.name, ac, &p)?;
-                plots.push(Json::str_val(p.display().to_string()));
-            }
-            for (i, dc) in rep.dc_sweeps.iter().enumerate() {
-                let p = out_dir.join(format!("dc_sweep_{}.png", i + 1));
-                render_dc_sweep_png(&circuit.board.name, dc, &p)?;
-                plots.push(Json::str_val(p.display().to_string()));
-            }
-            for (i, ns) in rep.noise.iter().enumerate() {
-                let p = out_dir.join(format!("noise_psd_{}.png", i + 1));
-                render_noise_png(&circuit.board.name, ns, &p)?;
-                plots.push(Json::str_val(p.display().to_string()));
-            }
-            for (i, ff) in rep.fft.iter().enumerate() {
-                let p = out_dir.join(format!("fft_spectrum_{}.png", i + 1));
-                render_fft_png(&circuit.board.name, ff, &p)?;
-                plots.push(Json::str_val(p.display().to_string()));
-            }
+            let sp = render_all_sim_plots(&circuit.board.name, &rep, &out_dir)?;
+            let plots: Vec<Json> = sp
+                .transient_pngs
+                .into_iter()
+                .chain(sp.bode_pngs)
+                .chain(sp.dc_pngs)
+                .chain(sp.noise_pngs)
+                .chain(sp.fft_pngs)
+                .chain(sp.pdn_pngs)
+                .chain(sp.mc_pngs)
+                .map(|p| Json::str_val(p.display().to_string()))
+                .collect();
             Ok(Json::obj(vec![
                 ("simulation", sim_to_json(&rep)),
                 ("plots", Json::Array(plots)),
@@ -260,18 +248,7 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
             generate_copper_pours(&circuit, &mut board);
             place_silkscreen_labels(&circuit, &mut board);
             let ev = evaluate_hardware(&circuit, &mut board, autofix);
-            Ok(Json::obj(vec![
-                ("erc_errors", Json::Number(ev.erc_errors() as f64)),
-                ("drc_errors", Json::Number(ev.drc_errors() as f64)),
-                ("total_power_mw", Json::Number((ev.total_power_w * 1000.0 * 1000.0).round() / 1000.0)),
-                ("autofix_attempts", Json::Number(ev.autofix_attempts as f64)),
-                ("autofix_applied", Json::Array(ev.autofix_applied.iter().map(|s| Json::str_val(s.clone())).collect())),
-                ("erc", Json::Array(ev.erc.iter().map(diag_to_json).collect())),
-                ("drc", Json::Array(ev.drc.iter().map(diag_to_json).collect())),
-                ("thermal", Json::Array(ev.thermal.iter().map(diag_to_json).collect())),
-                ("si_diagnostics", Json::Array(ev.si_diags.iter().map(diag_to_json).collect())),
-                ("signal_integrity", si_to_json(&ev.si)),
-            ]))
+            Ok(eval_summary_json(&circuit, &board, &ev))
         }
         "kirch_export" => {
             let autofix = args.and_then(|a| a.get("autofix")).and_then(Json::as_bool).unwrap_or(true);

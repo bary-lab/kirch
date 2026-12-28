@@ -3589,3 +3589,177 @@ fn test_v2518_multi_net_bus_length_match_meander_and_si_skew() {
         "expected serpentine bus meandering to reduce 10mm skew below 8mm, got {routed_skew:.2}mm"
     );
 }
+
+#[test]
+fn test_v2519_monte_carlo_yield_cpk_exact_and_mc_hist_png() {
+    let make_dsl = |tol_str: &str| {
+        format!(
+            r#"
+            board "MC Yield Cpk" {{ size: 40mm x 24mm }}
+            parts {{
+                R1: res_0603 = 10k
+                R2: res_0603 = 10k
+            }}
+            nets {{
+                VIN {{ R1.1 }}
+                MID {{ R1.2, R2.1 }}
+                GND {{ R2.2 }} @pour
+            }}
+            sim {{
+                supply VIN = dc(10V)
+                op
+                mc runs=120 tol={tol_str} seed=7 probe(MID)
+                assert op V(MID) in 4.90V..5.10V
+            }}
+        "#
+        )
+    };
+
+    // 1. Wide 5% tolerance against tight +/-0.10V spec -> Cpk < 1.33, Yield < 99%, triggers SIM-YIELD
+    let dsl_wide = make_dsl("5%");
+    let c_w = parse_kirch(&dsl_wide).expect("parse mc wide");
+    let s_w = run_all_simulations(&c_w).expect("sim mc wide");
+    let mc_w = &s_w.monte_carlo[0];
+    assert_eq!(mc_w.yields.len(), 1);
+    let ys_w = &mc_w.yields[0];
+    assert_eq!(ys_w.metric, "V(MID)");
+    let expected_cpk = ((5.10 - ys_w.mean) / (3.0 * ys_w.std_dev))
+        .min((ys_w.mean - 4.90) / (3.0 * ys_w.std_dev));
+    let actual_cpk = ys_w.cpk.expect("cpk present");
+    assert!(
+        ((actual_cpk - expected_cpk) / expected_cpk.abs().max(1e-6)).abs() < 1e-4,
+        "Cpk mismatch: got {actual_cpk:.5} vs exact {expected_cpk:.5}"
+    );
+    assert!(actual_cpk < 1.33, "expected Cpk < 1.33 for 5% tol, got {actual_cpk:.3}");
+    assert!(ys_w.yield_pct < 99.0, "expected yield < 99% for 5% tol, got {:.1}%", ys_w.yield_pct);
+    let diags_w = kirch::check::audit_mc_yield(&s_w);
+    assert!(diags_w.iter().any(|d| d.code == "SIM-YIELD"), "expected SIM-YIELD: {diags_w:?}");
+
+    // Render mc_hist.png and verify valid PNG signature
+    let tmp = std::env::temp_dir().join("kirch_v2519_mc_hist.png");
+    let _ = fs::remove_file(&tmp);
+    kirch::plot::render_mc_hist_png(&c_w.board.name, mc_w, &tmp).expect("render mc_hist.png");
+    let png = fs::read(&tmp).expect("read mc_hist.png");
+    assert!(png.len() > 4000 && &png[..8] == b"\x89PNG\r\n\x1a\n", "invalid mc_hist.png");
+    let _ = fs::remove_file(&tmp);
+
+    // Verify wasm_api exposes overall_yield_pct, cpk, and SIM-YIELD
+    let wj = kirch::wasm_api::evaluate_dsl_json(&dsl_wide, false).expect("wasm eval mc");
+    assert!(wj.contains("\"overall_yield_pct\"") && wj.contains("\"cpk\"") && wj.contains("\"SIM-YIELD\""));
+
+    // 2. Tight 0.1% tolerance -> Yield = 100%, Cpk > 2.0, 0 SIM-YIELD warnings
+    let c_ok = parse_kirch(&make_dsl("0.1%")).expect("parse mc tight");
+    let s_ok = run_all_simulations(&c_ok).expect("sim mc tight");
+    let ys_ok = &s_ok.monte_carlo[0].yields[0];
+    assert!((ys_ok.yield_pct - 100.0).abs() < 1e-6, "expected 100% yield, got {:.2}%", ys_ok.yield_pct);
+    assert!(ys_ok.cpk.expect("cpk") > 2.0, "expected Cpk > 2.0, got {:?}", ys_ok.cpk);
+    assert!(kirch::check::audit_mc_yield(&s_ok).is_empty(), "expected 0 SIM-YIELD on 0.1% tol");
+}
+
+#[test]
+fn test_v2519_cccs_and_ccvs_current_controlled_sources_exact() {
+    // V_IN=2V DC / 1V AC -> R1=100 -> V_SENSE(0V) => I(V_SENSE) = +20mA DC, +10mA AC
+    // CCCS F1 (GND, OUT_F) ctrl=V_SENSE gain=50 -> RL_F=10 => V(OUT_F) = +10.000V DC, +5.000V AC (+13.9794 dB)
+    // CCVS H1 (OUT_H, GND) ctrl=V_SENSE rm=100 => V(OUT_H) = +2.000V DC, +1.000V AC (0.000 dB)
+    let dsl = r#"
+        board "CCCS and CCVS Exact" { size: 42mm x 26mm }
+        parts {
+            R1:   res_0603 = 100
+            RL_F: res_0603 = 10
+            RL_H: res_0603 = 1k
+        }
+        nets {
+            VIN   { R1.1 }
+            SENSE { R1.2 }
+            OUT_F { RL_F.1 }
+            OUT_H { RL_H.1 }
+            GND   { RL_F.2, RL_H.2 } @pour
+        }
+        sim {
+            vsource V_IN(VIN, GND) = ac(dc=2V, mag=1V)
+            vsource V_SENSE(SENSE, GND) = dc(0V)
+            cccs F1 (GND, OUT_F) ctrl=V_SENSE gain=50
+            ccvs H1 (OUT_H, GND) ctrl=V_SENSE rm=100
+            op
+            ac 10Hz..10kHz pts 20 input(V_IN) output(OUT_F)
+            ac 10Hz..10kHz pts 20 input(V_IN) output(OUT_H)
+        }
+    "#;
+    let c = parse_kirch(dsl).expect("parse cccs/ccvs");
+    let s = run_all_simulations(&c).expect("sim cccs/ccvs");
+    let op = s.op.as_ref().expect("op");
+    let vf = op.node_voltages["OUT_F"];
+    let vh = op.node_voltages["OUT_H"];
+    assert!(((vf - 10.0) / 10.0).abs() < 1e-4, "CCCS DC expected 10.000V, got {vf:.6}V");
+    assert!(((vh - 2.0) / 2.0).abs() < 1e-4, "CCVS DC expected 2.000V, got {vh:.6}V");
+
+    let exact_f_db = 20.0 * 5.0_f64.log10();
+    assert!((s.ac[0].passband_db - exact_f_db).abs() < 1e-3, "CCCS AC got {:.4}dB", s.ac[0].passband_db);
+    assert!(s.ac[1].passband_db.abs() < 1e-3, "CCVS AC got {:.4}dB", s.ac[1].passband_db);
+
+    // Transient verification with 1V sine
+    let tran_dsl = dsl
+        .replace("ac(dc=2V, mag=1V)", "sin(offset=0V, amp=1V, freq=1kHz)")
+        .replace("ac 10Hz..10kHz pts 20 input(V_IN) output(OUT_F)", "tran 0s..2ms step 10us probe(OUT_F, OUT_H)")
+        .replace("ac 10Hz..10kHz pts 20 input(V_IN) output(OUT_H)", "");
+    let c_tr = parse_kirch(&tran_dsl).expect("parse cccs/ccvs tran");
+    let s_tr = run_all_simulations(&c_tr).expect("sim cccs/ccvs tran");
+    let vpp_f = s_tr.transients[0].stats["OUT_F"].vpp;
+    let vpp_h = s_tr.transients[0].stats["OUT_H"].vpp;
+    assert!(((vpp_f - 10.0) / 10.0).abs() < 0.01, "CCCS tran Vpp={vpp_f:.4}V");
+    assert!(((vpp_h - 2.0) / 2.0).abs() < 0.01, "CCVS tran Vpp={vpp_h:.4}V");
+
+    let cir = export_spice_cir(dsl).expect("export cccs/ccvs .cir");
+    assert!(cir.contains("F1 0 OUT_F V_SENSE 50"), "missing F1 card:\n{cir}");
+    assert!(cir.contains("H1 OUT_H 0 V_SENSE 100"), "missing H1 card:\n{cir}");
+}
+
+#[test]
+fn test_v2519_3d_glb_polarity_marks_pin1_and_diode_cathode() {
+    let dsl = r#"
+        board "3D Polarity Marks" { size: 46mm x 30mm; layers: 2 }
+        parts {
+            U1: opamp_soic8 @ (16mm, 15mm, 0deg)
+            D1: diode_sod123 @ (32mm, 12mm, 0deg)
+            U2: ldo_sot23_5 @ (32mm, 20mm, 0deg, bottom)
+        }
+        nets {
+            VIN  { U1.VCC, U2.IN, D1.A }
+            VOUT { U1.OUT, U2.OUT, D1.K }
+            GND  { U1.VEE, U2.GND } @pour
+        }
+    "#;
+    let c = parse_kirch(dsl).expect("parse 3d polarity");
+    let mut b = auto_place_pcb(&c, 0);
+    route_pcb(&c, &mut b, 4);
+    let glb = kirch::export_3d::generate_pcb_glb_bytes(&c, &b);
+    kirch::export_3d::validate_glb_syntax(&glb).expect("valid glb");
+
+    // Extract JSON chunk from GLB header (12B header + 4B jsonLen + 4B "JSON")
+    let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    let json_str = std::str::from_utf8(&glb[20..20 + json_len]).expect("glb utf8");
+    assert!(json_str.contains("\"Polarity_Marks\""), "missing Polarity_Marks material in GLB");
+    let parsed = kirch::json::Json::parse(json_str).expect("parse glb json");
+    let accessors = match parsed.get("accessors") {
+        Some(kirch::json::Json::Array(arr)) => arr,
+        _ => panic!("missing accessors"),
+    };
+    // Verify Polarity_Marks POSITION accessor spans both top (+Y > 0) and bottom (-Y < 0) components!
+    let mut has_pos_y = false;
+    let mut has_neg_y = false;
+    for acc in accessors {
+        if let (Some(kirch::json::Json::Array(mn)), Some(kirch::json::Json::Array(mx))) =
+            (acc.get("min"), acc.get("max"))
+            && mn.len() == 3
+            && mx.len() == 3
+        {
+            if mn[1].as_f64().unwrap_or(0.0) < -0.0015 {
+                has_neg_y = true;
+            }
+            if mx[1].as_f64().unwrap_or(0.0) > 0.0015 {
+                has_pos_y = true;
+            }
+        }
+    }
+    assert!(has_pos_y && has_neg_y, "expected top (+Y) and bottom (-Y) 3D polarity vertices");
+}

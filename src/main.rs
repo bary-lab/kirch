@@ -29,12 +29,8 @@ use kirch::panel::{PanelConfig, export_panel_manufacturing};
 use kirch::pcb::auto_place_pcb;
 use kirch::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
 use kirch::pipeline::{
-    derating_to_json, diag_to_json, outcome_to_json, run_full_build, run_full_build_opts,
-    si_to_json, sim_to_json,
-};
-use kirch::plot::{
-    render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_pdn_png,
-    render_transient_png,
+    diag_to_json, eval_summary_json, outcome_to_json, render_all_sim_plots, run_full_build,
+    run_full_build_opts, sim_to_json,
 };
 use kirch::router::route_pcb;
 use kirch::schematic::layout_schematic;
@@ -331,8 +327,11 @@ fn run() -> Result<(), String> {
                 "{:<30} {:>4} {:>5} {:>7} {:>8} {:>8} {:>8} {:>6} {:>5} {:>4} {:>7}",
                 "PROJECT", "LYR", "PARTS", "SIM_MS", "ROUTE_MS", "REND_MS", "TOTAL_MS", "ROUTE%", "VIAS", "DRC", "GERBER"
             );
+            let read_ok = |p: &std::path::Path| -> Result<String, String> {
+                fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))
+            };
             for f in &files {
-                let src = fs::read_to_string(f).map_err(|e| format!("read {f}: {e}"))?;
+                let src = read_ok(std::path::Path::new(f))?;
                 let stem = PathBuf::from(f)
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -342,20 +341,15 @@ fn run() -> Result<(), String> {
                 let out = run_full_build(&src, &out_dir, true)?;
                 let mut g_ok = 0usize;
                 for gf in &out.artifacts.export.gerber_files {
-                    let txt = fs::read_to_string(gf).map_err(|e| e.to_string())?;
-                    validate_gerber_syntax(&txt)?;
+                    validate_gerber_syntax(&read_ok(gf)?)?;
                     g_ok += 1;
                 }
-                let drl = fs::read_to_string(&out.artifacts.export.drill_file).map_err(|e| e.to_string())?;
-                validate_excellon_syntax(&drl)?;
-                let kpcb = fs::read_to_string(&out.artifacts.export.kicad_pcb).map_err(|e| e.to_string())?;
-                validate_sexpr_balanced(&kpcb)?;
-                let ksch = fs::read_to_string(&out.artifacts.export.kicad_sch).map_err(|e| e.to_string())?;
-                validate_sexpr_balanced(&ksch)?;
+                validate_excellon_syntax(&read_ok(&out.artifacts.export.drill_file)?)?;
+                validate_sexpr_balanced(&read_ok(&out.artifacts.export.kicad_pcb)?)?;
+                validate_sexpr_balanced(&read_ok(&out.artifacts.export.kicad_sch)?)?;
                 let glb = fs::read(&out.artifacts.export.model_3d_glb).map_err(|e| e.to_string())?;
                 validate_glb_syntax(&glb)?;
-                let ipc = fs::read_to_string(&out.artifacts.export.ipc_d356).map_err(|e| e.to_string())?;
-                let _ = validate_ipc_d356_syntax(&ipc)?;
+                let _ = validate_ipc_d356_syntax(&read_ok(&out.artifacts.export.ipc_d356)?)?;
                 println!(
                     "{:<30} {:>3}L {:>5} {:>7.2} {:>8.2} {:>8.2} {:>8.2} {:>5.1}% {:>5} {:>4} {:>2}/{} OK",
                     out.circuit.board.name,
@@ -831,24 +825,7 @@ fn run() -> Result<(), String> {
             let circuit = load_circuit(&opts.file, None)?;
             let rep = run_all_simulations(&circuit)?;
             fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir: {e}"))?;
-            for (i, tr) in rep.transients.iter().enumerate() {
-                render_transient_png(&circuit.board.name, tr, &indexed_path(&opts.out_dir, "waveform_transient", "png", i))?;
-            }
-            for (i, ac) in rep.ac.iter().enumerate() {
-                render_bode_png(&circuit.board.name, ac, &indexed_path(&opts.out_dir, "bode_ac", "png", i))?;
-            }
-            for (i, dc) in rep.dc_sweeps.iter().enumerate() {
-                render_dc_sweep_png(&circuit.board.name, dc, &indexed_path(&opts.out_dir, "dc_sweep", "png", i))?;
-            }
-            for (i, ns) in rep.noise.iter().enumerate() {
-                render_noise_png(&circuit.board.name, ns, &indexed_path(&opts.out_dir, "noise_psd", "png", i))?;
-            }
-            for (i, ff) in rep.fft.iter().enumerate() {
-                render_fft_png(&circuit.board.name, ff, &indexed_path(&opts.out_dir, "fft_spectrum", "png", i))?;
-            }
-            for (i, pdn) in rep.pdn.iter().enumerate() {
-                render_pdn_png(&circuit.board.name, pdn, &indexed_path(&opts.out_dir, "pdn_impedance", "png", i))?;
-            }
+            let _ = render_all_sim_plots(&circuit.board.name, &rep, &opts.out_dir)?;
             for (i, sp) in rep.sparams.iter().enumerate() {
                 let p = indexed_path(&opts.out_dir, "sparams", "s2p", i);
                 fs::write(&p, generate_touchstone_s2p(&circuit.board.name, sp))
@@ -905,6 +882,7 @@ fn run() -> Result<(), String> {
                     kirch::circuit::AnalysisSpec::Ac { .. }
                         | kirch::circuit::AnalysisSpec::Pdn { .. }
                         | kirch::circuit::AnalysisSpec::Psrr { .. }
+                        | kirch::circuit::AnalysisSpec::MonteCarlo { .. }
                 )
             }) && let Ok(sim_r) = run_all_simulations(&circuit)
             {
@@ -916,19 +894,7 @@ fn run() -> Result<(), String> {
                 ev.autofix_applied.extend(ampacity_notes);
             }
             if opts.json {
-                let j = Json::obj(vec![
-                    ("erc_errors", Json::Number(ev.erc_errors() as f64)),
-                    ("drc_errors", Json::Number(ev.drc_errors() as f64)),
-                    ("total_power_mw", Json::Number(ev.total_power_w * 1000.0)),
-                    ("erc", Json::Array(ev.erc.iter().map(diag_to_json).collect())),
-                    ("drc", Json::Array(ev.drc.iter().map(diag_to_json).collect())),
-                    ("thermal", Json::Array(ev.thermal.iter().map(diag_to_json).collect())),
-                    ("derating", derating_to_json(&ev.derating)),
-                    ("si_diagnostics", Json::Array(ev.si_diags.iter().map(diag_to_json).collect())),
-                    ("signal_integrity", si_to_json(&ev.si)),
-                    ("dfm_summary", dfm_to_json(&analyze_dfm(&circuit, Some(&board), 10))),
-                ]);
-                println!("{}", j.to_pretty_string());
+                println!("{}", eval_summary_json(&circuit, &board, &ev).to_pretty_string());
             } else {
                 println!(
                     "Eval ({}): ERC errors={} | DRC errors={} | Power={:.2}mW | Z0(ms)={:.1}Ω | Autofix passes={}",

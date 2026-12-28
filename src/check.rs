@@ -1507,6 +1507,25 @@ pub fn audit_pdn_impedance(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
             ));
         }
     }
+    diags.extend(audit_mc_yield(sim));
+    diags
+}
+
+/// Audit Monte Carlo manufacturing yield and Six-Sigma process capability (`SIM-YIELD` when Yield < 99% or Cpk < 1.33).
+pub fn audit_mc_yield(sim: &crate::spice::SimReport) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    for mc in &sim.monte_carlo {
+        for ys in &mc.yields {
+            let low_cpk = ys.cpk.is_some_and(|c| c < 1.33);
+            if ys.yield_pct < 99.0 || low_cpk {
+                let cpk_s = ys.cpk.map(|c| format!("{c:.2}")).unwrap_or_else(|| "N/A".to_string());
+                push_diag(&mut diags, "SIM-YIELD", Severity::Warning, format!(
+                    "Monte Carlo yield/Cpk below Six-Sigma target on '{}': yield={:.1}% (<99%) or Cpk={cpk_s} (<1.33), mean={:.4}, sigma={:.4}",
+                    ys.metric, ys.yield_pct, ys.mean, ys.std_dev
+                ));
+            }
+        }
+    }
     diags
 }
 

@@ -185,6 +185,30 @@ impl ComponentSpec {
 }
 
 #[inline(never)]
+fn parse_elec(el: &str) -> PinElecType {
+    match el {
+        "I" => PinElecType::Input,
+        "O" => PinElecType::Output,
+        "B" => PinElecType::BiDir,
+        "Pi" => PinElecType::PowerIn,
+        "Po" => PinElecType::PowerOut,
+        "G" => PinElecType::Ground,
+        "N" => PinElecType::NoConnect,
+        _ => PinElecType::Passive,
+    }
+}
+
+#[inline(never)]
+fn parse_side(sd: &str) -> SchSide {
+    match sd {
+        "L" => SchSide::Left,
+        "R" => SchSide::Right,
+        "T" => SchSide::Top,
+        _ => SchSide::Bottom,
+    }
+}
+
+#[inline(never)]
 fn build_spec(
     type_name: &str,
     kind: PartKind,
@@ -202,42 +226,18 @@ fn build_spec(
         ) else {
             continue;
         };
-        let elec = match el {
-            "I" => PinElecType::Input,
-            "O" => PinElecType::Output,
-            "B" => PinElecType::BiDir,
-            "Pi" => PinElecType::PowerIn,
-            "Po" => PinElecType::PowerOut,
-            "G" => PinElecType::Ground,
-            "N" => PinElecType::NoConnect,
-            _ => PinElecType::Passive,
-        };
         let shape = match sh {
             "C" => PadShape::Circle,
             "S" => PadShape::Rect,
             "O" => PadShape::Oval,
             _ => PadShape::RoundRect,
         };
-        let side = match sd {
-            "L" => SchSide::Left,
-            "R" => SchSide::Right,
-            "T" => SchSide::Top,
-            _ => SchSide::Bottom,
-        };
         let pf = |s: &str| s.parse::<f64>().unwrap_or(0.0);
         let d = pf(ds);
         pins.push(pin(
-            num,
-            name,
-            aliases,
-            elec,
-            pf(xs),
-            pf(ys),
-            pf(ws),
-            pf(hs),
-            shape,
-            (d > 0.0).then_some(d),
-            side,
+            num, name, aliases, parse_elec(el),
+            pf(xs), pf(ys), pf(ws), pf(hs), shape,
+            (d > 0.0).then_some(d), parse_side(sd),
         ));
     }
     ComponentSpec {
@@ -515,87 +515,21 @@ pub fn lookup_component(raw_type: &str) -> Option<ComponentSpec> {
 
         // ---- MCU Modules: RP2040 / ESP32 / STM32 ----
         "rp2040_mod" | "rp2040" => build_mcu_module(
-            "rp2040_mod",
-            "RP2040_Stamp_16Pin_P2.54mm",
-            14.0,
-            21.0,
-            2.54,
-            &[
-                ("1", "VDD", "VCC 3V3 V3V3", PinElecType::PowerIn, SchSide::Top),
-                ("2", "GND", "VSS", PinElecType::Ground, SchSide::Bottom),
-                ("3", "XIN", "OSC_IN", PinElecType::Input, SchSide::Left),
-                ("4", "XOUT", "OSC_OUT", PinElecType::Output, SchSide::Left),
-                ("5", "RUN", "RST RESET", PinElecType::Input, SchSide::Left),
-                ("6", "BOOT", "BOOTSEL", PinElecType::Input, SchSide::Left),
-                ("7", "USB_DP", "DP D+", PinElecType::BiDir, SchSide::Left),
-                ("8", "USB_DN", "DN D-", PinElecType::BiDir, SchSide::Left),
-            ],
-            &[
-                ("9", "SDA", "GP4 I2C_SDA", PinElecType::BiDir, SchSide::Right),
-                ("10", "SCL", "GP5 I2C_SCL", PinElecType::BiDir, SchSide::Right),
-                ("11", "LED_IO", "GP25 STAT", PinElecType::Output, SchSide::Right),
-                ("12", "TX", "GP0 UART_TX", PinElecType::Output, SchSide::Right),
-                ("13", "RX", "GP1 UART_RX", PinElecType::Input, SchSide::Right),
-                ("14", "GPIO2", "GP2", PinElecType::BiDir, SchSide::Right),
-                ("15", "GPIO3", "GP3", PinElecType::BiDir, SchSide::Right),
-                ("16", "ADC0", "GP26", PinElecType::Input, SchSide::Right),
-            ],
+            "rp2040_mod", "RP2040_Stamp_16Pin_P2.54mm", 14.0, 21.0, 2.54,
+            "1|VDD|VCC 3V3 V3V3|Pi|T\n2|GND|VSS|G|B\n3|XIN|OSC_IN|I|L\n4|XOUT|OSC_OUT|O|L\n5|RUN|RST RESET|I|L\n6|BOOT|BOOTSEL|I|L\n7|USB_DP|DP D+|B|L\n8|USB_DN|DN D-|B|L",
+            "9|SDA|GP4 I2C_SDA|B|R\n10|SCL|GP5 I2C_SCL|B|R\n11|LED_IO|GP25 STAT|O|R\n12|TX|GP0 UART_TX|O|R\n13|RX|GP1 UART_RX|I|R\n14|GPIO2|GP2|B|R\n15|GPIO3|GP3|B|R\n16|ADC0|GP26|I|R",
         ),
         "esp32_mod" | "esp32" => build_mcu_module(
-            "esp32_mod",
-            "ESP32_C3_Module_16Pin_P2.0mm",
-            14.0,
-            18.0,
-            2.0,
-            &[
-                ("1", "VDD", "VCC 3V3 V3V3", PinElecType::PowerIn, SchSide::Top),
-                ("2", "GND", "VSS", PinElecType::Ground, SchSide::Bottom),
-                ("3", "EN", "RST RESET", PinElecType::Input, SchSide::Left),
-                ("4", "BOOT", "IO9", PinElecType::Input, SchSide::Left),
-                ("5", "USB_DP", "IO19 DP", PinElecType::BiDir, SchSide::Left),
-                ("6", "USB_DN", "IO18 DN", PinElecType::BiDir, SchSide::Left),
-                ("7", "IO0", "ADC0", PinElecType::BiDir, SchSide::Left),
-                ("8", "IO1", "ADC1", PinElecType::BiDir, SchSide::Left),
-            ],
-            &[
-                ("9", "SDA", "IO4", PinElecType::BiDir, SchSide::Right),
-                ("10", "SCL", "IO5", PinElecType::BiDir, SchSide::Right),
-                ("11", "LED_IO", "IO8 STAT", PinElecType::Output, SchSide::Right),
-                ("12", "TX", "IO21", PinElecType::Output, SchSide::Right),
-                ("13", "RX", "IO20", PinElecType::Input, SchSide::Right),
-                ("14", "IO6", "SCLK", PinElecType::BiDir, SchSide::Right),
-                ("15", "IO7", "MOSI", PinElecType::BiDir, SchSide::Right),
-                ("16", "IO10", "CS", PinElecType::BiDir, SchSide::Right),
-            ],
+            "esp32_mod", "ESP32_C3_Module_16Pin_P2.0mm", 14.0, 18.0, 2.0,
+            "1|VDD|VCC 3V3 V3V3|Pi|T\n2|GND|VSS|G|B\n3|EN|RST RESET|I|L\n4|BOOT|IO9|I|L\n5|USB_DP|IO19 DP|B|L\n6|USB_DN|IO18 DN|B|L\n7|IO0|ADC0|B|L\n8|IO1|ADC1|B|L",
+            "9|SDA|IO4|B|R\n10|SCL|IO5|B|R\n11|LED_IO|IO8 STAT|O|R\n12|TX|IO21|O|R\n13|RX|IO20|I|R\n14|IO6|SCLK|B|R\n15|IO7|MOSI|B|R\n16|IO10|CS|B|R",
         ),
         "bga_16" | "bga16" | "bga_4x4" => build_bga_16(),
         "qfn_32" | "qfn32" => build_qfn_32(),
         "stm32_lqfp32" | "stm32" => build_mcu_module(
-            "stm32_lqfp32",
-            "STM32_Module_16Pin_P2.0mm",
-            12.0,
-            18.0,
-            2.0,
-            &[
-                ("1", "VDD", "VCC 3V3", PinElecType::PowerIn, SchSide::Top),
-                ("2", "GND", "VSS", PinElecType::Ground, SchSide::Bottom),
-                ("3", "NRST", "RST", PinElecType::Input, SchSide::Left),
-                ("4", "BOOT0", "BOOT", PinElecType::Input, SchSide::Left),
-                ("5", "OSC_IN", "XIN", PinElecType::Input, SchSide::Left),
-                ("6", "OSC_OUT", "XOUT", PinElecType::Output, SchSide::Left),
-                ("7", "SWDIO", "", PinElecType::BiDir, SchSide::Left),
-                ("8", "SWCLK", "", PinElecType::Input, SchSide::Left),
-            ],
-            &[
-                ("9", "SDA", "PB7", PinElecType::BiDir, SchSide::Right),
-                ("10", "SCL", "PB6", PinElecType::BiDir, SchSide::Right),
-                ("11", "LED_IO", "PA5", PinElecType::Output, SchSide::Right),
-                ("12", "TX", "PA9", PinElecType::Output, SchSide::Right),
-                ("13", "RX", "PA10", PinElecType::Input, SchSide::Right),
-                ("14", "PA0", "ADC0", PinElecType::BiDir, SchSide::Right),
-                ("15", "PA1", "ADC1", PinElecType::BiDir, SchSide::Right),
-                ("16", "PA2", "ADC2", PinElecType::BiDir, SchSide::Right),
-            ],
+            "stm32_lqfp32", "STM32_Module_16Pin_P2.0mm", 12.0, 18.0, 2.0,
+            "1|VDD|VCC 3V3|Pi|T\n2|GND|VSS|G|B\n3|NRST|RST|I|L\n4|BOOT0|BOOT|I|L\n5|OSC_IN|XIN|I|L\n6|OSC_OUT|XOUT|O|L\n7|SWDIO||B|L\n8|SWCLK||I|L",
+            "9|SDA|PB7|B|R\n10|SCL|PB6|B|R\n11|LED_IO|PA5|O|R\n12|TX|PA9|O|R\n13|RX|PA10|I|R\n14|PA0|ADC0|B|R\n15|PA1|ADC1|B|R\n16|PA2|ADC2|B|R",
         ),
 
         // ---- Connectors ----
@@ -624,52 +558,33 @@ pub fn lookup_component(raw_type: &str) -> Option<ComponentSpec> {
     Some(spec)
 }
 
-#[allow(clippy::type_complexity)]
+#[inline(never)]
 fn build_mcu_module(
     type_name: &str,
     footprint_name: &str,
     body_w: f64,
     body_h: f64,
     pitch: f64,
-    left_pins: &[(&str, &str, &str, PinElecType, SchSide)],
-    right_pins: &[(&str, &str, &str, PinElecType, SchSide)],
+    left_tbl: &str,
+    right_tbl: &str,
 ) -> ComponentSpec {
     let mut pins = Vec::new();
     let pad_x = body_w * 0.5;
     let pw = 1.8;
     let ph = (pitch * 0.52).min(1.25);
 
-    let y0_l = -((left_pins.len() as f64 - 1.0) * pitch * 0.5);
-    for (i, &(num, name, aliases, et, side)) in left_pins.iter().enumerate() {
-        pins.push(pin(
-            num,
-            name,
-            aliases,
-            et,
-            -pad_x,
-            y0_l + (i as f64) * pitch,
-            pw,
-            ph,
-            PadShape::RoundRect,
-            None,
-            side,
-        ));
-    }
-    let y0_r = -((right_pins.len() as f64 - 1.0) * pitch * 0.5);
-    for (i, &(num, name, aliases, et, side)) in right_pins.iter().enumerate() {
-        pins.push(pin(
-            num,
-            name,
-            aliases,
-            et,
-            pad_x,
-            y0_r + (i as f64) * pitch,
-            pw,
-            ph,
-            PadShape::RoundRect,
-            None,
-            side,
-        ));
+    for (x_pos, tbl) in [(-pad_x, left_tbl), (pad_x, right_tbl)] {
+        let lines: Vec<&str> = tbl.lines().collect();
+        let y0 = -((lines.len() as f64 - 1.0) * pitch * 0.5);
+        for (i, line) in lines.into_iter().enumerate() {
+            let mut it = line.trim().split('|');
+            let (Some(num), Some(name), Some(aliases), Some(el), Some(sd)) =
+                (it.next(), it.next(), it.next(), it.next(), it.next())
+            else {
+                continue;
+            };
+            pins.push(pin(num, name, aliases, parse_elec(el), x_pos, y0 + (i as f64) * pitch, pw, ph, PadShape::RoundRect, None, parse_side(sd)));
+        }
     }
 
     ComponentSpec {

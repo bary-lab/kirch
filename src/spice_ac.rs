@@ -65,6 +65,7 @@ fn c_stamp_vccs(
 }
 
 /// Assemble linearized small-signal MNA matrix `Y(j*omega)` and optional AC excitation RHS `b`.
+#[inline(never)]
 fn assemble_ac_system(
     netlist: &SpiceNetlist,
     x_op: &[f64],
@@ -284,6 +285,25 @@ fn assemble_ac_system(
             SpiceElem::Vccs { n_op, n_on, n_cp, n_cn, gm, .. } => {
                 c_stamp_vccs(&mut a, dim, *n_op, *n_on, *n_cp, *n_cn, Complex64::new(*gm, 0.0));
             }
+            SpiceElem::Cccs { n_op, n_on, ctrl_branch, gain, .. } => {
+                let c_col = netlist.num_nodes + *ctrl_branch;
+                let g = Complex64::new(*gain, 0.0);
+                if *n_op > 0 { a[(*n_op - 1) * dim + c_col] += g; }
+                if *n_on > 0 { a[(*n_on - 1) * dim + c_col] -= g; }
+            }
+            SpiceElem::Ccvs { n_op, n_on, ctrl_branch, rm, branch, .. } => {
+                let row = netlist.num_nodes + *branch;
+                let c_col = netlist.num_nodes + *ctrl_branch;
+                if *n_op > 0 {
+                    a[(*n_op - 1) * dim + row] += Complex64::ONE;
+                    a[row * dim + (*n_op - 1)] += Complex64::ONE;
+                }
+                if *n_on > 0 {
+                    a[(*n_on - 1) * dim + row] -= Complex64::ONE;
+                    a[row * dim + (*n_on - 1)] -= Complex64::ONE;
+                }
+                a[row * dim + c_col] -= Complex64::new(*rm, 0.0);
+            }
         }
     }
 
@@ -363,6 +383,7 @@ pub fn compute_bode_stability(
 }
 
 /// Run logarithmic AC frequency sweep linearized around the DC operating point `x_op`.
+#[inline(never)]
 pub(crate) fn run_ac_analysis(
     netlist: &SpiceNetlist,
     x_op: &[f64],
@@ -462,6 +483,7 @@ pub(crate) fn run_ac_analysis(
 /// SPICE small-signal `.noise` spectral density analysis via adjoint MNA (`Y(jω)^T z = e_out`).
 /// Propagates Johnson-Nyquist resistor thermal noise (`4kTR`), diode/BJT shot noise (`2qI`),
 /// MOSFET channel thermal noise (`8/3 kT gm`), and OpAmp input-referred voltage/current + 1/f noise.
+#[inline(never)]
 pub(crate) fn run_noise_analysis(
     netlist: &SpiceNetlist,
     x_op: &[f64],
@@ -634,6 +656,7 @@ pub(crate) fn run_noise_analysis(
 
 /// Run 2-port small-signal S-parameter extraction (`S11, S21, S12, S22`) using Norton port terminations `G0 = 1/Z0`.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub(crate) fn run_sparam_analysis(
     netlist: &SpiceNetlist,
     x_op: &[f64],
@@ -774,6 +797,7 @@ pub fn default_cap_parasitics(footprint: &str) -> (f64, f64) {
 /// Models every capacitor with physical series RLC (`ESR` + `ESL` + `C`) to capture SRF valleys and
 /// multi-capacitor parallel anti-resonance peaks.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub(crate) fn run_pdn_analysis(
     circuit: &Circuit,
     netlist: &SpiceNetlist,

@@ -435,3 +435,16 @@
 - **多线高速总线组等长匹配与偏斜审计 (`length_match` / `SI-SKEW`，`src/circuit.rs`, `src/dsl.rs`, `src/router.rs`, `src/si.rs`, `src/check.rs`, `src/pipeline.rs`)**：
   - `board { ... }` 新增 `length_match SPI (CLK, MOSI, MISO) tol=1.5mm`；将 `router.rs` 蛇形绕线器泛化为 `meander_net_towards_target`，同步服务 `@diff_pair` 与多线总线组（保持 0 DRC）；在 `si.rs` 计算组内 `min`/`max`/`skew_mm`/`skew_ps` 与每线需补长 `add_length_mm`，超限时触发 **`SI-SKEW`** 并输出 `signal_integrity.bus_skew` JSON。
 - **验证状态**：**101/101** 全部测试通过（正式迈过 100+ 里程碑）+ 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,002,576 B (979.1 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.19` — 蒙特卡洛六西格玛良率与 $C_{pk}$ (`SIM-YIELD` + `mc_hist.png`) + `cccs`/`ccvs` 四大受控源闭环 + 3D GLB 极性标识
+- **蒙特卡洛制造良率与六西格玛过程能力指数 (`src/spice.rs`, `src/check.rs`, `src/plot.rs`, `src/pipeline.rs`, `src/wasm_api.rs`)**：
+  - `run_monte_carlo` 自动关联 `OpVoltageRange` / `AcCutoffRange` 断言规格上下限（LSL/USL），计算精确制造良率 `yield_pct`、`overall_yield_pct` 与 $C_{pk} = \min(\frac{\text{USL}-\mu}{3\sigma}, \frac{\mu-\text{LSL}}{3\sigma})$（与闭式公式误差 `< 0.01%`）。
+  - 新增 `audit_mc_yield`（当良率 `< 99%` 或 $C_{pk} < 1.33$ 时触发 **`SIM-YIELD`** 并接入 `eval`/`build`/`wasm_api`）与 `render_mc_hist_png`（输出带 LSL/USL 规格红线、均值虚线与 `Yield/Cpk` 徽章的 **`mc_hist.png`**）。
+- **补全 SPICE3 四大线性受控源 (`cccs` `F` / `ccvs` `H`，`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/spice_tran.rs`, `src/export.rs`)**：
+  - 支持 `.kirch` 声明 `cccs F1 (OUT, GND) ctrl=V1 gain=50` 与 `ccvs H1 (OUT, GND) ctrl=V1 rm=100`，精确接入 DC/AC/Transient MNA 与 `.cir` `F`/`H` 卡片导出（电流放大与互阻 DC/AC 误差 `< 0.01%`，正弦瞬态 `< 1%`）。
+- **3D GLB Pin-1 极性点与二极管阴极条带 + 代码共享去重 (`src/export_3d.rs`, `src/spice.rs`, `src/spice_tran.rs`, `src/library.rs`, `src/dsl.rs`, `src/export.rs`, `src/panel.rs`, `src/pipeline.rs`, `src/main.rs`, `src/mcp.rs`)**：
+  - `export_3d.rs` 新增顶/底双面白色 `Polarity_Marks` 几何（IC Pin-1 圆点与二极管/LED 阴极条带），与 `assembly_top/bot.svg` 100% 几何一致。
+  - 共享 DC/Transient 公共 MNA 印记（`-85` 行）、统一三端仿真图表渲染与 `eval_summary_json`、压缩 `library.rs` 3 组 16-pin MCU 静态表（释放 `-2.2 KB` `__DATA_CONST`）及 `dsl.rs` 零分配 `eat_kw`（`-132` 行），全量新增能力同时将 `release-lite` 稳守在 `994.9 KB <= 998 KB`。
+- **验证状态**：**104/104** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,018,816 B (994.9 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

@@ -504,19 +504,17 @@ pub fn export_panel_manufacturing(
     let gerber_dir = out_dir.join("gerber");
     fs::create_dir_all(&gerber_dir).map_err(|e| format!("create panel gerber dir: {e}"))?;
 
-    let mut slug = String::new();
-    for ch in circuit.board.name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-        } else if (ch == ' ' || ch == '-' || ch == '_') && !slug.ends_with('_') {
-            slug.push('_');
-        }
-    }
-    let slug = slug.trim_matches('_');
-    let slug = if slug.is_empty() { "panel" } else { slug };
+    let slug = crate::export::sanitize_filename(&circuit.board.name);
     let prefix = format!("{slug}_panel_{}x{}", geom.cols, geom.rows);
 
     let mut gerber_files = Vec::new();
+    let mut emit_g = |fname: String, txt: String| -> Result<(), String> {
+        validate_gerber_syntax(&txt)?;
+        let p = gerber_dir.join(fname);
+        crate::export::write_file(&p, &txt)?;
+        gerber_files.push(p);
+        Ok(())
+    };
     for layer in CopperLayer::stackup(board.layers) {
         let fn_attr = match layer {
             CopperLayer::FCu => "Copper,L1,Top",
@@ -524,11 +522,10 @@ pub fn export_panel_manufacturing(
             CopperLayer::In1Cu => "Copper,L2,Inr",
             CopperLayer::In2Cu => "Copper,L3,Inr",
         };
-        let txt = build_panel_copper_gerber(circuit, board, &geom, layer, fn_attr);
-        validate_gerber_syntax(&txt)?;
-        let p = gerber_dir.join(format!("{prefix}-{}.{}", layer.kicad_name(), layer.gerber_ext()));
-        fs::write(&p, txt).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
+        emit_g(
+            format!("{prefix}-{}.{}", layer.kicad_name(), layer.gerber_ext()),
+            build_panel_copper_gerber(circuit, board, &geom, layer, fn_attr),
+        )?;
     }
 
     let has_bottom_parts = board.placements.iter().any(|p| p.bottom);
@@ -537,51 +534,31 @@ pub fn export_panel_manufacturing(
         (CopperLayer::BCu, "B.Mask", "gbs", "Soldermask,Bot", false),
         (CopperLayer::FCu, "F.Paste", "gtp", "Paste,Top", true),
     ] {
-        let txt = build_panel_pad_flash_gerber(circuit, board, &geom, layer, attr, is_paste);
-        validate_gerber_syntax(&txt)?;
-        let p = gerber_dir.join(format!("{prefix}-{name}.{ext}"));
-        fs::write(&p, txt).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
+        emit_g(
+            format!("{prefix}-{name}.{ext}"),
+            build_panel_pad_flash_gerber(circuit, board, &geom, layer, attr, is_paste),
+        )?;
     }
     if has_bottom_parts {
-        let txt = build_panel_pad_flash_gerber(circuit, board, &geom, CopperLayer::BCu, "Paste,Bot", true);
-        validate_gerber_syntax(&txt)?;
-        let p = gerber_dir.join(format!("{prefix}-B.Paste.gbp"));
-        fs::write(&p, txt).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
+        emit_g(
+            format!("{prefix}-B.Paste.gbp"),
+            build_panel_pad_flash_gerber(circuit, board, &geom, CopperLayer::BCu, "Paste,Bot", true),
+        )?;
     }
 
-    {
-        let txt = build_panel_silk_gerber(circuit, board, &geom, false, "Legend,Top");
-        validate_gerber_syntax(&txt)?;
-        let p = gerber_dir.join(format!("{prefix}-F.SilkS.gto"));
-        fs::write(&p, txt).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
-    }
+    emit_g(format!("{prefix}-F.SilkS.gto"), build_panel_silk_gerber(circuit, board, &geom, false, "Legend,Top"))?;
     if has_bottom_parts {
-        let txt = build_panel_silk_gerber(circuit, board, &geom, true, "Legend,Bot");
-        validate_gerber_syntax(&txt)?;
-        let p = gerber_dir.join(format!("{prefix}-B.SilkS.gbo"));
-        fs::write(&p, txt).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
+        emit_g(format!("{prefix}-B.SilkS.gbo"), build_panel_silk_gerber(circuit, board, &geom, true, "Legend,Bot"))?;
     }
-
-    {
-        let txt = build_panel_outline_gerber(circuit, &geom);
-        validate_gerber_syntax(&txt)?;
-        let p = gerber_dir.join(format!("{prefix}-Edge.Cuts.gm1"));
-        fs::write(&p, txt).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
-    }
+    emit_g(format!("{prefix}-Edge.Cuts.gm1"), build_panel_outline_gerber(circuit, &geom))?;
 
     let drill_txt = build_panel_drill(board, &geom);
     validate_excellon_syntax(&drill_txt)?;
     let drill_file = gerber_dir.join(format!("{prefix}-PTH.drl"));
-    fs::write(&drill_file, drill_txt).map_err(|e| format!("write panel drill: {e}"))?;
+    crate::export::write_file(&drill_file, &drill_txt)?;
 
     let bom_file = out_dir.join(format!("{prefix}-BOM.csv"));
-    fs::write(&bom_file, build_panel_bom_csv(circuit, &geom))
-        .map_err(|e| format!("write panel BOM: {e}"))?;
+    crate::export::write_file(&bom_file, &build_panel_bom_csv(circuit, &geom))?;
 
     let cpl_file = out_dir.join(format!("{prefix}-CPL.csv"));
     fs::write(&cpl_file, build_panel_cpl_csv(circuit, board, &geom))

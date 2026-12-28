@@ -120,6 +120,11 @@ pub(crate) fn finish_gerber(function: &str, board_name: &str, ap: &ApertureTable
     out
 }
 
+#[inline(never)]
+pub(crate) fn write_file(path: &Path, content: &str) -> Result<(), String> {
+    fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
 /// Export complete manufacturing package (Gerbers, Excellon drill, BOM, CPL, KiCad sch/pcb/pro).
 pub fn export_all_manufacturing(
     circuit: &Circuit,
@@ -134,25 +139,25 @@ pub fn export_all_manufacturing(
 
     let slug = sanitize_filename(&circuit.board.name);
     let mut gerber_files = Vec::new();
+    let mut emit_gerber = |name: String, content: String| -> Result<(), String> {
+        let p = gerber_dir.join(name);
+        write_file(&p, &content)?;
+        gerber_files.push(p);
+        Ok(())
+    };
 
     // 1. Copper layers (2L or 4L)
     for layer in CopperLayer::stackup(board.layers) {
         let fn_attr = match layer {
             CopperLayer::FCu => "Copper,L1,Top",
-            CopperLayer::BCu => {
-                if board.layers >= 4 {
-                    "Copper,L4,Bot"
-                } else {
-                    "Copper,L2,Bot"
-                }
-            }
+            CopperLayer::BCu => if board.layers >= 4 { "Copper,L4,Bot" } else { "Copper,L2,Bot" },
             CopperLayer::In1Cu => "Copper,L2,Inr",
             CopperLayer::In2Cu => "Copper,L3,Inr",
         };
-        let content = generate_copper_gerber(circuit, board, layer, fn_attr);
-        let p = gerber_dir.join(format!("{slug}-{}.{}", layer.kicad_name(), layer.gerber_ext()));
-        fs::write(&p, content).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
+        emit_gerber(
+            format!("{slug}-{}.{}", layer.kicad_name(), layer.gerber_ext()),
+            generate_copper_gerber(circuit, board, layer, fn_attr),
+        )?;
     }
 
     // 2. Soldermask layers (F.Mask / B.Mask) & SMT Solder Paste Stencil layers (F.Paste / optional B.Paste)
@@ -162,97 +167,71 @@ pub fn export_all_manufacturing(
         (CopperLayer::BCu, "B.Mask", "gbs", "Soldermask,Bot", false),
         (CopperLayer::FCu, "F.Paste", "gtp", "Paste,Top", true),
     ] {
-        let content = generate_pad_flash_gerber(circuit, board, layer, attr, is_paste);
-        let p = gerber_dir.join(format!("{slug}-{name}.{ext}"));
-        fs::write(&p, content).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
+        emit_gerber(
+            format!("{slug}-{name}.{ext}"),
+            generate_pad_flash_gerber(circuit, board, layer, attr, is_paste),
+        )?;
     }
     if has_bottom_parts {
-        let content = generate_pad_flash_gerber(circuit, board, CopperLayer::BCu, "Paste,Bot", true);
-        let p = gerber_dir.join(format!("{slug}-B.Paste.gbp"));
-        fs::write(&p, content).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
+        emit_gerber(
+            format!("{slug}-B.Paste.gbp"),
+            generate_pad_flash_gerber(circuit, board, CopperLayer::BCu, "Paste,Bot", true),
+        )?;
     }
 
     // 3. Silkscreen (F.SilkS + optional B.SilkS for double-sided SMT)
-    {
-        let content = generate_silkscreen_gerber(circuit, board, false, "Legend,Top");
-        let p = gerber_dir.join(format!("{slug}-F.SilkS.gto"));
-        fs::write(&p, content).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
-    }
+    emit_gerber(
+        format!("{slug}-F.SilkS.gto"),
+        generate_silkscreen_gerber(circuit, board, false, "Legend,Top"),
+    )?;
     if has_bottom_parts {
-        let content = generate_silkscreen_gerber(circuit, board, true, "Legend,Bot");
-        let p = gerber_dir.join(format!("{slug}-B.SilkS.gbo"));
-        fs::write(&p, content).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
+        emit_gerber(
+            format!("{slug}-B.SilkS.gbo"),
+            generate_silkscreen_gerber(circuit, board, true, "Legend,Bot"),
+        )?;
     }
 
     // 4. Board Outline (Edge.Cuts)
-    {
-        let content = generate_outline_gerber(circuit, board);
-        let p = gerber_dir.join(format!("{slug}-Edge.Cuts.gm1"));
-        fs::write(&p, content).map_err(|e| format!("write {}: {e}", p.display()))?;
-        gerber_files.push(p);
-    }
+    emit_gerber(format!("{slug}-Edge.Cuts.gm1"), generate_outline_gerber(circuit, board))?;
 
-    // 5. Excellon Drill file (.drl)
+    // 5. Excellon Drill, BOM, CPL, KiCad, 3D GLB, SPICE3 .cir, IPC-D-356, SMT Assembly SVG, ECAD-MCAD DXF
     let drill_file = gerber_dir.join(format!("{slug}-PTH.drl"));
-    fs::write(&drill_file, generate_excellon_drill(board))
-        .map_err(|e| format!("write drill: {e}"))?;
+    write_file(&drill_file, &generate_excellon_drill(board))?;
 
-    // 6. BOM & CPL CSV
     let bom_file = out_dir.join(format!("{slug}-BOM.csv"));
-    fs::write(&bom_file, generate_bom_csv(circuit))
-        .map_err(|e| format!("write BOM: {e}"))?;
+    write_file(&bom_file, &generate_bom_csv(circuit))?;
 
     let cpl_file = out_dir.join(format!("{slug}-CPL.csv"));
-    fs::write(&cpl_file, generate_cpl_csv(circuit, board))
-        .map_err(|e| format!("write CPL: {e}"))?;
+    write_file(&cpl_file, &generate_cpl_csv(circuit, board))?;
 
-    // 7. Native KiCad project (.kicad_pro, .kicad_sch, .kicad_pcb)
     let kicad_pro = kicad_dir.join(format!("{slug}.kicad_pro"));
     let kicad_sch = kicad_dir.join(format!("{slug}.kicad_sch"));
     let kicad_pcb = kicad_dir.join(format!("{slug}.kicad_pcb"));
+    write_file(&kicad_pro, &generate_kicad_pro(&slug))?;
+    write_file(&kicad_sch, &generate_kicad_sch(circuit, sch))?;
+    write_file(&kicad_pcb, &generate_kicad_pcb(circuit, board))?;
 
-    fs::write(&kicad_pro, generate_kicad_pro(&slug))
-        .map_err(|e| format!("write kicad_pro: {e}"))?;
-    fs::write(&kicad_sch, generate_kicad_sch(circuit, sch))
-        .map_err(|e| format!("write kicad_sch: {e}"))?;
-    fs::write(&kicad_pcb, generate_kicad_pcb(circuit, board))
-        .map_err(|e| format!("write kicad_pcb: {e}"))?;
-
-    // 8. Pure-Rust 3D PCB assembly model (glTF 2.0 binary `.glb`)
     let model_3d_glb = out_dir.join(format!("{slug}.glb"));
     export_pcb_glb(circuit, board, &model_3d_glb)?;
 
-    // 9. Industry-standard SPICE3 / ngspice / LTspice `.cir` netlist
     let spice_cir = out_dir.join(format!("{slug}.cir"));
-    fs::write(&spice_cir, generate_spice_netlist(circuit))
-        .map_err(|e| format!("write spice_cir: {e}"))?;
+    write_file(&spice_cir, &generate_spice_netlist(circuit))?;
 
-    // 10. IPC-D-356 bare-board flying-probe electrical test netlist
     let ipc_d356 = out_dir.join(format!("{slug}.ipc"));
-    fs::write(&ipc_d356, generate_ipc_d356(circuit, board))
-        .map_err(|e| format!("write ipc_d356: {e}"))?;
+    write_file(&ipc_d356, &generate_ipc_d356(circuit, board))?;
 
-    // 11. Factory-ready SMT Assembly Drawings (assembly_top.svg + optional assembly_bot.svg)
     let assembly_top_svg = out_dir.join("assembly_top.svg");
-    fs::write(&assembly_top_svg, generate_assembly_svg(circuit, board, false))
-        .map_err(|e| format!("write assembly_top.svg: {e}"))?;
-    let assembly_bot_svg = if board.placements.iter().any(|p| p.bottom) {
+    write_file(&assembly_top_svg, &generate_assembly_svg(circuit, board, false))?;
+    let assembly_bot_svg = if has_bottom_parts {
         let p = out_dir.join("assembly_bot.svg");
-        fs::write(&p, generate_assembly_svg(circuit, board, true))
-            .map_err(|e| format!("write assembly_bot.svg: {e}"))?;
+        write_file(&p, &generate_assembly_svg(circuit, board, true))?;
         Some(p)
     } else {
         None
     };
 
-    // 12. ECAD-MCAD AutoCAD R12 2D mechanical outline DXF (`board_outline.dxf`)
     let board_dxf = out_dir.join("board_outline.dxf");
-    fs::write(&board_dxf, generate_board_dxf(circuit, board))
-        .map_err(|e| format!("write board_outline.dxf: {e}"))?;
+    write_file(&board_dxf, &generate_board_dxf(circuit, board))?;
 
     Ok(ExportManifest {
         out_dir: out_dir.to_path_buf(),
@@ -1369,6 +1348,20 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
         );
     }
 
+    // Current-controlled sources (`F` CCCS / `H` CCVS)
+    for ccs in &circuit.sim.current_controlled_sources {
+        let op = spice_net_lookup(circuit, &ccs.out_pos);
+        let on = spice_net_lookup(circuit, &ccs.out_neg);
+        let pfx = if ccs.is_ccvs { 'H' } else { 'F' };
+        let _ = writeln!(
+            s,
+            "{} {op} {on} {} {}",
+            spice_card_name(pfx, &ccs.name),
+            spice_card_name('V', &ccs.ctrl_source),
+            fmt_spice_num(ccs.gain)
+        );
+    }
+
     // Independent voltage & current sources
     let mut first_vsrc: Option<String> = None;
     for src in &circuit.sim.sources {
@@ -2092,7 +2085,7 @@ fn kicad_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn sanitize_filename(name: &str) -> String {
+pub(crate) fn sanitize_filename(name: &str) -> String {
     let mut out = String::new();
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() {

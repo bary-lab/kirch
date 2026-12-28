@@ -7,7 +7,8 @@ use crate::circuit::Circuit;
 use crate::math::{Complex64, fft_radix2, solve_linear_real};
 use crate::spice::{
     ChannelStats, FftResult, SpiceElem, SpiceNetlist, TransientResult, diode_iv, pnjlim,
-    stamp_ldo, stamp_opamp_dc, vswitch_eval,
+    stamp_bjt_mna, stamp_cccs_mna, stamp_ccvs_mna, stamp_ldo, stamp_mosfet_mna, stamp_opamp_dc,
+    stamp_vcvs_mna, stamp_vswitch_mna,
 };
 
 const VT: f64 = 0.025_851_99;
@@ -654,24 +655,16 @@ fn solve_tran_step(
                     stamp_rhs(&mut b, *n_pos, *n_neg, waveform.eval_at(t_next));
                 }
                 SpiceElem::Vcvs { n_op, n_on, n_cp, n_cn, gain, branch, .. } => {
-                    let row = netlist.num_nodes + *branch;
-                    if *n_op > 0 {
-                        a[(*n_op - 1) * dim + row] += 1.0;
-                        a[row * dim + (*n_op - 1)] += 1.0;
-                    }
-                    if *n_on > 0 {
-                        a[(*n_on - 1) * dim + row] -= 1.0;
-                        a[row * dim + (*n_on - 1)] -= 1.0;
-                    }
-                    if *n_cp > 0 {
-                        a[row * dim + (*n_cp - 1)] -= *gain;
-                    }
-                    if *n_cn > 0 {
-                        a[row * dim + (*n_cn - 1)] += *gain;
-                    }
+                    stamp_vcvs_mna(&mut a, dim, netlist.num_nodes + *branch, *n_op, *n_on, *n_cp, *n_cn, *gain);
                 }
                 SpiceElem::Vccs { n_op, n_on, n_cp, n_cn, gm, .. } => {
                     stamp_vccs(&mut a, dim, *n_op, *n_on, *n_cp, *n_cn, *gm);
+                }
+                SpiceElem::Cccs { n_op, n_on, ctrl_branch, gain, .. } => {
+                    stamp_cccs_mna(&mut a, dim, netlist.num_nodes + *ctrl_branch, *n_op, *n_on, *gain);
+                }
+                SpiceElem::Ccvs { n_op, n_on, ctrl_branch, rm, branch, .. } => {
+                    stamp_ccvs_mna(&mut a, dim, netlist.num_nodes + *branch, netlist.num_nodes + *ctrl_branch, *n_op, *n_on, *rm);
                 }
                 SpiceElem::Diode { n_a, n_k, is, n_id, vz, .. } => {
                     let vd_raw = node_v(&x, *n_a) - node_v(&x, *n_k);
@@ -698,85 +691,13 @@ fn solve_tran_step(
                     stamp_rhs(&mut b, *n_a, *n_k, ieq);
                 }
                 SpiceElem::Bjt { is_npn, n_c, n_b, n_e, is, bf, br, .. } => {
-                    let sign = if *is_npn { 1.0 } else { -1.0 };
-                    let vbe_raw = sign * (node_v(&x, *n_b) - node_v(&x, *n_e));
-                    let vbc_raw = sign * (node_v(&x, *n_b) - node_v(&x, *n_c));
-                    let vcrit = VT * (VT / (std::f64::consts::SQRT_2 * (*is).max(1e-30))).max(1.0).ln();
-
-                    let vbe = if iter == 0 {
-                        vbe_raw.clamp(-10.0, 0.8)
-                    } else {
-                        pnjlim(vbe_raw, junc_prev[j_idx], VT, vcrit)
-                    };
-                    if (vbe - vbe_raw).abs() > 1e-4 {
-                        noncon = true;
-                    }
-                    if j_idx == junc_prev.len() { junc_prev.push(vbe); } else { junc_prev[j_idx] = vbe; }
-                    j_idx += 1;
-
-                    let vbc = if iter == 0 {
-                        vbc_raw.clamp(-10.0, 0.8)
-                    } else {
-                        pnjlim(vbc_raw, junc_prev[j_idx], VT, vcrit)
-                    };
-                    if (vbc - vbc_raw).abs() > 1e-4 {
-                        noncon = true;
-                    }
-                    if j_idx == junc_prev.len() { junc_prev.push(vbc); } else { junc_prev[j_idx] = vbc; }
-                    j_idx += 1;
-
-                    let ef = (vbe / VT).clamp(-80.0, 40.0).exp();
-                    let er = (vbc / VT).clamp(-80.0, 40.0).exp();
-                    let ifwd = *is * (ef - 1.0);
-                    let irev = *is * (er - 1.0);
-                    let gf = (*is / VT) * ef + GMIN;
-                    let gr = (*is / VT) * er + GMIN;
-                    let ic = sign * (ifwd - irev * (1.0 + 1.0 / *br));
-                    let ib = sign * (ifwd / *bf + irev / *br);
-
-                    let dic_dvbe = gf;
-                    let dic_dvbc = -gr * (1.0 + 1.0 / *br);
-                    let dib_dvbe = gf / *bf;
-                    let dib_dvbc = gr / *br;
-
-                    stamp_vccs(&mut a, dim, *n_c, *n_e, *n_b, *n_e, dic_dvbe);
-                    stamp_vccs(&mut a, dim, *n_c, *n_e, *n_b, *n_c, dic_dvbc);
-                    stamp_vccs(&mut a, dim, *n_b, *n_e, *n_b, *n_e, dib_dvbe);
-                    stamp_vccs(&mut a, dim, *n_b, *n_e, *n_b, *n_c, dib_dvbc);
-
-                    let ic_eq = ic - sign * (dic_dvbe * vbe + dic_dvbc * vbc);
-                    let ib_eq = ib - sign * (dib_dvbe * vbe + dib_dvbc * vbc);
-                    stamp_rhs(&mut b, *n_c, *n_e, ic_eq);
-                    stamp_rhs(&mut b, *n_b, *n_e, ib_eq);
+                    stamp_bjt_mna(
+                        &mut a, &mut b, dim, &x, &mut junc_prev, &mut j_idx, &mut noncon,
+                        iter, VT, GMIN, *is_npn, *n_c, *n_b, *n_e, *is, *bf, *br,
+                    );
                 }
                 SpiceElem::Mosfet { is_nmos, n_d, n_g, n_s, vth, kp, lambda, .. } => {
-                    let sign = if *is_nmos { 1.0 } else { -1.0 };
-                    let vds_raw = sign * (node_v(&x, *n_d) - node_v(&x, *n_s));
-                    let (nd, ns, rev) = if vds_raw >= 0.0 { (*n_d, *n_s, false) } else { (*n_s, *n_d, true) };
-                    let vgs = sign * (node_v(&x, *n_g) - node_v(&x, ns));
-                    let vds = sign * (node_v(&x, nd) - node_v(&x, ns));
-                    let vov = vgs - vth.abs();
-                    let (id_mag, gm, gds) = if vov <= 0.0 {
-                        (GMIN * vds, 0.0, GMIN)
-                    } else if vds < vov {
-                        let mod_l = 1.0 + *lambda * vds;
-                        let id = *kp * (vov * vds - 0.5 * vds * vds) * mod_l;
-                        let gm = *kp * vds * mod_l;
-                        let gds = *kp * ((vov - vds) * mod_l + *lambda * (vov * vds - 0.5 * vds * vds)) + GMIN;
-                        (id, gm, gds)
-                    } else {
-                        let mod_l = 1.0 + *lambda * vds;
-                        let id = 0.5 * *kp * vov * vov * mod_l;
-                        let gm = *kp * vov * mod_l;
-                        let gds = 0.5 * *kp * vov * vov * *lambda + GMIN;
-                        (id, gm, gds)
-                    };
-                    let dir = if rev { -sign } else { sign };
-                    let id = dir * id_mag;
-                    let ieq = id - dir * (gm * vgs + gds * vds);
-                    stamp_vccs(&mut a, dim, nd, ns, *n_g, ns, gm);
-                    stamp_g(&mut a, dim, nd, ns, gds);
-                    stamp_rhs(&mut b, nd, ns, ieq);
+                    stamp_mosfet_mna(&mut a, &mut b, dim, &x, GMIN, *is_nmos, *n_d, *n_g, *n_s, *vth, *kp, *lambda);
                 }
                 SpiceElem::OpAmp { n_inp, n_inm, n_out, n_vcc, n_vee, n_int, aol, gbw, r_out, .. } => {
                     stamp_opamp_dc(&mut a, &mut b, dim, &x, *n_inp, *n_inm, *n_out, *n_vcc, *n_vee, *n_int, *aol, *r_out);
@@ -815,13 +736,7 @@ fn solve_tran_step(
                     stamp_g(&mut a, dim, *n_dis, *n_gnd, g_dis);
                 }
                 SpiceElem::VSwitch { n1, n2, n_cp, n_cn, r_on, r_off, v_th, v_hyst, .. } => {
-                    let v_s = node_v(&x, *n1) - node_v(&x, *n2);
-                    let v_c = node_v(&x, *n_cp) - node_v(&x, *n_cn);
-                    let (g, dg_dvc) = vswitch_eval(v_c, *r_on, *r_off, *v_th, *v_hyst);
-                    let gm = dg_dvc * v_s;
-                    stamp_g(&mut a, dim, *n1, *n2, g);
-                    stamp_vccs(&mut a, dim, *n1, *n2, *n_cp, *n_cn, gm);
-                    stamp_rhs(&mut b, *n1, *n2, -gm * v_c);
+                    stamp_vswitch_mna(&mut a, &mut b, dim, &x, *n1, *n2, *n_cp, *n_cn, *r_on, *r_off, *v_th, *v_hyst);
                 }
                 SpiceElem::TLine { n1p, n1n, n2p, n2n, z0, td, .. } => {
                     let g = 1.0 / *z0;

@@ -321,6 +321,7 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
     let mut m_passive = MeshBuilder::new("SMD_Ceramic_Bodies", [0.48, 0.34, 0.20, 1.0], 0.08, 0.48);
     let mut m_metal = MeshBuilder::new("Metallic_Shields_Leads", [0.78, 0.80, 0.84, 1.0], 0.90, 0.25);
     let mut m_led = MeshBuilder::new("LED_Emitters", [0.18, 0.86, 0.36, 1.0], 0.05, 0.20);
+    let mut m_mark = MeshBuilder::new("Polarity_Marks", [0.94, 0.95, 0.97, 1.0], 0.05, 0.42);
 
     // 1. FR-4 Board Substrate centered around Y = 0 (supports rounded board corners when corner_radius > 0)
     let cr_m = (circuit.board.corner_radius_mm as f32) * MM_TO_M;
@@ -483,6 +484,36 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
                 m_ic_black.push_box(cx, cy, cz, sx, h_m, sz);
             }
         }
+
+        // Pin-1 polarity dot on ICs/active packages & cathode polarity band on diodes/LEDs (top & @bottom)
+        let mark_h = 0.00008_f32;
+        let ym0 = y_base + dir * h_m;
+        let ym1 = ym0 + dir * mark_h;
+        let (ym_lo, ym_hi) = (ym0.min(ym1), ym0.max(ym1));
+        match part.spec.kind {
+            PartKind::Diode | PartKind::Schottky | PartKind::Zener | PartKind::Led => {
+                if let Some(k_pin) = part.spec.pins.get(1) {
+                    let off = crate::math::Point::new(k_pin.pad_x, k_pin.pad_y).rotate_deg(pl.rot_deg);
+                    let kx = to_x(pl.x + off.x);
+                    let kz = to_z(pl.y + off.y);
+                    let bx = cx + (kx - cx).clamp(-sx * 0.36, sx * 0.36);
+                    let bz = cz + (kz - cz).clamp(-sz * 0.36, sz * 0.36);
+                    let (bw, bd) = if sx >= sz { (sx * 0.16, sz * 0.94) } else { (sx * 0.94, sz * 0.16) };
+                    m_mark.push_box(bx, (ym_lo + ym_hi) * 0.5, bz, bw, mark_h, bd);
+                }
+            }
+            PartKind::OpAmp | PartKind::Timer555 | PartKind::Ldo | PartKind::Mcu | PartKind::Sensor
+            | PartKind::VSwitch | PartKind::Npn | PartKind::Pnp | PartKind::Nmos | PartKind::Pmos => {
+                if let Some(p1) = part.spec.pins.first() {
+                    let off = crate::math::Point::new(p1.pad_x, p1.pad_y).rotate_deg(pl.rot_deg);
+                    let px = cx + (to_x(pl.x + off.x) - cx).clamp(-sx * 0.35, sx * 0.35);
+                    let pz = cz + (to_z(pl.y + off.y) - cz).clamp(-sz * 0.35, sz * 0.35);
+                    let r = (sx.min(sz) * 0.11).clamp(0.00018, 0.0006);
+                    m_mark.push_cylinder(px, ym_lo, ym_hi, pz, r, 8);
+                }
+            }
+            _ => {}
+        }
     }
 
     let builders: Vec<MeshBuilder> = [
@@ -493,6 +524,7 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
         m_passive,
         m_metal,
         m_led,
+        m_mark,
     ]
     .into_iter()
     .filter(|m| !m.is_empty())

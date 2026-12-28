@@ -2,7 +2,8 @@
 //! Compiles cleanly on both native targets and `wasm32-unknown-unknown`.
 
 use crate::check::{
-    autofix_high_current_net_widths, evaluate_hardware, refresh_derating_with_sim, run_erc,
+    audit_ac_stability, audit_pdn_impedance, autofix_high_current_net_widths, evaluate_hardware,
+    refresh_derating_with_sim, run_erc,
 };
 use crate::circuit::{AnalysisSpec, NetClass};
 use crate::dfm::{analyze_dfm, dfm_to_json};
@@ -64,6 +65,8 @@ pub fn evaluate_dsl_json(dsl: &str, autofix: bool) -> Result<String, String> {
     place_silkscreen_labels(&circuit, &mut board);
     let mut eval = evaluate_hardware(&circuit, &mut board, autofix);
     refresh_derating_with_sim(&circuit, &sim, &mut eval);
+    eval.si_diags.extend(audit_ac_stability(&circuit, &sim));
+    eval.si_diags.extend(audit_pdn_impedance(&sim));
 
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let passed = eval.drc_errors() == 0

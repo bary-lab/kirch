@@ -564,6 +564,17 @@ pub struct ControlledSourceSpec {
     pub gain: f64,
 }
 
+/// Linear current-controlled dependent source (`cccs F1 (OUT, GND) ctrl=V1 gain=50` or `ccvs H1 ... rm=100`).
+#[derive(Debug, Clone)]
+pub struct CurrentControlledSourceSpec {
+    pub name: String,
+    pub is_ccvs: bool,
+    pub out_pos: String,
+    pub out_neg: String,
+    pub ctrl_source: String,
+    pub gain: f64,
+}
+
 /// Post-route physical trace back-annotation SI audit (`tline_net(NET) [max_overshoot=15] [rs=15] [rl=1M] [rise=0.25ns]`).
 #[derive(Debug, Clone)]
 pub struct TLineNetAuditSpec {
@@ -580,6 +591,7 @@ pub struct SimSpec {
     pub couplings: Vec<CouplingSpec>,
     pub tlines: Vec<TLineSpec>,
     pub controlled_sources: Vec<ControlledSourceSpec>,
+    pub current_controlled_sources: Vec<CurrentControlledSourceSpec>,
     pub tline_nets: Vec<TLineNetAuditSpec>,
     pub analyses: Vec<AnalysisSpec>,
     pub assertions: Vec<SimAssertion>,

@@ -229,6 +229,23 @@ pub(crate) enum SpiceElem {
         n_cn: usize,
         gm: f64,
     },
+    /// Linear Current-Controlled Current Source (`I(n_op -> n_on) = gain * I(ctrl_branch)`).
+    Cccs {
+        name: String,
+        n_op: usize,
+        n_on: usize,
+        ctrl_branch: usize,
+        gain: f64,
+    },
+    /// Linear Current-Controlled Voltage Source (`V(n_op) - V(n_on) = rm * I(ctrl_branch)`).
+    Ccvs {
+        name: String,
+        n_op: usize,
+        n_on: usize,
+        ctrl_branch: usize,
+        rm: f64,
+        branch: usize,
+    },
 }
 
 /// Real per-component electrical power and thermal estimation computed from DC OP.
@@ -331,6 +348,18 @@ pub struct McChannelStats {
 }
 
 #[derive(Debug, Clone)]
+pub struct McYieldSpec {
+    pub metric: String,
+    pub lsl: Option<f64>,
+    pub usl: Option<f64>,
+    pub mean: f64,
+    pub std_dev: f64,
+    pub yield_pct: f64,
+    pub cpk: Option<f64>,
+    pub samples: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct MonteCarloResult {
     pub runs: usize,
     pub seed: u64,
@@ -339,6 +368,9 @@ pub struct MonteCarloResult {
     pub ac_cutoff_hz: Option<McChannelStats>,
     pub assertions_passed: usize,
     pub assertions_total: usize,
+    pub overall_yield_pct: f64,
+    pub yields: Vec<McYieldSpec>,
+    pub raw_samples: BTreeMap<String, Vec<f64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -513,6 +545,7 @@ pub struct SimReport {
 }
 
 /// Compile a `Circuit` IR into a physical `SpiceNetlist`.
+#[inline(never)]
 pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
     let mut net_to_node = BTreeMap::new();
     let mut node_names = vec!["GND".to_string()]; // index 0 = GND
@@ -984,6 +1017,56 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
         }
     }
 
+    // Resolve current-controlled sources (`cccs` F / `ccvs` H referencing a VSource branch current)
+    if !circuit.sim.current_controlled_sources.is_empty() {
+        let mut vsrc_branches: BTreeMap<String, usize> = BTreeMap::new();
+        for elem in &elements {
+            if let SpiceElem::VSource { name, branch, .. } = elem {
+                vsrc_branches.insert(name.to_ascii_uppercase(), *branch);
+            }
+        }
+        for ccs in &circuit.sim.current_controlled_sources {
+            let lookup = |net: &str| -> Result<usize, String> {
+                net_to_node
+                    .get(&net.to_ascii_uppercase())
+                    .copied()
+                    .ok_or_else(|| format!("controlled source '{}' references unknown net '{net}'", ccs.name))
+            };
+            let key = ccs.ctrl_source.to_ascii_uppercase();
+            let ctrl_branch = vsrc_branches
+                .get(&key)
+                .or_else(|| vsrc_branches.get(&format!("V_{key}")))
+                .copied()
+                .ok_or_else(|| {
+                    format!(
+                        "controlled source '{}' references unknown control VSource '{}'",
+                        ccs.name, ccs.ctrl_source
+                    )
+                })?;
+            let (n_op, n_on) = (lookup(&ccs.out_pos)?, lookup(&ccs.out_neg)?);
+            if ccs.is_ccvs {
+                let branch = next_branch;
+                next_branch += 1;
+                elements.push(SpiceElem::Ccvs {
+                    name: ccs.name.clone(),
+                    n_op,
+                    n_on,
+                    ctrl_branch,
+                    rm: ccs.gain,
+                    branch,
+                });
+            } else {
+                elements.push(SpiceElem::Cccs {
+                    name: ccs.name.clone(),
+                    n_op,
+                    n_on,
+                    ctrl_branch,
+                    gain: ccs.gain,
+                });
+            }
+        }
+    }
+
     Ok(SpiceNetlist {
         num_nodes: next_node - 1,
         num_branches: next_branch,
@@ -1199,6 +1282,7 @@ pub(crate) fn ldo_reg_eval(
 }
 
 /// Solve DC operating point (with optional voltage-source override and source scaling factor).
+#[inline(never)]
 pub(crate) fn solve_dc_point(
     netlist: &SpiceNetlist,
     source_override: Option<(&str, f64)>,
@@ -1239,6 +1323,7 @@ pub(crate) fn solve_dc_point(
     Ok((guess, total_iters))
 }
 
+#[inline(never)]
 fn solve_nr_dc(
     netlist: &SpiceNetlist,
     source_override: Option<(&str, f64)>,
@@ -1302,24 +1387,16 @@ fn solve_nr_dc(
                     }
                 }
                 SpiceElem::Vcvs { n_op, n_on, n_cp, n_cn, gain, branch, .. } => {
-                    let row = netlist.num_nodes + *branch;
-                    if *n_op > 0 {
-                        a[(*n_op - 1) * dim + row] += 1.0;
-                        a[row * dim + (*n_op - 1)] += 1.0;
-                    }
-                    if *n_on > 0 {
-                        a[(*n_on - 1) * dim + row] -= 1.0;
-                        a[row * dim + (*n_on - 1)] -= 1.0;
-                    }
-                    if *n_cp > 0 {
-                        a[row * dim + (*n_cp - 1)] -= *gain;
-                    }
-                    if *n_cn > 0 {
-                        a[row * dim + (*n_cn - 1)] += *gain;
-                    }
+                    stamp_vcvs_mna(&mut a, dim, netlist.num_nodes + *branch, *n_op, *n_on, *n_cp, *n_cn, *gain);
                 }
                 SpiceElem::Vccs { n_op, n_on, n_cp, n_cn, gm, .. } => {
                     stamp_vccs(&mut a, dim, *n_op, *n_on, *n_cp, *n_cn, *gm);
+                }
+                SpiceElem::Cccs { n_op, n_on, ctrl_branch, gain, .. } => {
+                    stamp_cccs_mna(&mut a, dim, netlist.num_nodes + *ctrl_branch, *n_op, *n_on, *gain);
+                }
+                SpiceElem::Ccvs { n_op, n_on, ctrl_branch, rm, branch, .. } => {
+                    stamp_ccvs_mna(&mut a, dim, netlist.num_nodes + *branch, netlist.num_nodes + *ctrl_branch, *n_op, *n_on, *rm);
                 }
                 SpiceElem::VSource { name, n_pos, n_neg, waveform, branch } => {
                     let row = netlist.num_nodes + *branch;
@@ -1369,105 +1446,13 @@ fn solve_nr_dc(
                     stamp_rhs(&mut b, *n_a, *n_k, ieq);
                 }
                 SpiceElem::Bjt { is_npn, n_c, n_b, n_e, is, bf, br, .. } => {
-                    let sign = if *is_npn { 1.0 } else { -1.0 };
-                    let vbe_raw = sign * (node_v(&x, *n_b) - node_v(&x, *n_e));
-                    let vbc_raw = sign * (node_v(&x, *n_b) - node_v(&x, *n_c));
-                    let vcrit = vt * (vt / (std::f64::consts::SQRT_2 * (*is).max(1e-30))).max(1.0).ln();
-
-                    let vbe = if iter == 0 {
-                        vbe_raw.clamp(-1.0, 0.6)
-                    } else {
-                        pnjlim(vbe_raw, junc_prev[j_idx], vt, vcrit)
-                    };
-                    if (vbe - vbe_raw).abs() > 1e-5 {
-                        noncon = true;
-                    }
-                    if j_idx == junc_prev.len() {
-                        junc_prev.push(vbe);
-                    } else {
-                        junc_prev[j_idx] = vbe;
-                    }
-                    j_idx += 1;
-
-                    let vbc = if iter == 0 {
-                        vbc_raw.clamp(-1.0, 0.5)
-                    } else {
-                        pnjlim(vbc_raw, junc_prev[j_idx], vt, vcrit)
-                    };
-                    if (vbc - vbc_raw).abs() > 1e-5 {
-                        noncon = true;
-                    }
-                    if j_idx == junc_prev.len() {
-                        junc_prev.push(vbc);
-                    } else {
-                        junc_prev[j_idx] = vbc;
-                    }
-                    j_idx += 1;
-
-                    let ef = (vbe / vt).clamp(-80.0, 40.0).exp();
-                    let er = (vbc / vt).clamp(-80.0, 40.0).exp();
-                    let ifwd = *is * (ef - 1.0);
-                    let irev = *is * (er - 1.0);
-                    let gf = (*is / vt) * ef + gmin;
-                    let gr = (*is / vt) * er + gmin;
-
-                    let ic = sign * (ifwd - irev * (1.0 + 1.0 / *br));
-                    let ib = sign * (ifwd / *bf + irev / *br);
-
-                    // Partial derivatives wrt v_be and v_bc (in terminal coordinates)
-                    let dic_dvbe = gf;
-                    let dic_dvbc = -gr * (1.0 + 1.0 / *br);
-                    let dib_dvbe = gf / *bf;
-                    let dib_dvbc = gr / *br;
-
-                    // Collector current enters C and leaves E; Base current enters B and leaves E
-                    stamp_vccs(&mut a, dim, *n_c, *n_e, *n_b, *n_e, dic_dvbe);
-                    stamp_vccs(&mut a, dim, *n_c, *n_e, *n_b, *n_c, dic_dvbc);
-                    stamp_vccs(&mut a, dim, *n_b, *n_e, *n_b, *n_e, dib_dvbe);
-                    stamp_vccs(&mut a, dim, *n_b, *n_e, *n_b, *n_c, dib_dvbc);
-
-                    let ic_eq = ic - sign * (dic_dvbe * vbe + dic_dvbc * vbc);
-                    let ib_eq = ib - sign * (dib_dvbe * vbe + dib_dvbc * vbc);
-                    stamp_rhs(&mut b, *n_c, *n_e, ic_eq);
-                    stamp_rhs(&mut b, *n_b, *n_e, ib_eq);
+                    stamp_bjt_mna(
+                        &mut a, &mut b, dim, &x, &mut junc_prev, &mut j_idx, &mut noncon,
+                        iter, vt, gmin, *is_npn, *n_c, *n_b, *n_e, *is, *bf, *br,
+                    );
                 }
                 SpiceElem::Mosfet { is_nmos, n_d, n_g, n_s, vth, kp, lambda, .. } => {
-                    let sign = if *is_nmos { 1.0 } else { -1.0 };
-                    let vds_raw = sign * (node_v(&x, *n_d) - node_v(&x, *n_s));
-                    let (nd, ns, rev) = if vds_raw >= 0.0 {
-                        (*n_d, *n_s, false)
-                    } else {
-                        (*n_s, *n_d, true)
-                    };
-                    let vgs = sign * (node_v(&x, *n_g) - node_v(&x, ns));
-                    let vds = sign * (node_v(&x, nd) - node_v(&x, ns));
-                    let vth_eff = vth.abs();
-                    let vov = vgs - vth_eff;
-
-                    let (id_mag, gm, gds) = if vov <= 0.0 {
-                        (gmin * vds, 0.0, gmin)
-                    } else if vds < vov {
-                        // Linear (triode) region
-                        let mod_l = 1.0 + *lambda * vds;
-                        let id = *kp * (vov * vds - 0.5 * vds * vds) * mod_l;
-                        let gm = *kp * vds * mod_l;
-                        let gds = *kp * ((vov - vds) * mod_l + *lambda * (vov * vds - 0.5 * vds * vds)) + gmin;
-                        (id, gm, gds)
-                    } else {
-                        // Saturation region
-                        let mod_l = 1.0 + *lambda * vds;
-                        let id = 0.5 * *kp * vov * vov * mod_l;
-                        let gm = *kp * vov * mod_l;
-                        let gds = 0.5 * *kp * vov * vov * *lambda + gmin;
-                        (id, gm, gds)
-                    };
-
-                    let dir = if rev { -sign } else { sign };
-                    let id = dir * id_mag;
-                    let ieq = id - dir * (gm * vgs + gds * vds);
-                    stamp_vccs(&mut a, dim, nd, ns, *n_g, ns, gm);
-                    stamp_g(&mut a, dim, nd, ns, gds);
-                    stamp_rhs(&mut b, nd, ns, ieq);
+                    stamp_mosfet_mna(&mut a, &mut b, dim, &x, gmin, *is_nmos, *n_d, *n_g, *n_s, *vth, *kp, *lambda);
                 }
                 SpiceElem::OpAmp { n_inp, n_inm, n_out, n_vcc, n_vee, n_int, aol, r_out, .. } => {
                     stamp_opamp_dc(&mut a, &mut b, dim, &x, *n_inp, *n_inm, *n_out, *n_vcc, *n_vee, *n_int, *aol, *r_out);
@@ -1483,13 +1468,7 @@ fn solve_nr_dc(
                     stamp_g(&mut a, dim, *n_out, *n_gnd, 1.0 / 1000.0);
                 }
                 SpiceElem::VSwitch { n1, n2, n_cp, n_cn, r_on, r_off, v_th, v_hyst, .. } => {
-                    let v_s = node_v(&x, *n1) - node_v(&x, *n2);
-                    let v_c = node_v(&x, *n_cp) - node_v(&x, *n_cn);
-                    let (g, dg_dvc) = vswitch_eval(v_c, *r_on, *r_off, *v_th, *v_hyst);
-                    let gm = dg_dvc * v_s;
-                    stamp_g(&mut a, dim, *n1, *n2, g);
-                    stamp_vccs(&mut a, dim, *n1, *n2, *n_cp, *n_cn, gm);
-                    stamp_rhs(&mut b, *n1, *n2, -gm * v_c);
+                    stamp_vswitch_mna(&mut a, &mut b, dim, &x, *n1, *n2, *n_cp, *n_cn, *r_on, *r_off, *v_th, *v_hyst);
                 }
             }
         }
@@ -1514,6 +1493,116 @@ fn solve_nr_dc(
     }
 
     Err(format!("DC Newton-Raphson failed to converge after {max_iters} iterations"))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stamp_vcvs_mna(
+    a: &mut [f64], dim: usize, row: usize, n_op: usize, n_on: usize, n_cp: usize, n_cn: usize, gain: f64,
+) {
+    if n_op > 0 { a[(n_op - 1) * dim + row] += 1.0; a[row * dim + (n_op - 1)] += 1.0; }
+    if n_on > 0 { a[(n_on - 1) * dim + row] -= 1.0; a[row * dim + (n_on - 1)] -= 1.0; }
+    if n_cp > 0 { a[row * dim + (n_cp - 1)] -= gain; }
+    if n_cn > 0 { a[row * dim + (n_cn - 1)] += gain; }
+}
+
+#[inline(never)]
+pub(crate) fn stamp_cccs_mna(a: &mut [f64], dim: usize, c_col: usize, n_op: usize, n_on: usize, gain: f64) {
+    if n_op > 0 { a[(n_op - 1) * dim + c_col] += gain; }
+    if n_on > 0 { a[(n_on - 1) * dim + c_col] -= gain; }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stamp_ccvs_mna(
+    a: &mut [f64], dim: usize, row: usize, c_col: usize, n_op: usize, n_on: usize, rm: f64,
+) {
+    if n_op > 0 { a[(n_op - 1) * dim + row] += 1.0; a[row * dim + (n_op - 1)] += 1.0; }
+    if n_on > 0 { a[(n_on - 1) * dim + row] -= 1.0; a[row * dim + (n_on - 1)] -= 1.0; }
+    a[row * dim + c_col] -= rm;
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stamp_bjt_mna(
+    a: &mut [f64], b: &mut [f64], dim: usize, x: &[f64], junc_prev: &mut Vec<f64>, j_idx: &mut usize,
+    noncon: &mut bool, iter: usize, vt: f64, gmin: f64, is_npn: bool,
+    n_c: usize, n_b: usize, n_e: usize, is: f64, bf: f64, br: f64,
+) {
+    let sign = if is_npn { 1.0 } else { -1.0 };
+    let vbe_raw = sign * (node_v(x, n_b) - node_v(x, n_e));
+    let vbc_raw = sign * (node_v(x, n_b) - node_v(x, n_c));
+    let vcrit = vt * (vt / (std::f64::consts::SQRT_2 * is.max(1e-30))).max(1.0).ln();
+    let vbe = if iter == 0 { vbe_raw.clamp(-1.0, 0.6) } else { pnjlim(vbe_raw, junc_prev[*j_idx], vt, vcrit) };
+    if (vbe - vbe_raw).abs() > 1e-5 { *noncon = true; }
+    if *j_idx == junc_prev.len() { junc_prev.push(vbe); } else { junc_prev[*j_idx] = vbe; }
+    *j_idx += 1;
+    let vbc = if iter == 0 { vbc_raw.clamp(-1.0, 0.5) } else { pnjlim(vbc_raw, junc_prev[*j_idx], vt, vcrit) };
+    if (vbc - vbc_raw).abs() > 1e-5 { *noncon = true; }
+    if *j_idx == junc_prev.len() { junc_prev.push(vbc); } else { junc_prev[*j_idx] = vbc; }
+    *j_idx += 1;
+    let ef = (vbe / vt).clamp(-80.0, 40.0).exp();
+    let er = (vbc / vt).clamp(-80.0, 40.0).exp();
+    let ifwd = is * (ef - 1.0);
+    let irev = is * (er - 1.0);
+    let gf = (is / vt) * ef + gmin;
+    let gr = (is / vt) * er + gmin;
+    let ic = sign * (ifwd - irev * (1.0 + 1.0 / br));
+    let ib = sign * (ifwd / bf + irev / br);
+    let dic_dvbe = gf;
+    let dic_dvbc = -gr * (1.0 + 1.0 / br);
+    let dib_dvbe = gf / bf;
+    let dib_dvbc = gr / br;
+    stamp_vccs(a, dim, n_c, n_e, n_b, n_e, dic_dvbe);
+    stamp_vccs(a, dim, n_c, n_e, n_b, n_c, dic_dvbc);
+    stamp_vccs(a, dim, n_b, n_e, n_b, n_e, dib_dvbe);
+    stamp_vccs(a, dim, n_b, n_e, n_b, n_c, dib_dvbc);
+    stamp_rhs(b, n_c, n_e, ic - sign * (dic_dvbe * vbe + dic_dvbc * vbc));
+    stamp_rhs(b, n_b, n_e, ib - sign * (dib_dvbe * vbe + dib_dvbc * vbc));
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stamp_mosfet_mna(
+    a: &mut [f64], b: &mut [f64], dim: usize, x: &[f64], gmin: f64, is_nmos: bool,
+    n_d: usize, n_g: usize, n_s: usize, vth: f64, kp: f64, lambda: f64,
+) {
+    let sign = if is_nmos { 1.0 } else { -1.0 };
+    let vds_raw = sign * (node_v(x, n_d) - node_v(x, n_s));
+    let (nd, ns, rev) = if vds_raw >= 0.0 { (n_d, n_s, false) } else { (n_s, n_d, true) };
+    let vgs = sign * (node_v(x, n_g) - node_v(x, ns));
+    let vds = sign * (node_v(x, nd) - node_v(x, ns));
+    let vov = vgs - vth.abs();
+    let (id_mag, gm, gds) = if vov <= 0.0 {
+        (gmin * vds, 0.0, gmin)
+    } else if vds < vov {
+        let mod_l = 1.0 + lambda * vds;
+        (kp * (vov * vds - 0.5 * vds * vds) * mod_l, kp * vds * mod_l,
+         kp * ((vov - vds) * mod_l + lambda * (vov * vds - 0.5 * vds * vds)) + gmin)
+    } else {
+        let mod_l = 1.0 + lambda * vds;
+        (0.5 * kp * vov * vov * mod_l, kp * vov * mod_l, 0.5 * kp * vov * vov * lambda + gmin)
+    };
+    let dir = if rev { -sign } else { sign };
+    let id = dir * id_mag;
+    stamp_vccs(a, dim, nd, ns, n_g, ns, gm);
+    stamp_g(a, dim, nd, ns, gds);
+    stamp_rhs(b, nd, ns, id - dir * (gm * vgs + gds * vds));
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stamp_vswitch_mna(
+    a: &mut [f64], b: &mut [f64], dim: usize, x: &[f64],
+    n1: usize, n2: usize, n_cp: usize, n_cn: usize, r_on: f64, r_off: f64, v_th: f64, v_hyst: f64,
+) {
+    let v_s = node_v(x, n1) - node_v(x, n2);
+    let v_c = node_v(x, n_cp) - node_v(x, n_cn);
+    let (g, dg_dvc) = vswitch_eval(v_c, r_on, r_off, v_th, v_hyst);
+    let gm = dg_dvc * v_s;
+    stamp_g(a, dim, n1, n2, g);
+    stamp_vccs(a, dim, n1, n2, n_cp, n_cn, gm);
+    stamp_rhs(b, n1, n2, -gm * v_c);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1626,6 +1715,7 @@ pub(crate) fn stamp_ldo(
 }
 
 /// Extract DC Operating Point results including exact per-component power & thermal rise.
+#[inline(never)]
 fn build_op_result(circuit: &Circuit, netlist: &SpiceNetlist, x: &[f64], iterations: usize) -> OpResult {
     let mut node_voltages = BTreeMap::new();
     node_voltages.insert("GND".to_string(), 0.0);
@@ -1781,6 +1871,7 @@ fn apply_param_sweep_value(circuit: &mut Circuit, target: &str, val: f64) -> Res
     Err(format!("param_sweep target '{target}' not found in parts or sources"))
 }
 
+#[inline(never)]
 fn run_param_sweep(
     circuit: &Circuit,
     target: &str,
@@ -1791,7 +1882,7 @@ fn run_param_sweep(
     probes: &[String],
 ) -> Result<ParamSweepResult, String> {
     let n_pts = points.clamp(2, 100);
-    let probe_nets: Vec<String> = if probes.is_empty() {
+    let mut probe_nets: Vec<String> = if probes.is_empty() {
         circuit
             .nets
             .iter()
@@ -1802,6 +1893,14 @@ fn run_param_sweep(
     } else {
         probes.to_vec()
     };
+    // Ensure every OpVoltageRange asserted net is sampled for yield & Cpk analysis
+    for a in &circuit.sim.assertions {
+        if let SimAssertion::OpVoltageRange { net, .. } = a
+            && !probe_nets.iter().any(|p| p.eq_ignore_ascii_case(net))
+        {
+            probe_nets.push(net.clone());
+        }
+    }
 
     let ac_cfg = circuit.sim.analyses.iter().find_map(|a| {
         if let AnalysisSpec::Ac {
@@ -2358,6 +2457,7 @@ fn summarize_samples(nominal: f64, samples: &[f64]) -> McChannelStats {
     }
 }
 
+#[inline(never)]
 fn run_monte_carlo(
     circuit: &Circuit,
     base: &SpiceNetlist,
@@ -2367,7 +2467,7 @@ fn run_monte_carlo(
     seed: u64,
     probes: &[String],
 ) -> Result<MonteCarloResult, String> {
-    let probe_nets: Vec<String> = if probes.is_empty() {
+    let mut probe_nets: Vec<String> = if probes.is_empty() {
         circuit
             .nets
             .iter()
@@ -2378,6 +2478,14 @@ fn run_monte_carlo(
     } else {
         probes.to_vec()
     };
+    // Ensure every OpVoltageRange asserted net is sampled for yield & Cpk analysis
+    for a in &circuit.sim.assertions {
+        if let SimAssertion::OpVoltageRange { net, .. } = a
+            && !probe_nets.iter().any(|p| p.eq_ignore_ascii_case(net))
+        {
+            probe_nets.push(net.clone());
+        }
+    }
 
     let mut samples: BTreeMap<String, Vec<f64>> = probe_nets
         .iter()
@@ -2404,6 +2512,8 @@ fn run_monte_carlo(
     let mut rng = McRng::new(seed);
     let mut assertions_passed = 0usize;
     let mut assertions_total = 0usize;
+    let mut runs_all_passed = 0usize;
+    let mut has_checked_assertions = false;
 
     for _run in 0..runs {
         let mut nl = base.clone();
@@ -2469,14 +2579,17 @@ fn run_monte_carlo(
             None
         };
 
+        let mut run_ok = true;
         for a in &circuit.sim.assertions {
             assertions_total += 1;
             let ok = match a {
                 SimAssertion::OpVoltageRange { net, min_v, max_v } => {
+                    has_checked_assertions = true;
                     let v = nl.node_id(net).map(|nid| node_v(&sol, nid)).unwrap_or(f64::NAN);
                     v.is_finite() && v >= *min_v && v <= *max_v
                 }
                 SimAssertion::AcCutoffRange { min_hz, max_hz, .. } => {
+                    has_checked_assertions = true;
                     run_ac_fc.is_some_and(|f| f >= *min_hz && f <= *max_hz)
                 }
                 SimAssertion::NoiseRmsRange { .. }
@@ -2488,7 +2601,12 @@ fn run_monte_carlo(
             };
             if ok {
                 assertions_passed += 1;
+            } else {
+                run_ok = false;
             }
+        }
+        if run_ok {
+            runs_all_passed += 1;
         }
     }
 
@@ -2501,6 +2619,62 @@ fn run_monte_carlo(
 
     let ac_cutoff_hz = nom_ac_fc.map(|nom| summarize_samples(nom, &ac_fc_samples));
 
+    // Compute Six-Sigma Cpk & manufacturing yield for every OpVoltageRange / AcCutoffRange assertion
+    let compute_yield = |metric: String, vals: &[f64], lsl: Option<f64>, usl: Option<f64>| -> McYieldSpec {
+        let st = summarize_samples(vals.first().copied().unwrap_or(0.0), vals);
+        let pass = vals
+            .iter()
+            .filter(|&&v| {
+                v.is_finite()
+                    && lsl.is_none_or(|lo| v >= lo)
+                    && usl.is_none_or(|hi| v <= hi)
+            })
+            .count();
+        let yield_pct = if vals.is_empty() { 0.0 } else { (pass as f64 / vals.len() as f64) * 100.0 };
+        let cpk = if st.std_dev > 1e-12 {
+            match (lsl, usl) {
+                (Some(lo), Some(hi)) => Some(((hi - st.mean) / (3.0 * st.std_dev)).min((st.mean - lo) / (3.0 * st.std_dev))),
+                (None, Some(hi)) => Some((hi - st.mean) / (3.0 * st.std_dev)),
+                (Some(lo), None) => Some((st.mean - lo) / (3.0 * st.std_dev)),
+                (None, None) => None,
+            }
+        } else if yield_pct >= 100.0 {
+            Some(99.99)
+        } else {
+            Some(0.0)
+        };
+        McYieldSpec {
+            metric,
+            lsl,
+            usl,
+            mean: st.mean,
+            std_dev: st.std_dev,
+            yield_pct,
+            cpk,
+            samples: vals.to_vec(),
+        }
+    };
+
+    let mut yields = Vec::new();
+    for a in &circuit.sim.assertions {
+        match a {
+            SimAssertion::OpVoltageRange { net, min_v, max_v } => {
+                if let Some((_, vals)) = samples.iter().find(|(k, _)| k.eq_ignore_ascii_case(net)) {
+                    yields.push(compute_yield(format!("V({net})"), vals, Some(*min_v), Some(*max_v)));
+                }
+            }
+            SimAssertion::AcCutoffRange { net, min_hz, max_hz } if !ac_fc_samples.is_empty() => {
+                yields.push(compute_yield(format!("fc({net})"), &ac_fc_samples, Some(*min_hz), Some(*max_hz)));
+            }
+            _ => {}
+        }
+    }
+    let overall_yield_pct = if has_checked_assertions && runs > 0 {
+        (runs_all_passed as f64 / runs as f64) * 100.0
+    } else {
+        100.0
+    };
+
     Ok(MonteCarloResult {
         runs,
         seed,
@@ -2509,6 +2683,9 @@ fn run_monte_carlo(
         ac_cutoff_hz,
         assertions_passed,
         assertions_total,
+        overall_yield_pct,
+        yields,
+        raw_samples: samples,
     })
 }
 
@@ -2523,6 +2700,7 @@ fn scale_spice_elem(elem: &mut SpiceElem, factor: f64) {
 }
 
 /// Deterministic sensitivity-driven Extreme Value / Worst-Case Corner Analysis in O(K + 2M) solves.
+#[inline(never)]
 fn run_worst_case_corners(
     circuit: &Circuit,
     base: &SpiceNetlist,
@@ -2532,7 +2710,7 @@ fn run_worst_case_corners(
     tol_override: Option<f64>,
     probes: &[String],
 ) -> Result<WorstCaseCornerResult, String> {
-    let probe_nets: Vec<String> = if probes.is_empty() {
+    let mut probe_nets: Vec<String> = if probes.is_empty() {
         circuit
             .nets
             .iter()
@@ -2543,6 +2721,14 @@ fn run_worst_case_corners(
     } else {
         probes.to_vec()
     };
+    // Ensure every OpVoltageRange asserted net is sampled for yield & Cpk analysis
+    for a in &circuit.sim.assertions {
+        if let SimAssertion::OpVoltageRange { net, .. } = a
+            && !probe_nets.iter().any(|p| p.eq_ignore_ascii_case(net))
+        {
+            probe_nets.push(net.clone());
+        }
+    }
 
     // Collect all tolerance-bearing component parameters (element index, label, relative tolerance)
     let mut tol_params: Vec<(usize, String, f64)> = Vec::new();
