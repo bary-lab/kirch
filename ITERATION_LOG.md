@@ -377,3 +377,14 @@
 - **`plot.rs` / `export.rs` / `panel.rs` / `main.rs` 无损去重瘦身**：
   - 抽离 `plot.rs` 公共 `draw_plot_header` / `draw_plot_box` / `draw_log_x_grid` / `draw_log_y_grid` / `draw_lin_x_grid` / `draw_lin_y_grid` / `draw_glow_polyline`；统一 `export.rs` 与 `panel.rs` 共享 Gerber 瓦片写手 `write_copper_gerber_tile` / `write_pad_flash_tile`；抽离 `check.rs` `push_diag`、`pipeline.rs` 路径/JSON 舍入助手与 `main.rs` 共享 `print_sim_summary` / `load_circuit` / `build_routed_board`，并紧凑化 `html_viewer.rs` 内联模板，回收整页 Mach-O `__TEXT` 空间，将 `release-lite` 反降 **`-16.1 KB`** 至 **`969,360 B`（`946.6 KB <= 955 KB`）**！
 - **验证状态**：**89/89** 全部测试 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **969,360 B (946.6 KB <= 955 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.14` — 元器件电应力降额审计 (`DERATE-001`) + 丝印压焊盘 (`DRC-014`) + 悬空孤铜岛 BFS 连通性清理 (`DRC-015`)
+- **IPC/NASA 元器件电应力与降额安全审计 (`src/check.rs`, `src/pipeline.rs`, `src/wasm_api.rs`, `src/main.rs`)**：
+  - 实现 `audit_component_derating` 与 `refresh_derating_with_sim`，结合 SPICE DC OP 与瞬态包络（电阻按热功耗 RMS $V_{\text{rms}}^2/R$、电容按瞬时击穿峰值 $|V_C|_{\max}$），支持贴片/直插默认额定值（`0402: 62.5 mW`、`0603: 100 mW`、`0805: 125 mW`、`1206: 250 mW`、`2512: 1.0 W`）及 `.kirch` 显式 `p_rated=` / `v_rated=` / `i_rated=` 属性。
+  - 电阻超 `70%` 发 Warning、超 `100%` 发 Error；电容超 `80%` 发 Warning、超 `100%` 发 Error（规则码 `DERATE-001`）；同步输出结构化 `derating` JSON（`compliant`, `worst_designator`, `worst_stress_pct`, `items`）至 `build`/`eval`/`wasm_api`，全部 5 个内置示例工程 0 误报。
+- **丝印压焊盘 (`DRC-014`) 与悬空孤铜岛连通性修剪 (`src/pcb_render.rs`, `src/pcb.rs`, `src/check.rs`, `src/dfm.rs`)**：
+  - 新增 **`DRC-014`**（Silk-over-Pad）：检测双面丝印位号包围盒与同面 SMD 焊盘阻焊开窗（`+0.05 mm`）重叠，并在 `--autofix` 时自动重排避让。
+  - 将 `generate_copper_pours` 升级为 `prune_floating_copper_islands`（基于同网焊盘、热焊盘花焊、过孔与同层走线锚点的 BFS 连通分量清理），彻底移除任意面积被走线围死的悬空死铜 EMI 天线；新增 **`DRC-015`** 检测未修剪悬空孤铜，并在 `dfm_summary` JSON 记录 `dead_copper_islands_removed`。
+- **验证状态**：**91/91** 全部测试通过（突破 90+ 里程碑）+ 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,920 B (962.8 KB <= 970 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

@@ -137,8 +137,18 @@ pub fn generate_copper_pours(circuit: &Circuit, board: &mut PcbBoard) {
             clear_rect(&mut cells, cols, rows, ko.rect.expand(clearance));
         }
 
-        // 5. Remove small isolated dead-copper islands (< 2.5 mm^2)
-        prune_dead_islands(&mut cells, cols, rows, 62);
+        // 5. Remove floating/unconnected dead-copper islands (BFS connectivity to same-net pads/vias/spokes/traces) & tiny slivers (< 2.5 mm^2)
+        let dead_islands_removed = prune_floating_copper_islands(
+            board,
+            net_idx,
+            layer,
+            &thermal_spokes,
+            &mut cells,
+            cols,
+            rows,
+            POUR_RES_MM,
+            62,
+        );
 
         board.pours.push(CopperPour {
             net_idx,
@@ -148,6 +158,7 @@ pub fn generate_copper_pours(circuit: &Circuit, board: &mut PcbBoard) {
             rows,
             cells,
             thermal_spokes,
+            dead_islands_removed,
         });
     }
 }
@@ -203,10 +214,101 @@ fn clear_segment(cells: &mut [bool], cols: usize, rows: usize, tr: &TraceSegment
     }
 }
 
-fn prune_dead_islands(cells: &mut [bool], cols: usize, rows: usize, min_cells: usize) {
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn build_pour_anchors(
+    board: &PcbBoard,
+    net_idx: usize,
+    layer: CopperLayer,
+    thermal_spokes: &[TraceSegment],
+    cols: usize,
+    rows: usize,
+    res: f64,
+) -> Vec<bool> {
+    let mut anchored = vec![false; cols * rows];
+    let mark_circle = |anc: &mut [bool], cx: f64, cy: f64, rad: f64| {
+        let x0 = (((cx - rad) / res).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+        let x1 = (((cx + rad) / res).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+        let y0 = (((cy - rad) / res).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+        let y1 = (((cy + rad) / res).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+        let r2 = rad * rad;
+        for y in y0..=y1 {
+            let dy = (y as f64 + 0.5) * res - cy;
+            for x in x0..=x1 {
+                let dx = (x as f64 + 0.5) * res - cx;
+                if dx * dx + dy * dy <= r2 {
+                    anc[y * cols + x] = true;
+                }
+            }
+        }
+    };
+
+    for v in &board.vias {
+        if v.net_idx == net_idx {
+            mark_circle(&mut anchored, v.x, v.y, v.size * 0.5 + res * 1.2);
+        }
+    }
+    for sp in thermal_spokes {
+        mark_circle(&mut anchored, sp.x1, sp.y1, sp.width * 0.5 + res * 1.5);
+    }
+    for pad in &board.pads {
+        if pad.net_idx == Some(net_idx) && pad.on_layer(layer) {
+            let r = pad.rect().expand(res * 1.5);
+            let x0 = ((r.min_x / res).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+            let x1 = ((r.max_x / res).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+            let y0 = ((r.min_y / res).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+            let y1 = ((r.max_y / res).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    anchored[y * cols + x] = true;
+                }
+            }
+        }
+    }
+    for tr in &board.traces {
+        if tr.net_idx == net_idx && tr.layer == layer {
+            let a = Point::new(tr.x0, tr.y0);
+            let b = Point::new(tr.x1, tr.y1);
+            let rad = tr.width * 0.5 + res * 1.2;
+            let x0 = (((tr.x0.min(tr.x1) - rad) / res).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+            let x1 = (((tr.x0.max(tr.x1) + rad) / res).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+            let y0 = (((tr.y0.min(tr.y1) - rad) / res).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+            let y1 = (((tr.y0.max(tr.y1) + rad) / res).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+            for y in y0..=y1 {
+                let wy = (y as f64 + 0.5) * res;
+                for x in x0..=x1 {
+                    let wx = (x as f64 + 0.5) * res;
+                    if point_to_segment_dist(Point::new(wx, wy), a, b) <= rad {
+                        anchored[y * cols + x] = true;
+                    }
+                }
+            }
+        }
+    }
+    anchored
+}
+
+/// BFS flood-fill pruning of unconnected (floating EMI antenna) and sub-minimum copper pour islands.
+/// Returns the number of dead/floating copper islands removed.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn prune_floating_copper_islands(
+    board: &PcbBoard,
+    net_idx: usize,
+    layer: CopperLayer,
+    thermal_spokes: &[TraceSegment],
+    cells: &mut [bool],
+    cols: usize,
+    rows: usize,
+    res: f64,
+    min_cells: usize,
+) -> usize {
+    let anchored = build_pour_anchors(board, net_idx, layer, thermal_spokes, cols, rows, res);
+    let any_anchor = anchored.iter().any(|&a| a);
     let mut visited = vec![false; cols * rows];
     let mut queue = VecDeque::new();
     let mut comp = Vec::new();
+    let mut removed = 0usize;
 
     for start in 0..(cols * rows) {
         if !cells[start] || visited[start] {
@@ -215,9 +317,13 @@ fn prune_dead_islands(cells: &mut [bool], cols: usize, rows: usize, min_cells: u
         visited[start] = true;
         queue.push_back(start);
         comp.clear();
+        let mut connected = false;
 
         while let Some(idx) = queue.pop_front() {
             comp.push(idx);
+            if anchored[idx] {
+                connected = true;
+            }
             let x = idx % cols;
             let y = idx / cols;
             let nbrs = [
@@ -234,12 +340,71 @@ fn prune_dead_islands(cells: &mut [bool], cols: usize, rows: usize, min_cells: u
             }
         }
 
-        if comp.len() < min_cells {
+        if comp.len() < min_cells || (any_anchor && !connected) {
             for &idx in &comp {
                 cells[idx] = false;
             }
+            removed += 1;
         }
     }
+    removed
+}
+
+/// Count unpruned floating (electrically isolated) copper islands remaining in a `CopperPour`.
+#[inline(never)]
+pub fn count_floating_copper_islands(board: &PcbBoard, pour: &CopperPour) -> usize {
+    let cols = pour.cols;
+    let rows = pour.rows;
+    if cols == 0 || rows == 0 || pour.cells.len() != cols * rows {
+        return 0;
+    }
+    let anchored = build_pour_anchors(
+        board,
+        pour.net_idx,
+        pour.layer,
+        &pour.thermal_spokes,
+        cols,
+        rows,
+        pour.resolution_mm,
+    );
+    if !anchored.iter().any(|&a| a) {
+        return 0;
+    }
+    let mut visited = vec![false; cols * rows];
+    let mut queue = VecDeque::new();
+    let mut floating = 0usize;
+
+    for start in 0..(cols * rows) {
+        if !pour.cells[start] || visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        queue.push_back(start);
+        let mut connected = false;
+        while let Some(idx) = queue.pop_front() {
+            if anchored[idx] {
+                connected = true;
+            }
+            let x = idx % cols;
+            let y = idx / cols;
+            let nbrs = [
+                (x > 0).then(|| idx - 1),
+                (x + 1 < cols).then(|| idx + 1),
+                (y > 0).then(|| idx - cols),
+                (y + 1 < rows).then(|| idx + cols),
+            ];
+            for n in nbrs.into_iter().flatten() {
+                if pour.cells[n] && !visited[n] {
+                    visited[n] = true;
+                    queue.push_back(n);
+                }
+            }
+        }
+        if !connected {
+            floating += 1;
+        }
+    }
+    floating
 }
 
 /// Automatically place component silkscreen reference designators avoiding all pads, vias, board edges, and other labels.

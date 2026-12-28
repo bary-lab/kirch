@@ -6,14 +6,16 @@ use crate::circuit::{Circuit, NetClass, SourceKind};
 use crate::library::{PartKind, PinElecType};
 use crate::math::{Point, point_to_segment_dist, segment_to_rect_dist, segment_to_segment_dist};
 use crate::pcb::{CopperLayer, PcbBoard, auto_place_pcb};
-use crate::pcb_render::{generate_copper_pours, place_silkscreen_labels};
+use crate::pcb_render::{
+    count_floating_copper_islands, generate_copper_pours, place_silkscreen_labels,
+};
 use crate::router::route_pcb;
 use crate::si::{
     IrDropReport, SignalIntegrityReport, TraceAmpacityReport, analyze_signal_integrity,
     copper_trace_resistance_ohm, ipc2221_ampacity_a, ipc2221_min_width_mm, ipc2221_temp_rise_c,
     ipc2221b_min_clearance_mm, via_resistance_ohm,
 };
-use crate::spice::{OpResult, PartPower, run_dc_op};
+use crate::spice::{OpResult, PartPower, SimReport, TransientResult, run_dc_op};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -46,6 +48,26 @@ fn push_diag(out: &mut Vec<Diagnostic>, code: &str, severity: Severity, message:
     });
 }
 
+/// Electrical stress & IPC/NASA derating audit record for a single component.
+#[derive(Debug, Clone)]
+pub struct ComponentDerating {
+    pub designator: String,
+    pub metric: String,
+    pub actual: f64,
+    pub rated: f64,
+    pub stress_pct: f64,
+    pub status: String,
+}
+
+/// Aggregated component electrical stress derating summary (`DERATE-001`).
+#[derive(Debug, Clone, Default)]
+pub struct DeratingSummary {
+    pub items: Vec<ComponentDerating>,
+    pub worst_designator: Option<String>,
+    pub worst_stress_pct: f64,
+    pub compliant: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct EvalReport {
     pub erc: Vec<Diagnostic>,
@@ -53,6 +75,7 @@ pub struct EvalReport {
     pub thermal: Vec<Diagnostic>,
     pub si_diags: Vec<Diagnostic>,
     pub si: SignalIntegrityReport,
+    pub derating: DeratingSummary,
     pub part_powers: Vec<PartPower>,
     pub total_power_w: f64,
     pub autofix_attempts: usize,
@@ -603,6 +626,37 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
         }
     }
 
+    // 13. Fab CAM DRC-014: Silk-over-Pad (same-side silkscreen overlapping SMD soldermask opening +0.05mm)
+    for lbl in &board.silk_labels {
+        let bb = lbl.bbox();
+        let side = if lbl.bottom { "B.SilkS" } else { "F.SilkS" };
+        for pad in &board.pads {
+            if pad.is_through_hole() || pad.on_bottom != lbl.bottom {
+                continue;
+            }
+            if bb.intersects(pad.rect().expand(0.05)) {
+                push_diag(&mut diags, "DRC-014", Severity::Warning, format!(
+                        "Silk-over-pad: '{}' ({side}) overlaps SMD soldermask opening {}.{} (+0.05mm)",
+                        lbl.text,
+                        circuit.parts[pad.part_idx].designator,
+                        pad.pin_name
+                    ));
+            }
+        }
+    }
+
+    // 14. Fab CAM DRC-015: Floating / unconnected dead copper pour islands (EMI antenna risk)
+    for pour in &board.pours {
+        let floating = count_floating_copper_islands(board, pour);
+        if floating > 0 {
+            push_diag(&mut diags, "DRC-015", Severity::Warning, format!(
+                    "Floating dead copper pour on {} ({}): {floating} unconnected island(s) — prune or stitch via",
+                    pour.layer.kicad_name(),
+                    circuit.nets[pour.net_idx].name
+                ));
+        }
+    }
+
     diags
 }
 
@@ -782,8 +836,8 @@ pub fn evaluate_hardware(
             }
         }
 
-        // First try silkscreen-only fix if only DRC-008 exists
-        let only_silk = drc.iter().all(|d| d.code == "DRC-008");
+        // First try silkscreen-only fix if only silkscreen overlap exists
+        let only_silk = drc.iter().all(|d| d.code == "DRC-008" || d.code == "DRC-014");
         if only_silk {
             place_silkscreen_labels(circuit, board);
             autofix_attempts += 1;
@@ -823,6 +877,10 @@ pub fn evaluate_hardware(
     let mut total_power_w = 0.0;
     let mut net_currents: BTreeMap<usize, f64> = BTreeMap::new();
     let mut op_voltages: BTreeMap<String, f64> = BTreeMap::new();
+    let mut derating = DeratingSummary {
+        compliant: true,
+        ..DeratingSummary::default()
+    };
     if !circuit.sim.sources.is_empty()
         && let Ok(op) = run_dc_op(circuit)
     {
@@ -842,6 +900,9 @@ pub fn evaluate_hardware(
                     ));
             }
         }
+        let (der_sum, der_diags) = audit_component_derating(circuit, Some(&op), &[]);
+        derating = der_sum;
+        thermal.extend(der_diags);
         part_powers = op.part_powers;
     }
 
@@ -1005,11 +1066,299 @@ pub fn evaluate_hardware(
         thermal,
         si_diags,
         si,
+        derating,
         part_powers,
         total_power_w,
         autofix_attempts,
         autofix_applied,
     }
+}
+
+/// Standard IPC/EIA resistor rated power (Watts) by package footprint.
+pub fn default_resistor_power_w(footprint: &str, is_tht: bool) -> f64 {
+    let fp = footprint.to_ascii_lowercase();
+    if fp.contains("0402") {
+        0.0625
+    } else if fp.contains("0603") {
+        0.100
+    } else if fp.contains("0805") {
+        0.125
+    } else if fp.contains("1206") {
+        0.250
+    } else if fp.contains("2512") {
+        1.000
+    } else if is_tht {
+        0.250
+    } else {
+        0.125
+    }
+}
+
+/// Standard MLCC / electrolytic capacitor default rated voltage (Volts) by package & value.
+pub fn default_capacitor_voltage_v(footprint: &str, cap_f: Option<f64>) -> f64 {
+    let fp = footprint.to_ascii_lowercase();
+    let small = cap_f.is_some_and(|c| c <= 220e-9);
+    if fp.contains("0402") {
+        if small { 25.0 } else { 16.0 }
+    } else if fp.contains("0603") {
+        if small { 50.0 } else { 25.0 }
+    } else if small {
+        50.0
+    } else {
+        25.0
+    }
+}
+
+/// Return `(v_peak, v_rms)` across pins 0 and 1 of `part_idx` from DC OP and any transient waveforms.
+fn pin_pair_voltage_peak_and_rms(
+    circuit: &Circuit,
+    part_idx: usize,
+    op: Option<&OpResult>,
+    transients: &[TransientResult],
+) -> Option<(f64, f64)> {
+    let na = circuit.pin_net(part_idx, 0)?;
+    let nb = circuit.pin_net(part_idx, 1)?;
+    let name_a = &circuit.nets[na].name;
+    let name_b = &circuit.nets[nb].name;
+    let gnd_a = circuit.nets[na].is_ground;
+    let gnd_b = circuit.nets[nb].is_ground;
+
+    let mut v_peak = 0.0_f64;
+    let mut v_rms = 0.0_f64;
+    let mut found = false;
+    if let Some(op_r) = op {
+        let va = if gnd_a {
+            0.0
+        } else {
+            op_r.node_voltages.get(name_a).copied().unwrap_or(0.0)
+        };
+        let vb = if gnd_b {
+            0.0
+        } else {
+            op_r.node_voltages.get(name_b).copied().unwrap_or(0.0)
+        };
+        let dv = (va - vb).abs();
+        v_peak = v_peak.max(dv);
+        v_rms = v_rms.max(dv);
+        found = true;
+    }
+
+    for tr in transients {
+        let ta = if gnd_a { None } else { tr.traces.get(name_a) };
+        let tb = if gnd_b { None } else { tr.traces.get(name_b) };
+        let mut sum_sq = 0.0_f64;
+        let mut n = 0usize;
+        match (ta, tb, gnd_a, gnd_b) {
+            (Some(va), Some(vb), _, _) => {
+                for (&a, &b) in va.iter().zip(vb.iter()) {
+                    let dv = (a - b).abs();
+                    v_peak = v_peak.max(dv);
+                    sum_sq += dv * dv;
+                    n += 1;
+                }
+            }
+            (Some(va), None, _, true) => {
+                for &a in va {
+                    let dv = a.abs();
+                    v_peak = v_peak.max(dv);
+                    sum_sq += dv * dv;
+                    n += 1;
+                }
+            }
+            (None, Some(vb), true, _) => {
+                for &b in vb {
+                    let dv = b.abs();
+                    v_peak = v_peak.max(dv);
+                    sum_sq += dv * dv;
+                    n += 1;
+                }
+            }
+            _ => {}
+        }
+        if n > 0 {
+            v_rms = v_rms.max((sum_sq / (n as f64)).sqrt());
+            found = true;
+        }
+    }
+    found.then_some((v_peak, v_rms))
+}
+
+/// Audit component electrical stress derating (`DERATE-001`) across DC OP and transient peak envelopes:
+/// - Resistors: package rated power (or explicit `p_rated`), Warning > 70%, Error > 100%
+/// - Capacitors: package default voltage (or explicit `v_rated`), Warning > 80%, Error > 100%
+/// - Explicit `i_rated` current check: Warning > 80%, Error > 100%
+#[inline(never)]
+pub fn audit_component_derating(
+    circuit: &Circuit,
+    op: Option<&OpResult>,
+    transients: &[TransientResult],
+) -> (DeratingSummary, Vec<Diagnostic>) {
+    let mut items = Vec::new();
+    let mut diags = Vec::new();
+    let mut worst_des: Option<String> = None;
+    let mut worst_pct = 0.0_f64;
+    let mut compliant = true;
+
+    for (pi, part) in circuit.parts.iter().enumerate() {
+        let is_tht = part.spec.pins.iter().any(|p| p.drill.is_some());
+        match part.spec.kind {
+            PartKind::Resistor => {
+                let r = part.numeric_value.unwrap_or(1000.0).max(1e-6);
+                let mut p_actual = op
+                    .and_then(|o| o.part_powers.iter().find(|pp| pp.designator == part.designator))
+                    .map(|pp| pp.power_w)
+                    .unwrap_or(0.0);
+                if let Some((_, v_rms)) = pin_pair_voltage_peak_and_rms(circuit, pi, op, transients) {
+                    p_actual = p_actual.max((v_rms * v_rms) / r);
+                }
+                let p_rated = part
+                    .param("p_rated")
+                    .unwrap_or_else(|| default_resistor_power_w(&part.spec.footprint_name, is_tht))
+                    .max(1e-6);
+                let pct = (p_actual / p_rated) * 100.0;
+                let status = if pct > 100.0 {
+                    compliant = false;
+                    push_diag(&mut diags, "DERATE-001", Severity::Error, format!(
+                        "Resistor {} ({}) power overload: {:.1}mW > 100% of rated {:.1}mW ({pct:.1}%)",
+                        part.designator, part.spec.footprint_name, p_actual * 1000.0, p_rated * 1000.0
+                    ));
+                    "error"
+                } else if pct > 70.0 {
+                    compliant = false;
+                    push_diag(&mut diags, "DERATE-001", Severity::Warning, format!(
+                        "Resistor {} ({}) exceeds 70% power derating: {:.1}mW / {:.1}mW ({pct:.1}%)",
+                        part.designator, part.spec.footprint_name, p_actual * 1000.0, p_rated * 1000.0
+                    ));
+                    "warning"
+                } else {
+                    "pass"
+                };
+                if pct > worst_pct {
+                    worst_pct = pct;
+                    worst_des = Some(part.designator.clone());
+                }
+                items.push(ComponentDerating {
+                    designator: part.designator.clone(),
+                    metric: "power_w".to_string(),
+                    actual: p_actual,
+                    rated: p_rated,
+                    stress_pct: pct,
+                    status: status.to_string(),
+                });
+            }
+            PartKind::Capacitor => {
+                let Some((vp, _)) = pin_pair_voltage_peak_and_rms(circuit, pi, op, transients) else {
+                    continue;
+                };
+                let v_rated = part
+                    .param("v_rated")
+                    .unwrap_or_else(|| {
+                        default_capacitor_voltage_v(&part.spec.footprint_name, part.numeric_value)
+                    })
+                    .max(0.1);
+                let pct = (vp / v_rated) * 100.0;
+                let status = if pct > 100.0 {
+                    compliant = false;
+                    push_diag(&mut diags, "DERATE-001", Severity::Error, format!(
+                        "Capacitor {} ({}) overvoltage: {vp:.2}V > rated {v_rated:.1}V ({pct:.1}%)",
+                        part.designator, part.spec.footprint_name
+                    ));
+                    "error"
+                } else if pct > 80.0 {
+                    compliant = false;
+                    push_diag(&mut diags, "DERATE-001", Severity::Warning, format!(
+                        "Capacitor {} ({}) exceeds 80% voltage derating: {vp:.2}V / {v_rated:.1}V ({pct:.1}%)",
+                        part.designator, part.spec.footprint_name
+                    ));
+                    "warning"
+                } else {
+                    "pass"
+                };
+                if pct > worst_pct {
+                    worst_pct = pct;
+                    worst_des = Some(part.designator.clone());
+                }
+                items.push(ComponentDerating {
+                    designator: part.designator.clone(),
+                    metric: "voltage_v".to_string(),
+                    actual: vp,
+                    rated: v_rated,
+                    stress_pct: pct,
+                    status: status.to_string(),
+                });
+            }
+            _ => {
+                if let Some(i_rated) = part.param("i_rated")
+                    && i_rated > 1e-6
+                    && let Some(op_r) = op
+                {
+                    let mut i_peak = 0.0_f64;
+                    if let Some(pp) = op_r.part_powers.iter().find(|p| p.designator == part.designator) {
+                        i_peak = i_peak.max(pp.current_a.abs());
+                    }
+                    let ikey = format!("I({})", part.designator);
+                    for tr in transients {
+                        if let Some(vals) = tr.traces.get(&ikey) {
+                            for &v in vals {
+                                i_peak = i_peak.max(v.abs());
+                            }
+                        }
+                    }
+                    let pct = (i_peak / i_rated) * 100.0;
+                    let status = if pct > 100.0 {
+                        compliant = false;
+                        push_diag(&mut diags, "DERATE-001", Severity::Error, format!(
+                            "Part {} current overload: {i_peak:.3}A > rated {i_rated:.3}A ({pct:.1}%)",
+                            part.designator
+                        ));
+                        "error"
+                    } else if pct > 80.0 {
+                        compliant = false;
+                        push_diag(&mut diags, "DERATE-001", Severity::Warning, format!(
+                            "Part {} exceeds 80% current derating: {i_peak:.3}A / {i_rated:.3}A ({pct:.1}%)",
+                            part.designator
+                        ));
+                        "warning"
+                    } else {
+                        "pass"
+                    };
+                    if pct > worst_pct {
+                        worst_pct = pct;
+                        worst_des = Some(part.designator.clone());
+                    }
+                    items.push(ComponentDerating {
+                        designator: part.designator.clone(),
+                        metric: "current_a".to_string(),
+                        actual: i_peak,
+                        rated: i_rated,
+                        stress_pct: pct,
+                        status: status.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    (
+        DeratingSummary {
+            items,
+            worst_designator: worst_des,
+            worst_stress_pct: worst_pct,
+            compliant,
+        },
+        diags,
+    )
+}
+
+/// Re-run component derating audit incorporating transient waveform peak envelopes from `sim`.
+pub fn refresh_derating_with_sim(circuit: &Circuit, sim: &SimReport, eval: &mut EvalReport) {
+    if sim.op.is_none() && sim.transients.is_empty() {
+        return;
+    }
+    eval.thermal.retain(|d| d.code != "DERATE-001");
+    let (der, diags) = audit_component_derating(circuit, sim.op.as_ref(), &sim.transients);
+    eval.derating = der;
+    eval.thermal.extend(diags);
 }
 
 /// Audit AC loop-stability margins (`SIM-STAB` when Phase Margin < 45°, Gain Margin < 6 dB,

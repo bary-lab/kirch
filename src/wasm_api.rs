@@ -1,7 +1,9 @@
 //! Browser WASM & in-memory public API (zero external dependencies, zero filesystem I/O).
 //! Compiles cleanly on both native targets and `wasm32-unknown-unknown`.
 
-use crate::check::{autofix_high_current_net_widths, evaluate_hardware, run_erc};
+use crate::check::{
+    autofix_high_current_net_widths, evaluate_hardware, refresh_derating_with_sim, run_erc,
+};
 use crate::circuit::{AnalysisSpec, NetClass};
 use crate::dfm::{analyze_dfm, dfm_to_json};
 use crate::diff::{diff_circuits, diff_to_json};
@@ -14,7 +16,7 @@ use crate::kicad_sch::import_kicad_sch_to_dsl;
 use crate::library::PartKind;
 use crate::pcb::auto_place_pcb;
 use crate::pcb_render::{generate_copper_pours, place_silkscreen_labels};
-use crate::pipeline::{diag_to_json, si_to_json, sim_to_json};
+use crate::pipeline::{derating_to_json, diag_to_json, si_to_json, sim_to_json};
 use crate::router::route_pcb;
 use crate::schematic::{layout_schematic, render_schematic_svg_string};
 use crate::si::compute_stackup_summary;
@@ -59,7 +61,8 @@ pub fn evaluate_dsl_json(dsl: &str, autofix: bool) -> Result<String, String> {
     route_pcb(&circuit, &mut board, 8);
     generate_copper_pours(&circuit, &mut board);
     place_silkscreen_labels(&circuit, &mut board);
-    let eval = evaluate_hardware(&circuit, &mut board, autofix);
+    let mut eval = evaluate_hardware(&circuit, &mut board, autofix);
+    refresh_derating_with_sim(&circuit, &sim, &mut eval);
 
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let passed = eval.drc_errors() == 0
@@ -91,6 +94,7 @@ pub fn evaluate_dsl_json(dsl: &str, autofix: bool) -> Result<String, String> {
         ("erc", Json::Array(eval.erc.iter().map(diag_to_json).collect())),
         ("drc", Json::Array(eval.drc.iter().map(diag_to_json).collect())),
         ("thermal", Json::Array(eval.thermal.iter().map(diag_to_json).collect())),
+        ("derating", derating_to_json(&eval.derating)),
         ("si_diagnostics", Json::Array(eval.si_diags.iter().map(diag_to_json).collect())),
         ("dfm_summary", dfm_to_json(&analyze_dfm(&circuit, Some(&board), 10))),
     ]);

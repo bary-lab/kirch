@@ -1,6 +1,6 @@
 # `kirch` — AI-Native Closed-Loop Hardware EDA Engine in Pure Rust
 
-> **One `947 KB` zero-dependency `#![forbid(unsafe_code)]` pure-Rust binary + Browser `wasm32` API** taking declarative parameterized hierarchical circuits (`subckt` with `$param` + 44 built-in parts incl. `sw`/`tp_1mm`/BGA-16/QFN-32 + double-sided `@bottom` SMT + native KiCad `.kicad_mod` & `.kicad_sch` importers) all the way from **instant zero-sim diagnostics (`kirch inspect`) & DFM/BOM cost + physical mass/CoG + ICT test coverage + IPC-7525 stencil audit (`kirch bom`) → schematic → real MNA SPICE simulation (DC/AC with Bode Phase/Gain Margin `SIM-STAB` & PDN Target Impedance/Anti-Resonance `SI-PDN` + `pdn_impedance.png`/Transient with PWM breakpoint clamping/2-Port S-Parameters & Touchstone `.s2p`/Parametric Sweep/Temp/Monte Carlo/Deterministic Worst-Case Corner/Noise PSD/FFT THD+SFDR+ENOB/Coupled Inductors `K`/PWL/Switching Buck DC-DC) → multi-layer 45° PCB auto-layout, BGA dog-bone via fanout, trombone length-matching, DRC-safe GND via stitching (`stitch_gnd`), courtyard overlap autofix (`DRC-010`), fab CAM audit (`DRC-011` Annular Ring / `DRC-012` Solder Mask Dam / `DRC-013` Acid Trap), keepouts & teardrops → IPC-2141 Impedance + IPC-2221 Trace Ampacity, DC IR-Drop (`SI-IRDROP`) & Voltage-Aware HV Clearance (`DRC-HV`) + Parallel-Run Crosstalk/3W Rule (`SI-004`) → semantic hardware diff (`kirch diff`) → multi-board V-score PCB Panelization (`kirch panel`, incl. `F/B.Paste` & `B.SilkS`) → 1-click JLCPCB/PCBWay `fab_gerber.zip`, full Gerber/Excellon/IPC-D-356/BOM/CPL, factory-ready SMT `assembly_top/bot.svg`, standard SPICE3 `.cir` & Touchstone `.s2p`, native KiCad projects, double-sided 2D `pcb_bottom.png` & binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
+> **One `963 KB` zero-dependency `#![forbid(unsafe_code)]` pure-Rust binary + Browser `wasm32` API** taking declarative parameterized hierarchical circuits (`subckt` with `$param` + 44 built-in parts incl. `sw`/`tp_1mm`/BGA-16/QFN-32 + double-sided `@bottom` SMT + native KiCad `.kicad_mod` & `.kicad_sch` importers) all the way from **instant zero-sim diagnostics (`kirch inspect`) & DFM/BOM cost + physical mass/CoG + ICT test coverage + IPC-7525 stencil audit (`kirch bom`) → schematic → real MNA SPICE simulation (DC/AC with Bode Phase/Gain Margin `SIM-STAB`, PDN Target Impedance/Anti-Resonance `SI-PDN` + `pdn_impedance.png`, & IPC/NASA Component Electrical Stress Derating `DERATE-001`/Transient with PWM breakpoint clamping/2-Port S-Parameters & Touchstone `.s2p`/Parametric Sweep/Temp/Monte Carlo/Deterministic Worst-Case Corner/Noise PSD/FFT THD+SFDR+ENOB/Coupled Inductors `K`/PWL/Switching Buck DC-DC) → multi-layer 45° PCB auto-layout, BGA dog-bone via fanout, trombone length-matching, DRC-safe GND via stitching (`stitch_gnd`), courtyard overlap autofix (`DRC-010`), full fab CAM audit (`DRC-011` Annular Ring / `DRC-012` Solder Mask Dam / `DRC-013` Acid Trap / `DRC-014` Silk-over-Pad / `DRC-015` Dead Copper BFS Pruning), keepouts & teardrops → IPC-2141 Impedance + IPC-2221 Trace Ampacity, DC IR-Drop (`SI-IRDROP`) & Voltage-Aware HV Clearance (`DRC-HV`) + Parallel-Run Crosstalk/3W Rule (`SI-004`) → semantic hardware diff (`kirch diff`) → multi-board V-score PCB Panelization (`kirch panel`, incl. `F/B.Paste` & `B.SilkS`) → 1-click JLCPCB/PCBWay `fab_gerber.zip`, full Gerber/Excellon/IPC-D-356/BOM/CPL, factory-ready SMT `assembly_top/bot.svg`, standard SPICE3 `.cir` & Touchstone `.s2p`, native KiCad projects, double-sided 2D `pcb_bottom.png` & binary 3D `.glb` assemblies, and zero-CDN interactive HTML5 PCB viewers**.
 
 [简体中文文档 (README_CN.md)](README_CN.md) · [Competitor Analysis](COMPETITOR_ANALYSIS.md) · [Benchmark Report](BENCHMARK_REPORT.md) · [Iteration Log](ITERATION_LOG.md)
 
@@ -24,14 +24,14 @@
 
 ## Why `kirch`?
 
-Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 947 KB Rust binary** with **zero external crates, compiler-enforced `#![forbid(unsafe_code)]`, zero production `.unwrap()/.expect()`, a browser-ready `wasm32` public API (`wasm_api`), and zero runtime dependencies**:
+Existing EDA toolchains force AI agents and engineers into fragmented multi-gigabyte glue stacks (`KiCad 6GB+` + `ngspice C` + `FreeRouting JVM` + `Python/Node scripts`). **`kirch`** fuses the entire electrical, physical, and 3D verification loop into **one self-contained 963 KB Rust binary** with **zero external crates, compiler-enforced `#![forbid(unsafe_code)]`, zero production `.unwrap()/.expect()`, a browser-ready `wasm32` public API (`wasm_api`), and zero runtime dependencies**:
 
-| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.13)** |
+| Capability | Legacy Stack (`KiCad + ngspice + FreeRouting`) | Modern Code-EDA (`atopile / tscircuit / SKiDL`) | **`kirch` (v2.5.14)** |
 | :--- | :--- | :--- | :--- |
-| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **947 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, Browser `wasm_api`** |
+| **Binary / Footprint** | 6–10 GB + C++ + JVM | 150–300 MB Python/Node runtime | **963 KB (`release-lite`), 0 deps, `#![forbid(unsafe_code)]`, Browser `wasm_api`** |
 | **Circuit DSL & Library** | GUI / verbose netlists | Python / TSX boilerplate | **Parameterized `subckt` + 44 parts (`sw`/`tp_1mm`/BGA-16/QFN-32) + `@bottom` SMT + `.kicad_mod`/`.kicad_sch`** |
-| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA + PDN Target Z (`SI-PDN` + PNG) + Bode PM/GM (`SIM-STAB`) + Corner + `.s2p`/`.cir`** |
-| **High-Speed SI & CAM** | Manual / external tools | External handoff or partial | **IPC-2141 `Z0`/`Zdiff` + IPC-2221 IR-Drop/HV (`DRC-HV`) + Fab CAM (`DRC-011/012/013`, `DFM-PASTE`)** |
+| **Real SPICE Engine** | External `ngspice` | External or WASM glue | **Native MNA + PDN (`SI-PDN`) + Bode (`SIM-STAB`) + Derating (`DERATE-001`) + Corner + `.s2p`/`.cir`** |
+| **High-Speed SI & CAM** | Manual / external tools | External handoff or partial | **IPC-2141 `Z0`/`Zdiff` + IPC-2221 IR-Drop/HV (`DRC-HV`) + Full Fab CAM (`DRC-011..015`, `DFM-PASTE`)** |
 | **Visual & 3D Interop** | GUI screenshots / STEP | Browser / headless Chrome | **Double-Sided SDF PNG (`pcb_top/bottom`) + SMT `assembly_top/bot.svg` + 3D `.glb` + HTML5 Inspector** |
 | **AI Closed Loop** | Manual | Partial | **`kirch inspect` + `kirch bom` DFM/Cost/Mass/CoG/ICT/Stencil + `eval --autofix` + `kirch diff` + 5-tool MCP** |
 | **Manufacturing Output** | KiCad / Gerber | Via KiCad or custom | **V-Score Panelizer (`F/B.Paste`, `B.SilkS`) + `fab_gerber.zip` + Full Gerber/Excellon/IPC-D-356/BOM/CPL/KiCad/GLB** |
@@ -71,7 +71,7 @@ Existing EDA toolchains force AI agents and engineers into fragmented multi-giga
 
 ## Quick Start
 
-### Build Ultra-Compact Single Binary (`947 KB`)
+### Build Ultra-Compact Single Binary (`963 KB`)
 
 ```bash
 cargo build --profile release-lite

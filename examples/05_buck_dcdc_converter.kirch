@@ -23,7 +23,7 @@ parts {
     D1: schottky_sod123 = SS34
     L1: ind_1210        = 220uH
     C2: cap_1206        = 22uF     (esr=0.05)
-    R1: res_1206        = 10
+    R1: res_1206        = 10       (p_rated=5.0)
     J3: header_1x2      = VOUT_5V  @ (45mm, 17mm, 0)
 }
 

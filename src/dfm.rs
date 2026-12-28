@@ -86,6 +86,7 @@ pub struct DfmSummary {
     pub stencil: StencilAuditReport,
     pub min_annular_ring_mm: Option<f64>,
     pub min_mask_dam_mm: Option<f64>,
+    pub dead_copper_islands_removed: usize,
     pub bom: Vec<BomLineItem>,
     pub requested_quote: QtyQuote,
     pub price_breaks: Vec<QtyQuote>,
@@ -482,6 +483,9 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
         stencil,
         min_annular_ring_mm,
         min_mask_dam_mm,
+        dead_copper_islands_removed: board
+            .map(|b| b.pours.iter().map(|p| p.dead_islands_removed).sum())
+            .unwrap_or(0),
         bom,
         requested_quote,
         price_breaks,
@@ -660,6 +664,10 @@ pub fn dfm_to_json(dfm: &DfmSummary) -> Json {
             dfm.min_mask_dam_mm
                 .map(|v| Json::Number(r3(v)))
                 .unwrap_or(Json::Null),
+        ),
+        (
+            "dead_copper_islands_removed",
+            Json::Number(dfm.dead_copper_islands_removed as f64),
         ),
         ("process_tier", Json::str_val(&dfm.process_tier)),
         ("ipc_class", Json::str_val(&dfm.ipc_class)),

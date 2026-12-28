@@ -9,7 +9,7 @@ use std::process::Command;
 
 use kirch::check::{
     Severity, audit_ac_stability, audit_pdn_impedance, autofix_high_current_net_widths,
-    evaluate_hardware, run_drc, run_erc,
+    evaluate_hardware, refresh_derating_with_sim, run_drc, run_erc,
 };
 use kirch::dfm::{analyze_dfm, compute_stencil_audit, ipc7525_area_ratio};
 use kirch::diff::{diff_circuits, format_diff_text};
@@ -21,8 +21,10 @@ use kirch::export::{
 use kirch::export_3d::{generate_pcb_glb_bytes, validate_glb_syntax};
 use kirch::json::Json;
 use kirch::kicad_sch::{import_kicad_sch_to_dsl, parse_kicad_sch};
-use kirch::pcb::{CopperLayer, TraceSegment, Via, auto_place_pcb};
-use kirch::pcb_render::{generate_copper_pours, place_silkscreen_labels};
+use kirch::pcb::{CopperLayer, CopperPour, SilkLabel, TraceSegment, Via, auto_place_pcb};
+use kirch::pcb_render::{
+    count_floating_copper_islands, generate_copper_pours, place_silkscreen_labels,
+};
 use kirch::pipeline::{run_full_build, run_full_build_opts, sim_to_json};
 use kirch::router::route_pcb;
 use kirch::si::{
@@ -2577,4 +2579,233 @@ fn test_v2513_cam_drc_zero_false_alarms_and_dfm_json_fields() {
     let dam = dfm.get("min_mask_dam_mm").and_then(Json::as_f64).expect("min_mask_dam_mm");
     assert!(ar >= 0.10, "expected built-in board annular ring >= 0.10mm, got {ar}");
     assert!(dam >= 0.08, "expected built-in board mask dam >= 0.08mm, got {dam}");
+}
+
+#[test]
+fn test_v2514_component_derating_resistor_power_capacitor_voltage_and_examples() {
+    // 1. 0402 resistor (62.5 mW rated) across 5V / 250Ω => 100 mW (160%) -> DERATE-001 Error
+    let r_bad_dsl = r#"
+        board "Resistor Overload" { size: 35mm x 24mm }
+        parts {
+            R1: res_0402 = 250
+        }
+        nets {
+            V5  { R1.1 }
+            GND { R1.2 } @pour
+        }
+        sim {
+            supply V5 = dc(5V)
+            op
+        }
+    "#;
+    let c_bad = parse_kirch(r_bad_dsl).expect("parse r_bad");
+    let mut b_bad = auto_place_pcb(&c_bad, 0);
+    let ev_bad = evaluate_hardware(&c_bad, &mut b_bad, false);
+    assert!(
+        ev_bad.thermal.iter().any(|d| d.code == "DERATE-001" && d.severity == Severity::Error),
+        "expected DERATE-001 Error on overloaded 0402 resistor, got: {:?}",
+        ev_bad.thermal
+    );
+    assert!(!ev_bad.derating.compliant);
+    assert!((ev_bad.derating.worst_stress_pct - 160.0).abs() < 1.0);
+
+    // Upgrade to 1206 (250 mW rated => 40% stress) -> DERATE-001 clears cleanly
+    let r_ok_dsl = r_bad_dsl.replace("res_0402", "res_1206");
+    let c_ok = parse_kirch(&r_ok_dsl).expect("parse r_ok");
+    let mut b_ok = auto_place_pcb(&c_ok, 0);
+    let ev_ok = evaluate_hardware(&c_ok, &mut b_ok, false);
+    assert!(
+        !ev_ok.thermal.iter().any(|d| d.code == "DERATE-001"),
+        "1206 resistor at 40% must clear DERATE-001: {:?}",
+        ev_ok.thermal
+    );
+    assert!(ev_ok.derating.compliant && (ev_ok.derating.worst_stress_pct - 40.0).abs() < 1.0);
+
+    // 2. Capacitor voltage derating: 10V rated MLCC at 9V (90% -> Warning) vs 12V (120% -> Error)
+    let cap_warn_dsl = r#"
+        board "Cap Derating" { size: 35mm x 24mm }
+        parts {
+            C1: cap_0603 = 1uF (v_rated=10V)
+            R1: res_0805 = 10k
+        }
+        nets {
+            VIN { C1.1, R1.1 }
+            GND { C1.2, R1.2 } @pour
+        }
+        sim {
+            supply VIN = dc(9V)
+            op
+        }
+    "#;
+    let c_cw = parse_kirch(cap_warn_dsl).expect("parse cap warn");
+    let mut b_cw = auto_place_pcb(&c_cw, 0);
+    let ev_cw = evaluate_hardware(&c_cw, &mut b_cw, false);
+    assert!(
+        ev_cw.thermal.iter().any(|d| d.code == "DERATE-001" && d.severity == Severity::Warning),
+        "expected DERATE-001 Warning at 90% capacitor voltage, got: {:?}",
+        ev_cw.thermal
+    );
+
+    let cap_err_dsl = cap_warn_dsl.replace("dc(9V)", "dc(12V)");
+    let c_ce = parse_kirch(&cap_err_dsl).expect("parse cap err");
+    let mut b_ce = auto_place_pcb(&c_ce, 0);
+    let ev_ce = evaluate_hardware(&c_ce, &mut b_ce, false);
+    assert!(
+        ev_ce.thermal.iter().any(|d| d.code == "DERATE-001" && d.severity == Severity::Error),
+        "expected DERATE-001 Error at 120% capacitor voltage, got: {:?}",
+        ev_ce.thermal
+    );
+
+    // Verify structured `derating` JSON in WASM evaluate_dsl_json
+    let wasm_str = evaluate_dsl_json(&cap_err_dsl, false).expect("wasm evaluate");
+    let wj = Json::parse(&wasm_str).expect("valid JSON");
+    let dj = wj.get("derating").expect("derating field");
+    assert_eq!(dj.get("compliant").and_then(Json::as_bool), Some(false));
+    assert_eq!(dj.get("worst_designator").and_then(Json::as_str), Some("C1"));
+
+    // 3. All 5 built-in showcase boards must have ZERO DERATE-001 false alarms (including transient peaks)
+    for path in [
+        "examples/01_usbc_ldo.kirch",
+        "examples/02_sallen_key_lpf.kirch",
+        "examples/03_rp2040_i2c_devboard.kirch",
+        "examples/04_esp32_4layer_iot.kirch",
+        "examples/05_buck_dcdc_converter.kirch",
+    ] {
+        let src = fs::read_to_string(path).expect("read example");
+        let ec = parse_kirch(&src).expect("parse example");
+        let sim = run_all_simulations(&ec).expect("sim example");
+        let mut eb = auto_place_pcb(&ec, 0);
+        route_pcb(&ec, &mut eb, 8);
+        let mut ev = evaluate_hardware(&ec, &mut eb, false);
+        refresh_derating_with_sim(&ec, &sim, &mut ev);
+        assert!(
+            !ev.thermal.iter().any(|d| d.code == "DERATE-001"),
+            "{path} triggered false DERATE-001: {:?}",
+            ev.thermal
+        );
+    }
+}
+
+#[test]
+fn test_v2514_drc_014_silk_over_pad_and_dead_copper_island_pruning() {
+    let dsl = r#"
+        board "Silk & Dead Copper Audit" {
+            size: 50mm x 36mm
+            layers: 2
+        }
+        parts {
+            R1: res_0805 = 1k @ (8mm, 18mm, 0deg)
+            R2: res_0805 = 1k @ (42mm, 18mm, 0deg)
+        }
+        nets {
+            SIG { R1.1, R2.1 }
+            GND { R1.2, R2.2 } @pour
+        }
+    "#;
+    let c = parse_kirch(dsl).expect("parse board");
+    let mut board = auto_place_pcb(&c, 0);
+    let sig_idx = c.nets.iter().position(|n| n.name == "SIG").expect("SIG");
+    let gnd_idx = c.nets.iter().position(|n| n.name == "GND").expect("GND");
+
+    // 1. DRC-014 Silk-over-Pad: place label directly on top of R1.1 SMD pad
+    let pad0 = &board.pads[0];
+    board.silk_labels.push(SilkLabel {
+        part_idx: 0,
+        text: "R1".to_string(),
+        x: pad0.x,
+        y: pad0.y,
+        height_mm: 1.05,
+        rot_deg: 0.0,
+        bottom: false,
+    });
+    let d_silk = run_drc(&c, &board);
+    assert!(
+        d_silk.iter().any(|d| d.code == "DRC-014" && d.severity == Severity::Warning),
+        "expected DRC-014 silk-over-pad warning, got: {d_silk:?}"
+    );
+
+    // Move silkscreen away via auto-placer -> DRC-014 clears cleanly!
+    place_silkscreen_labels(&c, &mut board);
+    let d_silk_ok = run_drc(&c, &board);
+    assert!(
+        !d_silk_ok.iter().any(|d| d.code == "DRC-014"),
+        "re-placed silkscreen must clear DRC-014: {d_silk_ok:?}"
+    );
+
+    // 2. Dead copper island connectivity audit (DRC-015) & automatic BFS pruning:
+    // Enclose a large 12x12mm square (20..32mm, 12..24mm) completely inside a closed ring of SIG traces on F.Cu
+    for &(x0, y0, x1, y1) in &[
+        (20.0, 12.0, 32.0, 12.0),
+        (32.0, 12.0, 32.0, 24.0),
+        (32.0, 24.0, 20.0, 24.0),
+        (20.0, 24.0, 20.0, 12.0),
+    ] {
+        board.traces.push(TraceSegment {
+            net_idx: sig_idx,
+            layer: CopperLayer::FCu,
+            x0,
+            y0,
+            x1,
+            y1,
+            width: 0.40,
+        });
+    }
+
+    // First verify unpruned floating pour triggers DRC-015
+    let cols = 250usize;
+    let rows = 180usize;
+    let mut raw_cells = vec![false; cols * rows];
+    // Connected block touching R1.2 GND pad + isolated floating island inside (22..30mm, 14..22mm)
+    for y in 70..110 {
+        for x in 30..60 {
+            raw_cells[y * cols + x] = true;
+        }
+        for x in 115..145 {
+            raw_cells[y * cols + x] = true;
+        }
+    }
+    board.pours.push(CopperPour {
+        net_idx: gnd_idx,
+        layer: CopperLayer::FCu,
+        resolution_mm: 0.20,
+        cols,
+        rows,
+        cells: raw_cells,
+        thermal_spokes: Vec::new(),
+        dead_islands_removed: 0,
+    });
+    assert_eq!(count_floating_copper_islands(&board, &board.pours[0]), 1);
+    let d_float = run_drc(&c, &board);
+    assert!(
+        d_float.iter().any(|d| d.code == "DRC-015" && d.severity == Severity::Warning),
+        "expected DRC-015 on unpruned floating copper island, got: {d_float:?}"
+    );
+
+    // Run `generate_copper_pours`: the large trapped 12x12mm island (~3000 cells >> 62 min area) MUST be pruned because it has no GND anchor!
+    generate_copper_pours(&c, &mut board);
+    let fcu_pour = board
+        .pours
+        .iter()
+        .find(|p| p.layer == CopperLayer::FCu)
+        .expect("F.Cu pour");
+    assert!(
+        fcu_pour.dead_islands_removed >= 1,
+        "expected trapped floating island to be pruned, got dead_islands_removed={}",
+        fcu_pour.dead_islands_removed
+    );
+    // Center of enclosed box (26mm, 18mm) => col=130, row=90 must be empty copper!
+    assert!(
+        !fcu_pour.cells[90 * fcu_pour.cols + 130],
+        "center of trapped dead copper island must be removed"
+    );
+    assert_eq!(count_floating_copper_islands(&board, fcu_pour), 0);
+    let d_pruned = run_drc(&c, &board);
+    assert!(
+        !d_pruned.iter().any(|d| d.code == "DRC-015"),
+        "pruned pour must clear DRC-015: {d_pruned:?}"
+    );
+
+    // Verify DFM summary reports `dead_copper_islands_removed >= 1`
+    let dfm = analyze_dfm(&c, Some(&board), 10);
+    assert!(dfm.dead_copper_islands_removed >= 1);
 }

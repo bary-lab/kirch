@@ -185,6 +185,8 @@ pub struct CopperPour {
     pub cells: Vec<bool>,
     /// Thermal relief spoke segments connecting GND pads to the pour.
     pub thermal_spokes: Vec<TraceSegment>,
+    /// Number of floating/unconnected or sub-minimum dead copper islands pruned during pour generation.
+    pub dead_islands_removed: usize,
 }
 
 /// Tapered copper teardrop fillet at a trace-to-pad or trace-to-via junction.

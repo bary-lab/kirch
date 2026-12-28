@@ -29,8 +29,8 @@ impl Timer {
 }
 
 use crate::check::{
-    Diagnostic, EvalReport, audit_ac_stability, audit_pdn_impedance,
-    autofix_high_current_net_widths, evaluate_hardware,
+    DeratingSummary, Diagnostic, EvalReport, audit_ac_stability, audit_pdn_impedance,
+    autofix_high_current_net_widths, evaluate_hardware, refresh_derating_with_sim,
 };
 use crate::circuit::Circuit;
 use crate::dfm::{analyze_dfm, dfm_to_json};
@@ -167,6 +167,7 @@ pub fn run_full_build_opts(
     generate_copper_pours(&circuit, &mut board);
     place_silkscreen_labels(&circuit, &mut board);
     let mut eval = evaluate_hardware(&circuit, &mut board, autofix);
+    refresh_derating_with_sim(&circuit, &sim, &mut eval);
     eval.si_diags.extend(audit_ac_stability(&circuit, &sim));
     eval.si_diags.extend(audit_pdn_impedance(&sim));
     if !ampacity_notes.is_empty() {
@@ -777,6 +778,36 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
     ])
 }
 
+#[inline(never)]
+pub fn derating_to_json(der: &DeratingSummary) -> Json {
+    let items: Vec<Json> = der
+        .items
+        .iter()
+        .map(|it| {
+            Json::obj(vec![
+                ("designator", Json::str_val(&it.designator)),
+                ("metric", Json::str_val(&it.metric)),
+                ("actual", j_r4(it.actual)),
+                ("rated", j_r4(it.rated)),
+                ("stress_pct", j_r2(it.stress_pct)),
+                ("status", Json::str_val(&it.status)),
+            ])
+        })
+        .collect();
+    Json::obj(vec![
+        ("compliant", Json::Bool(der.compliant)),
+        (
+            "worst_designator",
+            der.worst_designator
+                .as_ref()
+                .map(Json::str_val)
+                .unwrap_or(Json::Null),
+        ),
+        ("worst_stress_pct", j_r2(der.worst_stress_pct)),
+        ("items", Json::Array(items)),
+    ])
+}
+
 pub fn outcome_to_json(out: &BuildOutcome) -> Json {
     Json::obj(vec![
         ("board", Json::str_val(&out.circuit.board.name)),
@@ -800,6 +831,7 @@ pub fn outcome_to_json(out: &BuildOutcome) -> Json {
         ("erc", Json::Array(out.eval.erc.iter().map(diag_to_json).collect())),
         ("drc", Json::Array(out.eval.drc.iter().map(diag_to_json).collect())),
         ("thermal", Json::Array(out.eval.thermal.iter().map(diag_to_json).collect())),
+        ("derating", derating_to_json(&out.eval.derating)),
         ("dfm_summary", dfm_to_json(&analyze_dfm(&out.circuit, Some(&out.board), 10))),
         ("si_diagnostics", Json::Array(out.eval.si_diags.iter().map(diag_to_json).collect())),
         ("signal_integrity", si_to_json(&out.eval.si)),

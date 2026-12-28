@@ -28,7 +28,10 @@ use kirch::mcp::run_mcp_stdio;
 use kirch::panel::{PanelConfig, export_panel_manufacturing};
 use kirch::pcb::auto_place_pcb;
 use kirch::pcb_render::{PcbViewSide, generate_copper_pours, place_silkscreen_labels, render_pcb_png};
-use kirch::pipeline::{diag_to_json, outcome_to_json, run_full_build, run_full_build_opts, si_to_json, sim_to_json};
+use kirch::pipeline::{
+    derating_to_json, diag_to_json, outcome_to_json, run_full_build, run_full_build_opts,
+    si_to_json, sim_to_json,
+};
 use kirch::plot::{
     render_bode_png, render_dc_sweep_png, render_fft_png, render_noise_png, render_pdn_png,
     render_transient_png,
@@ -915,6 +918,7 @@ fn run() -> Result<(), String> {
                     ("erc", Json::Array(ev.erc.iter().map(diag_to_json).collect())),
                     ("drc", Json::Array(ev.drc.iter().map(diag_to_json).collect())),
                     ("thermal", Json::Array(ev.thermal.iter().map(diag_to_json).collect())),
+                    ("derating", derating_to_json(&ev.derating)),
                     ("si_diagnostics", Json::Array(ev.si_diags.iter().map(diag_to_json).collect())),
                     ("signal_integrity", si_to_json(&ev.si)),
                     ("dfm_summary", dfm_to_json(&analyze_dfm(&circuit, Some(&board), 10))),
