@@ -387,6 +387,8 @@ pub(crate) fn run_transient_analysis(
             r_min = r_min.min(v);
             r_max = r_max.max(v);
         }
+        let (rise_time_s, overshoot_pct, settling_time_s) =
+            compute_step_response_metrics(&time_s, vals);
         stats.insert(
             name.clone(),
             ChannelStats {
@@ -396,6 +398,9 @@ pub(crate) fn run_transient_analysis(
                 vpp: max_v - min_v,
                 rms: (sum_sq / n).sqrt(),
                 ripple_vpp: (r_max - r_min).max(0.0),
+                rise_time_s,
+                overshoot_pct,
+                settling_time_s,
             },
         );
     }
@@ -405,6 +410,102 @@ pub(crate) fn run_transient_analysis(
         traces,
         stats,
     })
+}
+
+/// Extract industrial step-response metrics `(rise_time_s [10%-90%], overshoot_pct [%], settling_time_s [±2%])`
+/// with linear sub-sample threshold crossing interpolation.
+#[inline(never)]
+pub fn compute_step_response_metrics(
+    time_s: &[f64],
+    vals: &[f64],
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let n = time_s.len().min(vals.len());
+    if n < 4 {
+        return (None, None, None);
+    }
+    let v_init = vals[0];
+    let tail_start = n - (n / 10).max(1);
+    let tail_sum: f64 = vals[tail_start..n].iter().sum();
+    let v_final = tail_sum / ((n - tail_start) as f64);
+    let dv = v_final - v_init;
+    let abs_dv = dv.abs();
+    if !abs_dv.is_finite() || abs_dv < 1e-6 {
+        return (None, None, None);
+    }
+    let sgn = dv.signum();
+
+    // 1. 10%–90% rise time via linear crossing interpolation
+    let mut t10: Option<f64> = None;
+    let mut t90: Option<f64> = None;
+    let y10 = 0.10 * abs_dv;
+    let y90 = 0.90 * abs_dv;
+    for i in 1..n {
+        let p0 = sgn * (vals[i - 1] - v_init);
+        let p1 = sgn * (vals[i] - v_init);
+        if t10.is_none() && p0 < y10 && p1 >= y10 && (p1 - p0).abs() > 1e-18 {
+            let frac = (y10 - p0) / (p1 - p0);
+            t10 = Some(time_s[i - 1] + frac * (time_s[i] - time_s[i - 1]));
+        }
+        if t10.is_some() && t90.is_none() && p0 < y90 && p1 >= y90 && (p1 - p0).abs() > 1e-18 {
+            let frac = (y90 - p0) / (p1 - p0);
+            t90 = Some(time_s[i - 1] + frac * (time_s[i] - time_s[i - 1]));
+            break;
+        }
+    }
+    let rise_time_s = match (t10, t90) {
+        (Some(a), Some(b)) if b > a => Some(b - a),
+        _ => None,
+    };
+
+    // 2. Peak overshoot percentage relative to steady-state step amplitude
+    let mut max_prog = 0.0_f64;
+    for &v in &vals[..n] {
+        let prog = sgn * (v - v_init);
+        if prog > max_prog {
+            max_prog = prog;
+        }
+    }
+    let overshoot_pct = Some((((max_prog - abs_dv).max(0.0)) / abs_dv) * 100.0);
+
+    // 3. 2% settling time: last time waveform leaves ±2% band around v_final (measured from step onset)
+    let band = 0.02 * abs_dv;
+    let mut t_onset = time_s[0];
+    let onset_thr = 0.01 * abs_dv;
+    for i in 1..n {
+        let p0 = sgn * (vals[i - 1] - v_init);
+        let p1 = sgn * (vals[i] - v_init);
+        if p1 >= onset_thr {
+            t_onset = if p0 < onset_thr && (p1 - p0).abs() > 1e-18 {
+                time_s[i - 1] + ((onset_thr - p0) / (p1 - p0)) * (time_s[i] - time_s[i - 1])
+            } else {
+                time_s[i - 1]
+            };
+            break;
+        }
+    }
+    let mut last_out: Option<usize> = None;
+    for i in (0..n).rev() {
+        if (vals[i] - v_final).abs() > band {
+            last_out = Some(i);
+            break;
+        }
+    }
+    let settling_time_s = match last_out {
+        Some(k) if k + 1 < n => {
+            let e0 = (vals[k] - v_final).abs();
+            let e1 = (vals[k + 1] - v_final).abs();
+            let t_cross = if (e0 - e1).abs() > 1e-18 {
+                time_s[k] + ((e0 - band) / (e0 - e1)).clamp(0.0, 1.0) * (time_s[k + 1] - time_s[k])
+            } else {
+                time_s[k + 1]
+            };
+            Some((t_cross - t_onset).max(0.0))
+        }
+        Some(_) => None, // Never settled within simulation window
+        None => Some(0.0),
+    };
+
+    (rise_time_s, overshoot_pct, settling_time_s)
 }
 
 fn solve_tran_step(

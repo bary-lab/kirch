@@ -38,7 +38,18 @@ impl MeshBuilder {
         self.indices.is_empty()
     }
 
+    #[inline(never)]
+    fn push_quad(&mut self, verts: [[f32; 3]; 4], n: [f32; 3]) {
+        let base = self.positions.len() as u32;
+        for v in verts {
+            self.positions.push(v);
+            self.normals.push(n);
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
     /// Add an axis-aligned box in glTF meters centered at `(cx, cy, cz)` with full sizes `(sx, sy, sz)`.
+    #[inline(never)]
     fn push_box(&mut self, cx: f32, cy: f32, cz: f32, sx: f32, sy: f32, sz: f32) {
         let hx = sx * 0.5;
         let hy = sy * 0.5;
@@ -50,29 +61,15 @@ impl MeshBuilder {
         let z0 = cz - hz;
         let z1 = cz + hz;
 
-        // 6 faces with outward unit normals (CCW winding)
-        let faces: [([[f32; 3]; 4], [f32; 3]); 6] = [
-            // +Y (top)
+        for (verts, n) in [
             ([[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], [0.0, 1.0, 0.0]),
-            // -Y (bottom)
             ([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], [0.0, -1.0, 0.0]),
-            // +X (right)
             ([[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], [1.0, 0.0, 0.0]),
-            // -X (left)
             ([[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], [-1.0, 0.0, 0.0]),
-            // +Z (front)
             ([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], [0.0, 0.0, 1.0]),
-            // -Z (back)
             ([[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], [0.0, 0.0, -1.0]),
-        ];
-
-        for (verts, n) in faces {
-            let base = self.positions.len() as u32;
-            for v in verts {
-                self.positions.push(v);
-                self.normals.push(n);
-            }
-            self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        ] {
+            self.push_quad(verts, n);
         }
     }
 
@@ -110,39 +107,89 @@ impl MeshBuilder {
             [x0 - ex - nx, z0 - ez - nz],
         ];
 
-        // Top face (+Y)
-        let base = self.positions.len() as u32;
-        for &[px, pz] in &p {
-            self.positions.push([px, y_top, pz]);
-            self.normals.push([0.0, 1.0, 0.0]);
-        }
-        self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-
-        // Bottom face (-Y)
-        let base = self.positions.len() as u32;
-        for &[px, pz] in p.iter().rev() {
-            self.positions.push([px, y_bot, pz]);
-            self.normals.push([0.0, -1.0, 0.0]);
-        }
-        self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-
-        // 4 side walls
+        self.push_quad(
+            [
+                [p[0][0], y_top, p[0][1]],
+                [p[1][0], y_top, p[1][1]],
+                [p[2][0], y_top, p[2][1]],
+                [p[3][0], y_top, p[3][1]],
+            ],
+            [0.0, 1.0, 0.0],
+        );
+        self.push_quad(
+            [
+                [p[3][0], y_bot, p[3][1]],
+                [p[2][0], y_bot, p[2][1]],
+                [p[1][0], y_bot, p[1][1]],
+                [p[0][0], y_bot, p[0][1]],
+            ],
+            [0.0, -1.0, 0.0],
+        );
         for e in 0..4 {
             let a = p[e];
             let b = p[(e + 1) % 4];
             let edx = b[0] - a[0];
             let edz = b[1] - a[1];
             let elen = edx.hypot(edz).max(1e-7);
-            let sn = [edz / elen, 0.0, -edx / elen];
-            let base = self.positions.len() as u32;
-            self.positions.push([a[0], y_bot, a[1]]);
-            self.positions.push([b[0], y_bot, b[1]]);
-            self.positions.push([b[0], y_top, b[1]]);
-            self.positions.push([a[0], y_top, a[1]]);
-            for _ in 0..4 {
-                self.normals.push(sn);
+            self.push_quad(
+                [[a[0], y_bot, a[1]], [b[0], y_bot, b[1]], [b[0], y_top, b[1]], [a[0], y_top, a[1]]],
+                [edz / elen, 0.0, -edx / elen],
+            );
+        }
+    }
+
+    /// Add an extruded rounded-rectangle prism along Y (for PCB substrate when `corner_radius > 0`).
+    #[inline(never)]
+    fn push_rounded_box(&mut self, half_w: f32, half_h: f32, thick: f32, radius: f32) {
+        let r = radius.min(half_w * 0.9).min(half_h * 0.9);
+        let segs = 4usize;
+        let corners = [
+            (half_w - r, half_h - r, 0.0_f32),
+            (-(half_w - r), half_h - r, std::f32::consts::FRAC_PI_2),
+            (-(half_w - r), -(half_h - r), std::f32::consts::PI),
+            (half_w - r, -(half_h - r), 3.0 * std::f32::consts::FRAC_PI_2),
+        ];
+        let mut ring = Vec::with_capacity(4 * (segs + 1));
+        for &(cx, cz, a0) in &corners {
+            for i in 0..=segs {
+                let ang = a0 + (i as f32) * std::f32::consts::FRAC_PI_2 / (segs as f32);
+                ring.push((cx + r * ang.cos(), cz + r * ang.sin()));
             }
-            self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        let n = ring.len();
+        let y_top = thick * 0.5;
+        let y_bot = -thick * 0.5;
+
+        // Top & bottom caps
+        for (y, ny, flip) in [(y_top, 1.0_f32, true), (y_bot, -1.0_f32, false)] {
+            let center = self.positions.len() as u32;
+            self.positions.push([0.0, y, 0.0]);
+            self.normals.push([0.0, ny, 0.0]);
+            for &(px, pz) in &ring {
+                self.positions.push([px, y, pz]);
+                self.normals.push([0.0, ny, 0.0]);
+            }
+            for i in 0..n {
+                let a = center + 1 + i as u32;
+                let b = center + 1 + ((i + 1) % n) as u32;
+                if flip {
+                    self.indices.extend_from_slice(&[center, b, a]);
+                } else {
+                    self.indices.extend_from_slice(&[center, a, b]);
+                }
+            }
+        }
+
+        for i in 0..n {
+            let (x0, z0) = ring[i];
+            let (x1, z1) = ring[(i + 1) % n];
+            let dx = x1 - x0;
+            let dz = z1 - z0;
+            let len = dx.hypot(dz).max(1e-7);
+            self.push_quad(
+                [[x0, y_bot, z0], [x1, y_bot, z1], [x1, y_top, z1], [x0, y_top, z0]],
+                [dz / len, 0.0, -dx / len],
+            );
         }
     }
 
@@ -275,8 +322,13 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
     let mut m_metal = MeshBuilder::new("Metallic_Shields_Leads", [0.78, 0.80, 0.84, 1.0], 0.90, 0.25);
     let mut m_led = MeshBuilder::new("LED_Emitters", [0.18, 0.86, 0.36, 1.0], 0.05, 0.20);
 
-    // 1. FR-4 Board Substrate centered around Y = 0 (from -thick/2 to +thick/2)
-    m_substrate.push_box(0.0, 0.0, 0.0, half_w * 2.0, thick, half_h * 2.0);
+    // 1. FR-4 Board Substrate centered around Y = 0 (supports rounded board corners when corner_radius > 0)
+    let cr_m = (circuit.board.corner_radius_mm as f32) * MM_TO_M;
+    if cr_m > 0.00005 {
+        m_substrate.push_rounded_box(half_w, half_h, thick, cr_m);
+    } else {
+        m_substrate.push_box(0.0, 0.0, 0.0, half_w * 2.0, thick, half_h * 2.0);
+    }
     let y_top = thick * 0.5;
     let y_bot = -thick * 0.5;
 
@@ -331,6 +383,14 @@ pub fn generate_pcb_glb_bytes(circuit: &Circuit, board: &PcbBoard) -> Vec<u8> {
         let vz = to_z(v.y);
         let r = (v.size as f32) * 0.5 * MM_TO_M;
         m_gold.push_cylinder(vx, y_bot - pad_h, y_top + pad_h, vz, r, 8);
+    }
+    for mh in &board.mounting_holes {
+        if let Some(pad_d) = mh.pad_mm {
+            let mx = to_x(mh.x_mm);
+            let mz = to_z(mh.y_mm);
+            let r = (pad_d as f32) * 0.5 * MM_TO_M;
+            m_gold.push_cylinder(mx, y_bot - pad_h, y_top + pad_h, mz, r, 12);
+        }
     }
 
     // 4. Extruded 3D Component Packages (supports both top `+Y` and `@bottom` `-Y` SMT placement)

@@ -503,6 +503,37 @@ pub fn run_drc(circuit: &Circuit, board: &PcbBoard) -> Vec<Diagnostic> {
         }
     }
 
+    // 8b. Mechanical mounting hole keepout clearance
+    for (mi, mh) in circuit.board.mounting_holes.iter().enumerate() {
+        let mp = Point::new(mh.x_mm, mh.y_mm);
+        let r_ko = mh.keepout_radius_mm();
+        for (ti, tr) in board.traces.iter().enumerate() {
+            let same_net_pth = mh.pad_mm.is_some()
+                && mh
+                    .net_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&circuit.nets[tr.net_idx].name));
+            if same_net_pth {
+                continue;
+            }
+            let d = point_to_segment_dist(mp, Point::new(tr.x0, tr.y0), Point::new(tr.x1, tr.y1));
+            if d < r_ko + tr.width * 0.5 + clr - tol {
+                push_diag(&mut diags, "DRC-009", Severity::Error, format!(
+                    "Trace #{ti} ('{}') intrudes into mounting hole #{mi} keepout at ({:.2},{:.2})mm",
+                    circuit.nets[tr.net_idx].name, mh.x_mm, mh.y_mm
+                ));
+            }
+        }
+        for (vi, v) in board.vias.iter().enumerate() {
+            if mp.dist(Point::new(v.x, v.y)) < r_ko + v.size * 0.5 + clr - tol {
+                push_diag(&mut diags, "DRC-009", Severity::Error, format!(
+                    "Via #{vi} ('{}') intrudes into mounting hole #{mi} keepout at ({:.2},{:.2})mm",
+                    circuit.nets[v.net_idx].name, mh.x_mm, mh.y_mm
+                ));
+            }
+        }
+    }
+
     // 9. Component courtyard-to-courtyard overlap (same side only; prevents SMT pick-and-place nozzle collisions)
     for i in 0..board.placements.len() {
         let ra = board.placements[i].courtyard(circuit);

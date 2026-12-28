@@ -1,6 +1,6 @@
 //! PCB physical representation and simulated-annealing low-crossing auto-placement engine.
 
-use crate::circuit::Circuit;
+use crate::circuit::{Circuit, MountingHole};
 use crate::library::{PadShape, PartKind};
 use crate::math::{Point, Rect, segments_intersect};
 
@@ -212,6 +212,7 @@ pub struct PcbBoard {
     pub airwires: Vec<Airwire>,
     pub pours: Vec<CopperPour>,
     pub silk_labels: Vec<SilkLabel>,
+    pub mounting_holes: Vec<MountingHole>,
     pub route_iterations: usize,
 }
 
@@ -388,6 +389,14 @@ fn eval_placement_energy(
                 let ox = r.max_x.min(ko_exp.max_x) - r.min_x.max(ko_exp.min_x);
                 let oy = r.max_y.min(ko_exp.max_y) - r.min_y.max(ko_exp.min_y);
                 bound_pen += (ox * oy + ox + oy + 1.0) * 1800.0;
+            }
+        }
+        for mh in &circuit.board.mounting_holes {
+            let mh_rect = mh.keepout_rect().expand(0.25);
+            if r.intersects(mh_rect) {
+                let ox = r.max_x.min(mh_rect.max_x) - r.min_x.max(mh_rect.min_x);
+                let oy = r.max_y.min(mh_rect.max_y) - r.min_y.max(mh_rect.min_y);
+                bound_pen += (ox * oy + ox + oy + 1.0) * 2200.0;
             }
         }
     }
@@ -599,6 +608,7 @@ pub fn auto_place_pcb(circuit: &Circuit, seed_offset: u64) -> PcbBoard {
         airwires: Vec::new(),
         pours: Vec::new(),
         silk_labels: Vec::new(),
+        mounting_holes: circuit.board.mounting_holes.clone(),
         route_iterations: 0,
     };
     board.rebuild_pads(circuit);

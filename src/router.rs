@@ -432,12 +432,17 @@ pub fn stitch_gnd_vias(circuit: &Circuit, board: &mut PcbBoard) -> usize {
     let mut added = 0usize;
     for (vx, vy) in candidates {
         let vp = Point::new(vx, vy);
-        // Keepouts
+        // Keepouts & mechanical mounting holes
         let ko_ok = circuit
             .board
             .keepouts
             .iter()
-            .all(|ko| ko.rect.dist_to_point(vp) >= vr + clr);
+            .all(|ko| ko.rect.dist_to_point(vp) >= vr + clr)
+            && circuit
+                .board
+                .mounting_holes
+                .iter()
+                .all(|mh| vp.dist(Point::new(mh.x_mm, mh.y_mm)) >= mh.keepout_radius_mm() + vr + clr);
         if !ko_ok {
             continue;
         }
@@ -950,6 +955,21 @@ fn route_single_connection(
             );
         }
         mark_rect_blocked(&mut via_blocked, cols, rows, ko_via);
+    }
+    for mh in &circuit.board.mounting_holes {
+        let r_tr = mh.keepout_radius_mm() + clr + half_w + SAFETY_MM;
+        let r_vi = mh.keepout_radius_mm() + clr + via_r + SAFETY_MM;
+        for l_idx in 0..n_layers {
+            mark_circle_blocked(
+                &mut blocked[l_idx * plane_size..(l_idx + 1) * plane_size],
+                cols,
+                rows,
+                mh.x_mm,
+                mh.y_mm,
+                r_tr,
+            );
+        }
+        mark_circle_blocked(&mut via_blocked, cols, rows, mh.x_mm, mh.y_mm, r_vi);
     }
 
     // 2. Mark foreign pads (and own-pad via keepout so vias don't drill into SMD pads)

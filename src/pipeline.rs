@@ -511,6 +511,9 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
                             ("vpp_v", j_r4(st.vpp)),
                             ("rms_v", j_r4(st.rms)),
                             ("ripple_vpp_v", j_r4(st.ripple_vpp)),
+                            ("rise_time_s", st.rise_time_s.map(Json::Number).unwrap_or(Json::Null)),
+                            ("overshoot_pct", j_opt_r2(st.overshoot_pct)),
+                            ("settling_time_s", st.settling_time_s.map(Json::Number).unwrap_or(Json::Null)),
                         ]),
                     )
                 })

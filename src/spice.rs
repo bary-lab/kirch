@@ -264,6 +264,12 @@ pub struct ChannelStats {
     pub vpp: f64,
     pub rms: f64,
     pub ripple_vpp: f64,
+    /// 10%–90% step rise time (seconds) when a monotonic/step transition is detected.
+    pub rise_time_s: Option<f64>,
+    /// Peak percent overshoot relative to final steady-state step amplitude (`%`).
+    pub overshoot_pct: Option<f64>,
+    /// 2% settling time (seconds) after which waveform stays within `±2%` of final value.
+    pub settling_time_s: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2081,10 +2087,50 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     actual,
                 });
             }
+            SimAssertion::TranOvershootMax { net, max_pct } => {
+                let actual = find_tran_stat(&report, net)
+                    .and_then(|st| st.overshoot_pct)
+                    .unwrap_or(f64::NAN);
+                report.assertions.push(AssertionOutcome {
+                    description: format!("tran overshoot({net}) < {max_pct:.2}%"),
+                    passed: actual.is_finite() && actual <= *max_pct,
+                    actual,
+                });
+            }
+            SimAssertion::TranRiseTimeMax { net, max_s } => {
+                let actual = find_tran_stat(&report, net)
+                    .and_then(|st| st.rise_time_s)
+                    .unwrap_or(f64::NAN);
+                report.assertions.push(AssertionOutcome {
+                    description: format!("tran rise_time({net}) < {}", crate::math::format_eng(*max_s, "s")),
+                    passed: actual.is_finite() && actual <= *max_s,
+                    actual,
+                });
+            }
+            SimAssertion::TranSettlingTimeMax { net, max_s } => {
+                let actual = find_tran_stat(&report, net)
+                    .and_then(|st| st.settling_time_s)
+                    .unwrap_or(f64::NAN);
+                report.assertions.push(AssertionOutcome {
+                    description: format!("tran settling_time({net}) < {}", crate::math::format_eng(*max_s, "s")),
+                    passed: actual.is_finite() && actual <= *max_s,
+                    actual,
+                });
+            }
         }
     }
 
     Ok(report)
+}
+
+#[inline(never)]
+fn find_tran_stat<'a>(report: &'a SimReport, net: &str) -> Option<&'a ChannelStats> {
+    report.transients.iter().find_map(|tr| {
+        tr.stats
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(net))
+            .map(|(_, st)| st)
+    })
 }
 
 /// Deterministic Box-Muller Gaussian PRNG for reproducible Monte Carlo tolerance analysis.
@@ -2265,7 +2311,10 @@ fn run_monte_carlo(
                 }
                 SimAssertion::NoiseRmsRange { .. }
                 | SimAssertion::FftThdMax { .. }
-                | SimAssertion::FftThdRange { .. } => true,
+                | SimAssertion::FftThdRange { .. }
+                | SimAssertion::TranOvershootMax { .. }
+                | SimAssertion::TranRiseTimeMax { .. }
+                | SimAssertion::TranSettlingTimeMax { .. } => true,
             };
             if ok {
                 assertions_passed += 1;

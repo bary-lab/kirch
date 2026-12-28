@@ -60,6 +60,29 @@ pub struct KeepoutZone {
     pub rect: Rect,
 }
 
+/// Mechanical PCB mounting hole (NPTH when `pad_mm` is `None`, or PTH/grounded boss when `pad_mm` is `Some`).
+#[derive(Debug, Clone)]
+pub struct MountingHole {
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub drill_mm: f64,
+    pub pad_mm: Option<f64>,
+    pub net_name: Option<String>,
+}
+
+impl MountingHole {
+    /// Mechanical keepout radius (covering screw head / annular ring + clearance).
+    pub fn keepout_radius_mm(&self) -> f64 {
+        let outer = self.pad_mm.unwrap_or(self.drill_mm + 1.2);
+        outer.max(self.drill_mm) * 0.5 + 0.35
+    }
+
+    pub fn keepout_rect(&self) -> Rect {
+        let d = self.keepout_radius_mm() * 2.0;
+        Rect::from_center(self.x_mm, self.y_mm, d, d)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BoardSpec {
     pub name: String,
@@ -77,6 +100,9 @@ pub struct BoardSpec {
     pub prepreg_mm: Option<f64>,
     /// Optional automatic GND stitching via grid pitch in mm (e.g. `stitch_gnd: 4.0mm`).
     pub stitch_gnd_mm: Option<f64>,
+    /// Board outline corner fillet radius in mm (`0.0` = sharp rectangle).
+    pub corner_radius_mm: f64,
+    pub mounting_holes: Vec<MountingHole>,
     pub keepouts: Vec<KeepoutZone>,
     pub rules: DesignRules,
 }
@@ -116,6 +142,8 @@ impl Default for BoardSpec {
             copper_oz: 1.0,
             prepreg_mm: None,
             stitch_gnd_mm: None,
+            corner_radius_mm: 0.0,
+            mounting_holes: Vec::new(),
             keepouts: Vec::new(),
             rules: DesignRules::default(),
         }
@@ -471,6 +499,9 @@ pub enum SimAssertion {
     NoiseRmsRange { net: String, min_v: f64, max_v: f64 },
     FftThdMax { net: String, max_thd_pct: f64 },
     FftThdRange { net: String, min_thd_pct: f64, max_thd_pct: f64 },
+    TranOvershootMax { net: String, max_pct: f64 },
+    TranRiseTimeMax { net: String, max_s: f64 },
+    TranSettlingTimeMax { net: String, max_s: f64 },
 }
 
 /// Mutual inductance coupling `M = k * sqrt(L1 * L2)` between two inductors (`|k| < 1`).

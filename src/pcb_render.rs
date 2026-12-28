@@ -132,9 +132,47 @@ pub fn generate_copper_pours(circuit: &Circuit, board: &mut PcbBoard) {
             clear_circle(&mut cells, cols, rows, v.x, v.y, rad);
         }
 
-        // 4b. Subtract board keepout zones from copper pour
+        // 4b. Subtract board keepout zones & mechanical mounting holes from copper pour
         for ko in &circuit.board.keepouts {
             clear_rect(&mut cells, cols, rows, ko.rect.expand(clearance));
+        }
+        let pour_net_name = &circuit.nets[net_idx].name;
+        for mh in &circuit.board.mounting_holes {
+            let same_net_pth = mh.pad_mm.is_some()
+                && mh
+                    .net_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(pour_net_name));
+            if !same_net_pth {
+                clear_circle(&mut cells, cols, rows, mh.x_mm, mh.y_mm, mh.keepout_radius_mm() + clearance);
+            }
+        }
+        // Clip rounded board corners from copper pour when corner_radius > edge_clr
+        let cr_pour = (circuit.board.corner_radius_mm - edge_clr).max(0.0);
+        if cr_pour > 0.1 {
+            let centers = [
+                (edge_clr + cr_pour, edge_clr + cr_pour, true, true),
+                (board.width_mm - edge_clr - cr_pour, edge_clr + cr_pour, false, true),
+                (edge_clr + cr_pour, board.height_mm - edge_clr - cr_pour, true, false),
+                (board.width_mm - edge_clr - cr_pour, board.height_mm - edge_clr - cr_pour, false, false),
+            ];
+            let r2 = cr_pour * cr_pour;
+            for y in 0..rows {
+                let wy = (y as f64 + 0.5) * POUR_RES_MM;
+                for x in 0..cols {
+                    if !cells[y * cols + x] {
+                        continue;
+                    }
+                    let wx = (x as f64 + 0.5) * POUR_RES_MM;
+                    for &(cx, cy, left, top) in &centers {
+                        let in_quad = if left { wx < cx } else { wx > cx }
+                            && if top { wy < cy } else { wy > cy };
+                        if in_quad && (wx - cx).powi(2) + (wy - cy).powi(2) > r2 {
+                            cells[y * cols + x] = false;
+                        }
+                    }
+                }
+            }
         }
 
         // 5. Remove floating/unconnected dead-copper islands (BFS connectivity to same-net pads/vias/spokes/traces) & tiny slivers (< 2.5 mm^2)
@@ -163,55 +201,70 @@ pub fn generate_copper_pours(circuit: &Circuit, board: &mut PcbBoard) {
     }
 }
 
-fn clear_rect(cells: &mut [bool], cols: usize, rows: usize, rect: Rect) {
-    let x0 = ((rect.min_x / POUR_RES_MM).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
-    let x1 = ((rect.max_x / POUR_RES_MM).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
-    let y0 = ((rect.min_y / POUR_RES_MM).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
-    let y1 = ((rect.max_y / POUR_RES_MM).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+#[inline(never)]
+fn paint_rect(cells: &mut [bool], cols: usize, rows: usize, res: f64, rect: Rect, val: bool) {
+    let x0 = ((rect.min_x / res).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let x1 = ((rect.max_x / res).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let y0 = ((rect.min_y / res).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let y1 = ((rect.max_y / res).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
     for y in y0..=y1 {
-        let wy = (y as f64 + 0.5) * POUR_RES_MM;
+        let wy = (y as f64 + 0.5) * res;
         for x in x0..=x1 {
-            let wx = (x as f64 + 0.5) * POUR_RES_MM;
-            if rect.contains(Point::new(wx, wy)) {
-                cells[y * cols + x] = false;
+            if rect.contains(Point::new((x as f64 + 0.5) * res, wy)) {
+                cells[y * cols + x] = val;
             }
         }
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn paint_circle(cells: &mut [bool], cols: usize, rows: usize, res: f64, cx: f64, cy: f64, rad: f64, val: bool) {
+    let x0 = (((cx - rad) / res).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let x1 = (((cx + rad) / res).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let y0 = (((cy - rad) / res).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let y1 = (((cy + rad) / res).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let r2 = rad * rad;
+    for y in y0..=y1 {
+        let dy = (y as f64 + 0.5) * res - cy;
+        for x in x0..=x1 {
+            let dx = (x as f64 + 0.5) * res - cx;
+            if dx * dx + dy * dy <= r2 {
+                cells[y * cols + x] = val;
+            }
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn paint_segment(cells: &mut [bool], cols: usize, rows: usize, res: f64, tr: &TraceSegment, rad: f64, val: bool) {
+    let a = Point::new(tr.x0, tr.y0);
+    let b = Point::new(tr.x1, tr.y1);
+    let x0 = (((tr.x0.min(tr.x1) - rad) / res).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let x1 = (((tr.x0.max(tr.x1) + rad) / res).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
+    let y0 = (((tr.y0.min(tr.y1) - rad) / res).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
+    let y1 = (((tr.y0.max(tr.y1) + rad) / res).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
+    for y in y0..=y1 {
+        let wy = (y as f64 + 0.5) * res;
+        for x in x0..=x1 {
+            if point_to_segment_dist(Point::new((x as f64 + 0.5) * res, wy), a, b) <= rad {
+                cells[y * cols + x] = val;
+            }
+        }
+    }
+}
+
+fn clear_rect(cells: &mut [bool], cols: usize, rows: usize, rect: Rect) {
+    paint_rect(cells, cols, rows, POUR_RES_MM, rect, false);
 }
 
 fn clear_circle(cells: &mut [bool], cols: usize, rows: usize, cx: f64, cy: f64, rad: f64) {
-    let x0 = (((cx - rad) / POUR_RES_MM).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
-    let x1 = (((cx + rad) / POUR_RES_MM).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
-    let y0 = (((cy - rad) / POUR_RES_MM).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
-    let y1 = (((cy + rad) / POUR_RES_MM).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
-    let r2 = rad * rad;
-    for y in y0..=y1 {
-        let dy = (y as f64 + 0.5) * POUR_RES_MM - cy;
-        for x in x0..=x1 {
-            let dx = (x as f64 + 0.5) * POUR_RES_MM - cx;
-            if dx * dx + dy * dy <= r2 {
-                cells[y * cols + x] = false;
-            }
-        }
-    }
+    paint_circle(cells, cols, rows, POUR_RES_MM, cx, cy, rad, false);
 }
 
 fn clear_segment(cells: &mut [bool], cols: usize, rows: usize, tr: &TraceSegment, rad: f64) {
-    let a = Point::new(tr.x0, tr.y0);
-    let b = Point::new(tr.x1, tr.y1);
-    let x0 = (((tr.x0.min(tr.x1) - rad) / POUR_RES_MM).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
-    let x1 = (((tr.x0.max(tr.x1) + rad) / POUR_RES_MM).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
-    let y0 = (((tr.y0.min(tr.y1) - rad) / POUR_RES_MM).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
-    let y1 = (((tr.y0.max(tr.y1) + rad) / POUR_RES_MM).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
-    for y in y0..=y1 {
-        let wy = (y as f64 + 0.5) * POUR_RES_MM;
-        for x in x0..=x1 {
-            let wx = (x as f64 + 0.5) * POUR_RES_MM;
-            if point_to_segment_dist(Point::new(wx, wy), a, b) <= rad {
-                cells[y * cols + x] = false;
-            }
-        }
-    }
+    paint_segment(cells, cols, rows, POUR_RES_MM, tr, rad, false);
 }
 
 #[inline(never)]
@@ -226,73 +279,32 @@ fn build_pour_anchors(
     res: f64,
 ) -> Vec<bool> {
     let mut anchored = vec![false; cols * rows];
-    let mark_circle = |anc: &mut [bool], cx: f64, cy: f64, rad: f64| {
-        let x0 = (((cx - rad) / res).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
-        let x1 = (((cx + rad) / res).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
-        let y0 = (((cy - rad) / res).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
-        let y1 = (((cy + rad) / res).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
-        let r2 = rad * rad;
-        for y in y0..=y1 {
-            let dy = (y as f64 + 0.5) * res - cy;
-            for x in x0..=x1 {
-                let dx = (x as f64 + 0.5) * res - cx;
-                if dx * dx + dy * dy <= r2 {
-                    anc[y * cols + x] = true;
-                }
-            }
-        }
-    };
-
     for v in &board.vias {
         if v.net_idx == net_idx {
-            mark_circle(&mut anchored, v.x, v.y, v.size * 0.5 + res * 1.2);
+            paint_circle(&mut anchored, cols, rows, res, v.x, v.y, v.size * 0.5 + res * 1.2, true);
         }
     }
     for sp in thermal_spokes {
-        mark_circle(&mut anchored, sp.x1, sp.y1, sp.width * 0.5 + res * 1.5);
+        paint_circle(&mut anchored, cols, rows, res, sp.x1, sp.y1, sp.width * 0.5 + res * 1.5, true);
     }
     for pad in &board.pads {
         if pad.net_idx == Some(net_idx) && pad.on_layer(layer) {
-            let r = pad.rect().expand(res * 1.5);
-            let x0 = ((r.min_x / res).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
-            let x1 = ((r.max_x / res).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
-            let y0 = ((r.min_y / res).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
-            let y1 = ((r.max_y / res).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    anchored[y * cols + x] = true;
-                }
-            }
+            paint_rect(&mut anchored, cols, rows, res, pad.rect().expand(res * 1.5), true);
         }
     }
     for tr in &board.traces {
         if tr.net_idx == net_idx && tr.layer == layer {
-            let a = Point::new(tr.x0, tr.y0);
-            let b = Point::new(tr.x1, tr.y1);
-            let rad = tr.width * 0.5 + res * 1.2;
-            let x0 = (((tr.x0.min(tr.x1) - rad) / res).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
-            let x1 = (((tr.x0.max(tr.x1) + rad) / res).ceil() as isize).clamp(0, (cols - 1) as isize) as usize;
-            let y0 = (((tr.y0.min(tr.y1) - rad) / res).floor() as isize).clamp(0, (rows - 1) as isize) as usize;
-            let y1 = (((tr.y0.max(tr.y1) + rad) / res).ceil() as isize).clamp(0, (rows - 1) as isize) as usize;
-            for y in y0..=y1 {
-                let wy = (y as f64 + 0.5) * res;
-                for x in x0..=x1 {
-                    let wx = (x as f64 + 0.5) * res;
-                    if point_to_segment_dist(Point::new(wx, wy), a, b) <= rad {
-                        anchored[y * cols + x] = true;
-                    }
-                }
-            }
+            paint_segment(&mut anchored, cols, rows, res, tr, tr.width * 0.5 + res * 1.2, true);
         }
     }
     anchored
 }
 
-/// BFS flood-fill pruning of unconnected (floating EMI antenna) and sub-minimum copper pour islands.
-/// Returns the number of dead/floating copper islands removed.
+/// Shared BFS flood-fill over copper pour grid: when `prune` is true, clears floating/tiny islands in-place.
+/// Returns number of floating/pruned islands found.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub fn prune_floating_copper_islands(
+fn scan_floating_islands(
     board: &PcbBoard,
     net_idx: usize,
     layer: CopperLayer,
@@ -302,13 +314,20 @@ pub fn prune_floating_copper_islands(
     rows: usize,
     res: f64,
     min_cells: usize,
+    prune: bool,
 ) -> usize {
+    if cols == 0 || rows == 0 || cells.len() != cols * rows {
+        return 0;
+    }
     let anchored = build_pour_anchors(board, net_idx, layer, thermal_spokes, cols, rows, res);
     let any_anchor = anchored.iter().any(|&a| a);
+    if !prune && !any_anchor {
+        return 0;
+    }
     let mut visited = vec![false; cols * rows];
     let mut queue = VecDeque::new();
     let mut comp = Vec::new();
-    let mut removed = 0usize;
+    let mut count = 0usize;
 
     for start in 0..(cols * rows) {
         if !cells[start] || visited[start] {
@@ -340,71 +359,54 @@ pub fn prune_floating_copper_islands(
             }
         }
 
-        if comp.len() < min_cells || (any_anchor && !connected) {
-            for &idx in &comp {
-                cells[idx] = false;
+        let bad = if prune {
+            comp.len() < min_cells || (any_anchor && !connected)
+        } else {
+            !connected
+        };
+        if bad {
+            if prune {
+                for &idx in &comp {
+                    cells[idx] = false;
+                }
             }
-            removed += 1;
+            count += 1;
         }
     }
-    removed
+    count
+}
+
+/// BFS flood-fill pruning of unconnected (floating EMI antenna) and sub-minimum copper pour islands.
+#[allow(clippy::too_many_arguments)]
+pub fn prune_floating_copper_islands(
+    board: &PcbBoard,
+    net_idx: usize,
+    layer: CopperLayer,
+    thermal_spokes: &[TraceSegment],
+    cells: &mut [bool],
+    cols: usize,
+    rows: usize,
+    res: f64,
+    min_cells: usize,
+) -> usize {
+    scan_floating_islands(board, net_idx, layer, thermal_spokes, cells, cols, rows, res, min_cells, true)
 }
 
 /// Count unpruned floating (electrically isolated) copper islands remaining in a `CopperPour`.
-#[inline(never)]
 pub fn count_floating_copper_islands(board: &PcbBoard, pour: &CopperPour) -> usize {
-    let cols = pour.cols;
-    let rows = pour.rows;
-    if cols == 0 || rows == 0 || pour.cells.len() != cols * rows {
-        return 0;
-    }
-    let anchored = build_pour_anchors(
+    let mut tmp = pour.cells.clone();
+    scan_floating_islands(
         board,
         pour.net_idx,
         pour.layer,
         &pour.thermal_spokes,
-        cols,
-        rows,
+        &mut tmp,
+        pour.cols,
+        pour.rows,
         pour.resolution_mm,
-    );
-    if !anchored.iter().any(|&a| a) {
-        return 0;
-    }
-    let mut visited = vec![false; cols * rows];
-    let mut queue = VecDeque::new();
-    let mut floating = 0usize;
-
-    for start in 0..(cols * rows) {
-        if !pour.cells[start] || visited[start] {
-            continue;
-        }
-        visited[start] = true;
-        queue.push_back(start);
-        let mut connected = false;
-        while let Some(idx) = queue.pop_front() {
-            if anchored[idx] {
-                connected = true;
-            }
-            let x = idx % cols;
-            let y = idx / cols;
-            let nbrs = [
-                (x > 0).then(|| idx - 1),
-                (x + 1 < cols).then(|| idx + 1),
-                (y > 0).then(|| idx - cols),
-                (y + 1 < rows).then(|| idx + cols),
-            ];
-            for n in nbrs.into_iter().flatten() {
-                if pour.cells[n] && !visited[n] {
-                    visited[n] = true;
-                    queue.push_back(n);
-                }
-            }
-        }
-        if !connected {
-            floating += 1;
-        }
-    }
-    floating
+        0,
+        false,
+    )
 }
 
 /// Automatically place component silkscreen reference designators avoiding all pads, vias, board edges, and other labels.
@@ -650,12 +652,20 @@ pub fn render_pcb_png(
         PcbViewSide::Bottom => CopperLayer::BCu,
     };
 
+    let cr_mm = circuit
+        .board
+        .corner_radius_mm
+        .min(board.width_mm * 0.45)
+        .min(board.height_mm * 0.45);
+    let board_r_px = (cr_mm.max(1.0) as f32) * sc;
+    let bevel_r_px = ((cr_mm.max(1.0) + 0.2) as f32) * sc;
+
     // Soft drop shadow under PCB
-    c.fill_rounded_rect(ox + 10.0, oy + 12.0, draw_w, draw_h, 1.2 * sc, Color::rgba(0, 0, 0, 120));
+    c.fill_rounded_rect(ox + 10.0, oy + 12.0, draw_w, draw_h, bevel_r_px, Color::rgba(0, 0, 0, 120));
     // FR-4 edge bevel
-    c.fill_rounded_rect(ox - 2.0, oy - 2.0, draw_w + 4.0, draw_h + 4.0, 1.2 * sc, Color::rgb(138, 128, 86));
+    c.fill_rounded_rect(ox - 2.0, oy - 2.0, draw_w + 4.0, draw_h + 4.0, bevel_r_px, Color::rgb(138, 128, 86));
     // Main soldermask substrate
-    c.fill_rounded_rect(ox, oy, draw_w, draw_h, 1.0 * sc, pal.substrate);
+    c.fill_rounded_rect(ox, oy, draw_w, draw_h, board_r_px, pal.substrate);
 
     // 1. Copper Pour (GND plane on active layer) with laser-smooth SDF clearance moats & thermal reliefs
     if let Some(pour) = board.pours.iter().find(|p| p.layer == active_layer) {
@@ -667,7 +677,26 @@ pub fn render_pcb_png(
         let py0 = oy + (edge_clr * scale) as f32;
         let pw_pour = ((board.width_mm - 2.0 * edge_clr) * scale) as f32;
         let ph_pour = ((board.height_mm - 2.0 * edge_clr) * scale) as f32;
-        c.fill_rounded_rect(px0, py0, pw_pour, ph_pour, 0.7 * sc, pal.pour);
+        let pour_r_px = ((cr_mm - edge_clr).max(0.7) as f32) * sc;
+        c.fill_rounded_rect(px0, py0, pw_pour, ph_pour, pour_r_px, pal.pour);
+
+        // Clear NPTH / foreign mounting holes from visual pour
+        let pour_net_name = &circuit.nets[pour.net_idx].name;
+        for mh in &board.mounting_holes {
+            let same_net_pth = mh.pad_mm.is_some()
+                && mh
+                    .net_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(pour_net_name));
+            if !same_net_pth {
+                c.fill_circle(
+                    to_px_x(mh.x_mm),
+                    to_px_y(mh.y_mm),
+                    ((mh.keepout_radius_mm() + moat) as f32) * sc,
+                    pal.substrate,
+                );
+            }
+        }
 
         // Carve laser-smooth SDF clearance moats around foreign traces on this layer
         for tr in &board.traces {
@@ -800,6 +829,18 @@ pub fn render_pcb_png(
         c.fill_circle(vx, vy, vr + 0.8, gold_edge);
         c.fill_circle(vx, vy, vr, gold_face);
         c.fill_circle(vx, vy, dr.max(1.5), drill_col);
+    }
+
+    // 4b. Mechanical mounting holes (PTH ENIG boss or NPTH bare drill bore)
+    for mh in &board.mounting_holes {
+        let mx = to_px_x(mh.x_mm);
+        let my = to_px_y(mh.y_mm);
+        if let Some(pad_d) = mh.pad_mm {
+            let pr = (pad_d * 0.5) as f32 * sc;
+            c.fill_circle(mx, my, pr + 0.8, gold_edge);
+            c.fill_circle(mx, my, pr, gold_face);
+        }
+        c.fill_circle(mx, my, ((mh.drill_mm * 0.5) as f32 * sc).max(2.0), drill_col);
     }
 
     // 5. ENIG Gold Pads (Top SMD + Through-hole on both sides)

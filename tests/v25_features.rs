@@ -2809,3 +2809,188 @@ fn test_v2514_drc_014_silk_over_pad_and_dead_copper_island_pruning() {
     let dfm = analyze_dfm(&c, Some(&board), 10);
     assert!(dfm.dead_copper_islands_removed >= 1);
 }
+
+#[test]
+fn test_v2515_transient_step_response_rc_rise_time_rlc_overshoot_and_assertions() {
+    // 1. First-order RC step: R=1k, C=100nF => tau=100us, exact t_r = ln(9)*RC = 219.722us, t_s(2%) = ln(50)*RC = 391.202us
+    let rc_dsl = r#"
+        board "RC Step Response" { size: 36mm x 24mm }
+        parts {
+            R1: res_0603 = 1k
+            C1: cap_0603 = 100nF
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, C1.1 }
+            GND  { C1.2 } @pour
+        }
+        sim {
+            supply VIN = step(v1=0V, v2=5V, at=0s, rise=10ns)
+            tran 0s..1.2ms step 2us uic probe(VOUT)
+            assert tran rise_time(VOUT) < 250us
+            assert tran overshoot(VOUT) < 1%
+            assert tran settling_time(VOUT) < 450us
+        }
+    "#;
+    let c_rc = parse_kirch(rc_dsl).expect("parse RC step");
+    let sim_rc = run_all_simulations(&c_rc).expect("sim RC step");
+    let st_rc = sim_rc.transients[0].stats.get("VOUT").expect("VOUT stats");
+    let tr_exact = 9.0_f64.ln() * 1000.0 * 100e-9; // 219.722us
+    let ts_exact = 50.0_f64.ln() * 1000.0 * 100e-9; // 391.202us
+    let tr_sim = st_rc.rise_time_s.expect("rise_time_s");
+    let os_sim = st_rc.overshoot_pct.expect("overshoot_pct");
+    let ts_sim = st_rc.settling_time_s.expect("settling_time_s");
+    let tr_err = ((tr_sim - tr_exact) / tr_exact).abs();
+    let ts_err = ((ts_sim - ts_exact) / ts_exact).abs();
+    assert!(
+        tr_err < 0.015,
+        "RC rise_time err {:.2}% (sim={:.3}us vs exact={:.3}us)",
+        tr_err * 100.0,
+        tr_sim * 1e6,
+        tr_exact * 1e6
+    );
+    assert!(os_sim < 0.2, "RC overshoot must be ~0%, got {os_sim:.3}%");
+    assert!(
+        ts_err < 0.02,
+        "RC 2% settling_time err {:.2}% (sim={:.3}us vs exact={:.3}us)",
+        ts_err * 100.0,
+        ts_sim * 1e6,
+        ts_exact * 1e6
+    );
+    assert_eq!(sim_rc.assertions.len(), 3);
+    assert!(sim_rc.assertions.iter().all(|a| a.passed), "all RC assertions must pass: {:?}", sim_rc.assertions);
+
+    // 2. Underdamped 2nd-order RLC step: L=1mH, C=10uF, R=5Ω => zeta=0.25, exact %OS = 100*exp(-pi*0.25/sqrt(1-0.25^2)) = 44.4344%
+    let rlc_dsl = r#"
+        board "RLC Underdamped Step" { size: 40mm x 26mm }
+        parts {
+            R1: res_1206 = 5
+            L1: ind_1210 = 1mH
+            C1: cap_0805 = 10uF
+        }
+        nets {
+            VIN  { R1.1 }
+            N1   { R1.2, L1.1 }
+            VOUT { L1.2, C1.1 }
+            GND  { C1.2 } @pour
+        }
+        sim {
+            supply VIN = step(v1=0V, v2=5V, at=0s, rise=10ns)
+            tran 0s..3.5ms step 4us uic probe(VOUT)
+            assert overshoot(VOUT) < 10
+            assert tran overshoot(VOUT) < 50%
+        }
+    "#;
+    let c_rlc = parse_kirch(rlc_dsl).expect("parse RLC step");
+    let sim_rlc = run_all_simulations(&c_rlc).expect("sim RLC step");
+    let st_rlc = sim_rlc.transients[0].stats.get("VOUT").expect("RLC VOUT stats");
+    let zeta = 0.25_f64;
+    let os_exact = 100.0 * (-std::f64::consts::PI * zeta / (1.0 - zeta * zeta).sqrt()).exp(); // 44.4344%
+    let os_rlc = st_rlc.overshoot_pct.expect("RLC overshoot_pct");
+    let os_err = ((os_rlc - os_exact) / os_exact).abs();
+    assert!(
+        os_err < 0.02,
+        "RLC overshoot err {:.2}% (sim={os_rlc:.2}% vs exact={os_exact:.2}%)",
+        os_err * 100.0
+    );
+    assert!(st_rlc.settling_time_s.is_some_and(|ts| ts > 0.8e-3 && ts < 2.2e-3));
+    assert_eq!(sim_rlc.assertions.len(), 2);
+    assert!(!sim_rlc.assertions[0].passed, "overshoot < 10% must FAIL for 44.4% underdamped RLC");
+    assert!(sim_rlc.assertions[1].passed, "overshoot < 50% must PASS for 44.4% underdamped RLC");
+
+    // 3. Verify JSON & WASM serialization expose step-response fields
+    let wasm_str = compile_and_simulate_json(rc_dsl).expect("wasm sim json");
+    let wj = Json::parse(&wasm_str).expect("valid JSON");
+    let vout_j = wj
+        .get("simulation")
+        .and_then(|s| s.get("transient"))
+        .and_then(|t| match t { Json::Array(a) => a.first(), _ => None })
+        .and_then(|t0| t0.get("channels"))
+        .and_then(|ch| ch.get("VOUT"))
+        .expect("VOUT channel JSON");
+    assert!(vout_j.get("rise_time_s").and_then(Json::as_f64).is_some());
+    assert!(vout_j.get("overshoot_pct").and_then(Json::as_f64).is_some());
+    assert!(vout_j.get("settling_time_s").and_then(Json::as_f64).is_some());
+}
+
+#[test]
+fn test_v2515_rounded_corner_board_and_mounting_holes_full_pipeline() {
+    let dsl = r#"
+        board "Rounded Enclosure Board" {
+            size: 56mm x 38mm
+            layers: 2
+            mask: blue
+            corner_radius: 2.5mm
+            mounting_hole (4.5mm, 4.5mm) drill=3.2mm pad=5.8mm net=GND
+            mounting_hole (51.5mm, 4.5mm) drill=3.2mm pad=5.8mm net=GND
+            mounting_hole (4.5mm, 33.5mm) drill=3.2mm
+            mounting_hole (28mm, 19mm) drill=3.2mm
+        }
+        parts {
+            R1: res_0805 = 1k @ (14mm, 19mm, 0deg)
+            R2: res_0805 = 1k @ (42mm, 19mm, 0deg)
+            C1: cap_0805 = 100nF @ (42mm, 12mm, 0deg)
+        }
+        nets {
+            SIG { R1.1, R2.1, C1.1 }
+            GND { R1.2, R2.2, C1.2 } @pour
+        }
+        sim {
+            supply SIG = dc(3.3V)
+            op
+        }
+    "#;
+
+    let tmp = std::env::temp_dir().join("kirch_v2515_rounded_mh");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build_opts(dsl, None, &tmp, true, false, true).expect("build rounded mh board");
+    assert_eq!(out.eval.erc_errors(), 0);
+    assert_eq!(out.eval.drc_errors(), 0, "unexpected DRC errors: {:?}", out.eval.drc);
+    assert_eq!(out.board.airwires.len(), 0);
+    assert_eq!(out.board.mounting_holes.len(), 4);
+
+    // 1. Edge.Cuts Gerber has valid RS-274X syntax + circular corner arcs (G75* + G03*)
+    let edge_path = out
+        .artifacts
+        .export
+        .gerber_files
+        .iter()
+        .find(|p| p.to_string_lossy().contains("Edge.Cuts"))
+        .expect("Edge.Cuts gerber");
+    let edge_txt = fs::read_to_string(edge_path).expect("read Edge.Cuts");
+    validate_gerber_syntax(&edge_txt).expect("valid rounded Edge.Cuts Gerber");
+    assert!(edge_txt.contains("G75*") && edge_txt.contains("G03*"), "expected circular arc commands in Edge.Cuts:\n{edge_txt}");
+
+    // 2. Excellon drill file contains 3.2000mm mounting hole tool & all 4 coordinates
+    let drl_txt = fs::read_to_string(&out.artifacts.export.drill_file).expect("read .drl");
+    validate_excellon_syntax(&drl_txt).expect("valid Excellon .drl");
+    assert!(drl_txt.contains("C3.2000"), "missing 3.2mm mounting drill tool:\n{drl_txt}");
+    assert!(drl_txt.contains("X28.0000Y19.0000"), "missing center mounting hole coord:\n{drl_txt}");
+
+    // 3. F.Cu & F.Mask flash PTH 5.8mm pad, F.Paste excludes mounting holes
+    let fcu_path = out.artifacts.export.gerber_files.iter().find(|p| p.to_string_lossy().contains("F.Cu")).expect("F.Cu");
+    let fmask_path = out.artifacts.export.gerber_files.iter().find(|p| p.to_string_lossy().contains("F.Mask")).expect("F.Mask");
+    let fpaste_path = out.artifacts.export.gerber_files.iter().find(|p| p.to_string_lossy().contains("F.Paste")).expect("F.Paste");
+    let fcu_txt = fs::read_to_string(fcu_path).expect("read F.Cu");
+    let fmask_txt = fs::read_to_string(fmask_path).expect("read F.Mask");
+    let fpaste_txt = fs::read_to_string(fpaste_path).expect("read F.Paste");
+    assert!(fcu_txt.contains("C,5.800000"), "expected 5.8mm PTH pad on F.Cu");
+    assert!(fmask_txt.contains("C,5.900000"), "expected 5.9mm soldermask opening on F.Mask");
+    assert!(!fpaste_txt.contains("C,5."), "F.Paste must NOT flash mounting hole pads");
+
+    // 4. Center NPTH mounting hole at (28, 19) is cleared from copper pour & avoided by all SIG traces
+    let fcu_pour = out.board.pours.iter().find(|p| p.layer == CopperLayer::FCu).expect("F.Cu pour");
+    let mc = (28.0 / fcu_pour.resolution_mm) as usize;
+    let mr = (19.0 / fcu_pour.resolution_mm) as usize;
+    assert!(!fcu_pour.cells[mr * fcu_pour.cols + mc], "NPTH mounting hole center must have no copper pour");
+
+    // 5. Assembly SVG has rounded corner rx="2.50" + mounting-hole elements, 3D GLB & 2D PNG valid
+    let asm_svg = fs::read_to_string(&out.artifacts.export.assembly_top_svg).expect("read assembly_top.svg");
+    assert!(asm_svg.contains("rx=\"2.50\""), "assembly SVG missing rounded corner rx=2.50");
+    assert_eq!(asm_svg.matches("class=\"mounting-hole\"").count(), 4);
+    validate_glb_syntax(&fs::read(&out.artifacts.export.model_3d_glb).expect("read glb")).expect("valid 3D GLB");
+    let png = fs::read(&out.artifacts.pcb_top_png).expect("read pcb_top.png");
+    assert!(png.len() > 10_000 && &png[0..8] == b"\x89PNG\r\n\x1a\n");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

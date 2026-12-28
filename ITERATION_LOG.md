@@ -388,3 +388,14 @@
   - 新增 **`DRC-014`**（Silk-over-Pad）：检测双面丝印位号包围盒与同面 SMD 焊盘阻焊开窗（`+0.05 mm`）重叠，并在 `--autofix` 时自动重排避让。
   - 将 `generate_copper_pours` 升级为 `prune_floating_copper_islands`（基于同网焊盘、热焊盘花焊、过孔与同层走线锚点的 BFS 连通分量清理），彻底移除任意面积被走线围死的悬空死铜 EMI 天线；新增 **`DRC-015`** 检测未修剪悬空孤铜，并在 `dfm_summary` JSON 记录 `dead_copper_islands_removed`。
 - **验证状态**：**91/91** 全部测试通过（突破 90+ 里程碑）+ 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,920 B (962.8 KB <= 970 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.15` — SPICE 瞬态阶跃响应工程指标 (`t_r` / `%OS` / `t_s`) + 圆角板框 (`corner_radius`) 与显式安装孔 (`mounting_hole`) 全链路贯通
+- **SPICE 瞬态阶跃响应核心指标与断言 (`src/spice_tran.rs`, `src/spice.rs`, `src/circuit.rs`, `src/dsl.rs`, `src/pipeline.rs`)**：
+  - 实现 `compute_step_response_metrics`，对瞬态通道波形以线性亚采样插值自动提取 10%–90% 上升时间 `rise_time_s`、稳态超调百分比 `overshoot_pct` 与 ±2% 整定时间 `settling_time_s`，同步序列化至 `sim_to_json` / `wasm_api`。
+  - 支持 `.kirch` 断言 `assert [tran] overshoot(NET) < 10%`、`rise_time(NET) < ...`、`settling_time(NET) < ...`；实测一阶 RC 上升时间与 $(\ln 9)RC$ 误差 `< 1.5%`、$\zeta=0.25$ 欠阻尼 RLC 超调与 $44.43\%$ 理论值误差 `< 2.0%`。
+- **机械圆角板框 (`corner_radius`) 与安装孔 (`mounting_hole`) 全链路贯通 (`src/circuit.rs`, `src/dsl.rs`, `src/pcb.rs`, `src/router.rs`, `src/pcb_render.rs`, `src/check.rs`, `src/export.rs`, `src/export_3d.rs`)**：
+  - `board { ... }` 新增 `corner_radius: <mm>` 与 `mounting_hole (x, y) drill=<mm> [pad=<mm>] [net=GND]`（兼容 NPTH 非金属化孔与 PTH 接地螺柱孔）。
+  - 全链路贯通：RS-274X `Edge.Cuts.gm1` 合法 `G75*`/`G03*` 四角圆弧、Excellon `.drl` 钻孔表、PTH 铜层/阻焊开窗（钢网严格排除）、SA 布局/A* 路由器/缝合过孔/GND 铺铜与 `DRC-009` 禁布避让、`assembly_top/bot.svg` 圆角与安装孔十字、2D `pcb_top.png` 及 3D `.glb` 圆角板体挤压网格。
+- **验证状态**：**93/93** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,936 B (962.8 KB <= 985 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

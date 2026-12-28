@@ -354,6 +354,15 @@ pub(crate) fn write_copper_gerber_tile(
         gerber_sel(body, cur_ap, aid);
         gerber_xy(body, ox + pad.x, oy + pad.y, total_h, 3);
     }
+    if matches!(layer, CopperLayer::FCu | CopperLayer::BCu) {
+        for mh in &board.mounting_holes {
+            if let Some(pad_d) = mh.pad_mm {
+                let aid = ap.get_circle(pad_d);
+                gerber_sel(body, cur_ap, aid);
+                gerber_xy(body, ox + mh.x_mm, oy + mh.y_mm, total_h, 3);
+            }
+        }
+    }
 }
 
 fn generate_copper_gerber(
@@ -437,6 +446,15 @@ pub(crate) fn write_pad_flash_tile(
         gerber_sel(body, cur_ap, aid);
         gerber_xy(body, ox + pad.x, oy + pad.y, total_h, 3);
     }
+    if !is_paste {
+        for mh in &board.mounting_holes {
+            if let Some(pad_d) = mh.pad_mm {
+                let aid = ap.get_circle(pad_d + 0.10);
+                gerber_sel(body, cur_ap, aid);
+                gerber_xy(body, ox + mh.x_mm, oy + mh.y_mm, total_h, 3);
+            }
+        }
+    }
 }
 
 /// Shared Gerber pad-flash generator for Soldermask (`is_paste=false`, +0.10mm expansion)
@@ -517,9 +535,23 @@ fn generate_silkscreen_gerber(
 fn generate_outline_gerber(circuit: &Circuit, board: &PcbBoard) -> String {
     let mut ap = ApertureTable::new();
     let edge_ap = ap.get_circle(0.10);
+    let r_mm = circuit
+        .board
+        .corner_radius_mm
+        .min(board.width_mm * 0.45)
+        .min(board.height_mm * 0.45);
     let w = mm_to_gerber_coord(board.width_mm);
     let h = mm_to_gerber_coord(board.height_mm);
-    let body = format!("D{edge_ap}*\nX0Y0D02*\nX{w}Y0D01*\nX{w}Y{h}D01*\nX0Y{h}D01*\nX0Y0D01*\n");
+    let body = if r_mm > 0.05 {
+        let r = mm_to_gerber_coord(r_mm);
+        let wr = w - r;
+        let hr = h - r;
+        format!(
+            "D{edge_ap}*\nG75*\nX{r}Y0D02*\nX{wr}Y0D01*\nG03*\nX{w}Y{r}I0J{r}D01*\nG01*\nX{w}Y{hr}D01*\nG03*\nX{wr}Y{h}I-{r}J0D01*\nG01*\nX{r}Y{h}D01*\nG03*\nX0Y{hr}I0J-{r}D01*\nG01*\nX0Y{r}D01*\nG03*\nX{r}Y0I{r}J0D01*\nG01*\n"
+        )
+    } else {
+        format!("D{edge_ap}*\nX0Y0D02*\nX{w}Y0D01*\nX{w}Y{h}D01*\nX0Y{h}D01*\nX0Y0D01*\n")
+    };
     finish_gerber("Profile,NP", &circuit.board.name, &ap, &body)
 }
 
@@ -536,6 +568,10 @@ pub fn generate_excellon_drill(board: &PcbBoard) -> String {
             let key = (d * 1000.0).round() as i64;
             tools.entry(key).or_default().push((pad.x, board.height_mm - pad.y));
         }
+    }
+    for mh in &board.mounting_holes {
+        let key = (mh.drill_mm * 1000.0).round() as i64;
+        tools.entry(key).or_default().push((mh.x_mm, board.height_mm - mh.y_mm));
     }
 
     let mut out = format!(
@@ -1670,9 +1706,15 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
     let _ = writeln!(s, r##"<rect x="0" y="0" width="{vw:.2}" height="{vh:.2}" fill="#ffffff"/>"##);
 
     // 1. Board outline + dimension ticks
+    let cr_svg = circuit
+        .board
+        .corner_radius_mm
+        .min(bw * 0.45)
+        .min(bh * 0.45)
+        .max(0.6);
     let _ = writeln!(
         s,
-        r##"<rect class="edge" x="{pad_l:.2}" y="{pad_t:.2}" width="{bw:.2}" height="{bh:.2}" rx="0.6"/>"##
+        r##"<rect class="edge" x="{pad_l:.2}" y="{pad_t:.2}" width="{bw:.2}" height="{bh:.2}" rx="{cr_svg:.2}" ry="{cr_svg:.2}"/>"##
     );
     let dim_y = pad_t - 3.0;
     let _ = writeln!(
@@ -1719,6 +1761,18 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
             svg_cross(&mut s, "dim", cx, cy, r + 0.3);
             s.push_str("</g>\n");
         }
+    }
+    for mh in &board.mounting_holes {
+        let cx = map_x(mh.x_mm);
+        let cy = map_y(mh.y_mm);
+        let dr = (mh.drill_mm * 0.5).max(0.3);
+        let _ = write!(s, r##"<g class="mounting-hole">"##);
+        if let Some(pad_d) = mh.pad_mm {
+            let _ = write!(s, r##"<circle class="fid-r" cx="{cx:.2}" cy="{cy:.2}" r="{:.2}"/>"##, pad_d * 0.5);
+        }
+        let _ = write!(s, r##"<circle class="hole" cx="{cx:.2}" cy="{cy:.2}" r="{dr:.2}"/>"##);
+        svg_cross(&mut s, "dim", cx, cy, mh.pad_mm.unwrap_or(mh.drill_mm) * 0.5 + 0.4);
+        s.push_str("</g>\n");
     }
 
     // 4. Components on requested side: courtyard, body outline with Pin-1 chamfer, Pin-1 dot, auto-rotated RefDes

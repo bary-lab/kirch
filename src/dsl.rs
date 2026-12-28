@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::circuit::{
-    AnalysisSpec, BoardSpec, Circuit, CouplingSpec, DesignRules, KeepoutZone, MaskColor, Net,
-    NetClass, PartInstance, PinRef, SimAssertion, SimSpec, SourceKind, SourceSpec, Waveform,
+    AnalysisSpec, BoardSpec, Circuit, CouplingSpec, DesignRules, KeepoutZone, MaskColor,
+    MountingHole, Net, NetClass, PartInstance, PinRef, SimAssertion, SimSpec, SourceKind,
+    SourceSpec, Waveform,
 };
 use crate::kicad_mod::load_kicad_mod;
 use crate::library::lookup_component;
@@ -560,6 +561,62 @@ impl Parser {
                         return Err(format!("line {line}:{col}: stitch_gnd {v}mm out of range (1.0..50.0mm)"));
                     }
                     board.stitch_gnd_mm = Some(v);
+                }
+                "corner_radius" | "corner_r" | "radius" => {
+                    if matches!(self.peek().kind, TokKind::Colon | TokKind::Eq) {
+                        self.bump();
+                    }
+                    let v = self.expect_eng()?;
+                    if !(0.0..=25.0).contains(&v) {
+                        return Err(format!("line {line}:{col}: corner_radius {v}mm out of range (0..25mm)"));
+                    }
+                    board.corner_radius_mm = v;
+                }
+                "mounting_hole" | "mount_hole" => {
+                    if matches!(self.peek().kind, TokKind::Colon) {
+                        self.bump();
+                    }
+                    self.expect_tok(&TokKind::LParen)?;
+                    let x_mm = self.expect_eng()?;
+                    self.expect_tok(&TokKind::Comma)?;
+                    let y_mm = self.expect_eng()?;
+                    self.expect_tok(&TokKind::RParen)?;
+                    let mut drill_mm = 3.2_f64;
+                    let mut pad_mm: Option<f64> = None;
+                    let mut net_name: Option<String> = None;
+                    while matches!(self.peek_offset(1).kind, TokKind::Eq) {
+                        let (k, _, _) = self.expect_atom()?;
+                        self.expect_tok(&TokKind::Eq)?;
+                        match k.to_ascii_lowercase().as_str() {
+                            "drill" | "d" => drill_mm = self.expect_eng()?,
+                            "pad" | "outer" => pad_mm = Some(self.expect_eng()?),
+                            "net" => {
+                                let (n, _, _) = self.expect_atom()?;
+                                net_name = Some(n);
+                            }
+                            _ => {
+                                let _ = self.expect_atom()?;
+                            }
+                        }
+                        if matches!(self.peek().kind, TokKind::Comma) {
+                            self.bump();
+                        }
+                    }
+                    if !(0.5..=15.0).contains(&drill_mm) {
+                        return Err(format!("line {line}:{col}: mounting_hole drill {drill_mm}mm out of range"));
+                    }
+                    if let Some(p) = pad_mm
+                        && p < drill_mm + 0.4
+                    {
+                        return Err(format!("line {line}:{col}: mounting_hole pad {p}mm < drill+0.4mm"));
+                    }
+                    board.mounting_holes.push(MountingHole {
+                        x_mm,
+                        y_mm,
+                        drill_mm,
+                        pad_mm,
+                        net_name,
+                    });
                 }
                 "keepout" => {
                     // Optional colon or label, then `rect(x0, y0, x1, y1)`
@@ -1738,6 +1795,44 @@ impl Parser {
                                     min_thd_pct,
                                     max_thd_pct,
                                 });
+                            }
+                        }
+                        "tran" | "overshoot" | "rise_time" | "settling_time" => {
+                            let metric = if mode.eq_ignore_ascii_case("tran") {
+                                self.expect_atom()?.0
+                            } else {
+                                mode
+                            };
+                            let nets = self.parse_name_list_parens()?;
+                            let net = nets
+                                .first()
+                                .ok_or_else(|| format!("line {mline}:{mcol}: missing net name"))?
+                                .clone();
+                            self.expect_tok(&TokKind::Lt)?;
+                            match metric.to_ascii_lowercase().as_str() {
+                                "overshoot" | "os" => {
+                                    let (raw, rline, rcol) = self.expect_atom()?;
+                                    let val = parse_eng_value(&raw)
+                                        .map_err(|e| format!("line {rline}:{rcol}: {e}"))?;
+                                    let max_pct = if raw.ends_with('%') { val * 100.0 } else { val };
+                                    sim.assertions
+                                        .push(SimAssertion::TranOvershootMax { net, max_pct });
+                                }
+                                "rise_time" | "tr" => {
+                                    let max_s = self.expect_eng()?;
+                                    sim.assertions
+                                        .push(SimAssertion::TranRiseTimeMax { net, max_s });
+                                }
+                                "settling_time" | "ts" => {
+                                    let max_s = self.expect_eng()?;
+                                    sim.assertions
+                                        .push(SimAssertion::TranSettlingTimeMax { net, max_s });
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "line {mline}:{mcol}: unknown tran assert metric '{other}'"
+                                    ));
+                                }
                             }
                         }
                         other => {
