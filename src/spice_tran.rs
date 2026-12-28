@@ -83,6 +83,35 @@ struct TranState {
     ind_i: Vec<f64>,
     /// NE555 flip-flop latch output states (`true` = HIGH / charging, `false` = LOW / discharging).
     latch_555: Vec<bool>,
+    /// Bergeron characteristic-wave history per `TLine`: `(time_s, w1_leaving = G*v1 + i1, w2_leaving = G*v2 + i2)`.
+    tline_hist: Vec<Vec<(f64, f64, f64)>>,
+}
+
+/// Linearly interpolate `(w1, w2)` at delayed time `t_query` from a `TLine` history buffer.
+#[inline(never)]
+fn tline_interp(hist: &[(f64, f64, f64)], t_query: f64) -> (f64, f64) {
+    if hist.is_empty() {
+        return (0.0, 0.0);
+    }
+    if t_query <= hist[0].0 {
+        return (hist[0].1, hist[0].2);
+    }
+    let last = hist.len() - 1;
+    if t_query >= hist[last].0 {
+        return (hist[last].1, hist[last].2);
+    }
+    let idx = hist.partition_point(|&(t, _, _)| t < t_query);
+    if idx == 0 {
+        return (hist[0].1, hist[0].2);
+    }
+    let (t0, w10, w20) = hist[idx - 1];
+    let (t1, w11, w21) = hist[idx];
+    let dt = t1 - t0;
+    if dt <= 1e-18 {
+        return (w11, w21);
+    }
+    let f = ((t_query - t0) / dt).clamp(0.0, 1.0);
+    (w10 + f * (w11 - w10), w20 + f * (w21 - w20))
 }
 
 impl TranState {
@@ -92,6 +121,7 @@ impl TranState {
         let mut ind_v = Vec::new();
         let mut ind_i = Vec::new();
         let mut latch_555 = Vec::new();
+        let mut tline_hist = Vec::new();
 
         for elem in &netlist.elements {
             match elem {
@@ -110,6 +140,13 @@ impl TranState {
                 SpiceElem::Timer555 { .. } => {
                     latch_555.push(true); // Start charging
                 }
+                SpiceElem::TLine { n1p, n1n, n2p, n2n, z0, .. } => {
+                    let g = 1.0 / *z0;
+                    let v1 = node_v(x0, *n1p) - node_v(x0, *n1n);
+                    let v2 = node_v(x0, *n2p) - node_v(x0, *n2n);
+                    let i_dc = (v1 - v2) * 1e3;
+                    tline_hist.push(vec![(0.0, g * v1 + i_dc, g * v2 - i_dc)]);
+                }
                 _ => {}
             }
         }
@@ -119,13 +156,15 @@ impl TranState {
             ind_v,
             ind_i,
             latch_555,
+            tline_hist,
         }
     }
 
-    fn update_after_step(&mut self, netlist: &SpiceNetlist, x: &[f64], h: f64, use_trap: bool) {
+    fn update_after_step(&mut self, netlist: &SpiceNetlist, x: &[f64], t_now: f64, h: f64, use_trap: bool) {
         let mut c_idx = 0usize;
         let mut l_idx = 0usize;
         let mut t_idx = 0usize;
+        let mut tl_idx = 0usize;
         for elem in &netlist.elements {
             match elem {
                 SpiceElem::Capacitor { n1, n2, c, .. } => {
@@ -176,6 +215,16 @@ impl TranState {
                     }
                     t_idx += 1;
                 }
+                SpiceElem::TLine { n1p, n1n, n2p, n2n, z0, td, .. } => {
+                    let g = 1.0 / *z0;
+                    let v1 = node_v(x, *n1p) - node_v(x, *n1n);
+                    let v2 = node_v(x, *n2p) - node_v(x, *n2n);
+                    let (w1_del, w2_del) = tline_interp(&self.tline_hist[tl_idx], t_now - *td);
+                    let w1_now = 2.0 * g * v1 - w2_del;
+                    let w2_now = 2.0 * g * v2 - w1_del;
+                    self.tline_hist[tl_idx].push((t_now, w1_now, w2_now));
+                    tl_idx += 1;
+                }
                 _ => {}
             }
         }
@@ -213,8 +262,13 @@ pub(crate) fn run_transient_analysis(
     let mut x = if uic { vec![0.0_f64; dim] } else { x_op.to_vec() };
     let mut state = TranState::from_initial(netlist, &x);
 
-    let h_max = t_step.min((t_stop - t_start) / 20.0).max(1e-12);
-    let h_min = (h_max * 1e-4).max(1e-13);
+    let mut h_max = t_step.min((t_stop - t_start) / 20.0).max(1e-13);
+    for elem in &netlist.elements {
+        if let SpiceElem::TLine { td, .. } = elem {
+            h_max = h_max.min((*td * 0.1).max(1e-13));
+        }
+    }
+    let h_min = (h_max * 1e-4).max(1e-15);
 
     let mut time_s = Vec::with_capacity(512);
     let mut traces: BTreeMap<String, Vec<f64>> = probe_nets
@@ -316,7 +370,7 @@ pub(crate) fn run_transient_analysis(
                     }
 
                     let prev_latch = state.latch_555.clone();
-                    state.update_after_step(netlist, &x_next, h_try, use_trap);
+                    state.update_after_step(netlist, &x_next, t_next, h_try, use_trap);
                     let latch_flipped = state.latch_555 != prev_latch;
 
                     x = x_next;
@@ -533,6 +587,7 @@ fn solve_tran_step(
         let mut l_idx = 0usize;
         let mut j_idx = 0usize;
         let mut t_idx = 0usize;
+        let mut tl_idx = 0usize;
         let mut noncon = false;
 
         for elem in &netlist.elements {
@@ -747,6 +802,15 @@ fn solve_tran_step(
                     stamp_g(&mut a, dim, *n1, *n2, g);
                     stamp_vccs(&mut a, dim, *n1, *n2, *n_cp, *n_cn, gm);
                     stamp_rhs(&mut b, *n1, *n2, -gm * v_c);
+                }
+                SpiceElem::TLine { n1p, n1n, n2p, n2n, z0, td, .. } => {
+                    let g = 1.0 / *z0;
+                    let (w1_del, w2_del) = tline_interp(&state.tline_hist[tl_idx], t_next - *td);
+                    stamp_g(&mut a, dim, *n1p, *n1n, g);
+                    stamp_rhs(&mut b, *n1p, *n1n, -w2_del);
+                    stamp_g(&mut a, dim, *n2p, *n2n, g);
+                    stamp_rhs(&mut b, *n2p, *n2n, -w1_del);
+                    tl_idx += 1;
                 }
             }
         }

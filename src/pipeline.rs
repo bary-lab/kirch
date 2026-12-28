@@ -100,19 +100,43 @@ fn indexed_png_path(out_dir: &Path, stem: &str, i: usize) -> PathBuf {
 }
 
 #[inline(never)]
-fn j_opt_r2(v: Option<f64>) -> Json {
-    v.map(|x| Json::Number((x * 100.0).round() / 100.0))
-        .unwrap_or(Json::Null)
+fn j_rn(x: f64, scale: f64) -> Json {
+    Json::Number((x * scale).round() / scale)
 }
 
 #[inline(never)]
+fn j_opt_rn(v: Option<f64>, scale: f64) -> Json {
+    v.map(|x| j_rn(x, scale)).unwrap_or(Json::Null)
+}
+
 fn j_r2(x: f64) -> Json {
-    Json::Number((x * 100.0).round() / 100.0)
+    j_rn(x, 100.0)
+}
+
+fn j_r3(x: f64) -> Json {
+    j_rn(x, 1000.0)
+}
+
+fn j_r4(x: f64) -> Json {
+    j_rn(x, 1e4)
+}
+
+fn j_opt_r2(v: Option<f64>) -> Json {
+    j_opt_rn(v, 100.0)
+}
+
+fn j_opt_r3(v: Option<f64>) -> Json {
+    j_opt_rn(v, 1000.0)
 }
 
 #[inline(never)]
-fn j_r4(x: f64) -> Json {
-    Json::Number((x * 1e4).round() / 1e4)
+fn j_path(p: &Path) -> Json {
+    Json::str_val(p.display().to_string())
+}
+
+#[inline(never)]
+fn j_opt_path(p: Option<&PathBuf>) -> Json {
+    p.map(|x| j_path(x)).unwrap_or(Json::Null)
 }
 
 /// Run the full closed-loop EDA pipeline from `.kirch` DSL text to verified manufacturing artifacts.
@@ -304,25 +328,18 @@ pub fn diag_to_json(d: &Diagnostic) -> Json {
 }
 
 pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
-    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
     let st = &si.stackup;
     let stackup = Json::obj(vec![
         ("layers", Json::Number(st.layers as f64)),
-        ("thickness_mm", Json::Number(r2(st.thickness_mm))),
-        ("substrate_er", Json::Number(r2(st.substrate_er))),
-        ("copper_oz", Json::Number(r2(st.copper_oz))),
-        ("outer_h_mm", Json::Number(r3(st.outer_h_mm))),
-        ("default_microstrip_z0_ohm", Json::Number(r2(st.default_microstrip_z0_ohm))),
-        ("default_diff_z_ohm", Json::Number(r2(st.default_diff_z_ohm))),
-        (
-            "inner_stripline_z0_ohm",
-            st.inner_stripline_z0_ohm
-                .map(|z| Json::Number(r2(z)))
-                .unwrap_or(Json::Null),
-        ),
-        ("recommended_50ohm_width_mm", Json::Number(r3(st.recommended_50ohm_width_mm))),
-        ("recommended_90ohm_diff_width_mm", Json::Number(r3(st.recommended_90ohm_diff_width_mm))),
+        ("thickness_mm", j_r2(st.thickness_mm)),
+        ("substrate_er", j_r2(st.substrate_er)),
+        ("copper_oz", j_r2(st.copper_oz)),
+        ("outer_h_mm", j_r3(st.outer_h_mm)),
+        ("default_microstrip_z0_ohm", j_r2(st.default_microstrip_z0_ohm)),
+        ("default_diff_z_ohm", j_r2(st.default_diff_z_ohm)),
+        ("inner_stripline_z0_ohm", j_opt_r2(st.inner_stripline_z0_ohm)),
+        ("recommended_50ohm_width_mm", j_r3(st.recommended_50ohm_width_mm)),
+        ("recommended_90ohm_diff_width_mm", j_r3(st.recommended_90ohm_diff_width_mm)),
     ]);
 
     let nets: Vec<Json> = si
@@ -332,19 +349,14 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
             Json::obj(vec![
                 ("net", Json::str_val(&n.net_name)),
                 ("topology", Json::str_val(&n.topology)),
-                ("width_mm", Json::Number(r3(n.trace_width_mm))),
-                ("gap_mm", n.diff_gap_mm.map(|g| Json::Number(r3(g))).unwrap_or(Json::Null)),
-                ("computed_z_ohm", Json::Number(r2(n.computed_z_ohm))),
-                ("target_z_ohm", n.target_z_ohm.map(|z| Json::Number(r2(z))).unwrap_or(Json::Null)),
-                ("deviation_pct", n.deviation_pct.map(|d| Json::Number(r2(d))).unwrap_or(Json::Null)),
-                (
-                    "recommended_width_mm",
-                    n.recommended_width_mm
-                        .map(|w| Json::Number(r3(w)))
-                        .unwrap_or(Json::Null),
-                ),
-                ("routed_length_mm", Json::Number(r2(n.routed_length_mm))),
-                ("prop_delay_ps", Json::Number(r2(n.prop_delay_ps))),
+                ("width_mm", j_r3(n.trace_width_mm)),
+                ("gap_mm", j_opt_r3(n.diff_gap_mm)),
+                ("computed_z_ohm", j_r2(n.computed_z_ohm)),
+                ("target_z_ohm", j_opt_r2(n.target_z_ohm)),
+                ("deviation_pct", j_opt_r2(n.deviation_pct)),
+                ("recommended_width_mm", j_opt_r3(n.recommended_width_mm)),
+                ("routed_length_mm", j_r2(n.routed_length_mm)),
+                ("prop_delay_ps", j_r2(n.prop_delay_ps)),
             ])
         })
         .collect();
@@ -357,11 +369,11 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
                 ("pair", Json::str_val(&dp.pair_name)),
                 ("net_p", Json::str_val(&dp.net_p)),
                 ("net_n", Json::str_val(&dp.net_n)),
-                ("length_p_mm", Json::Number(r2(dp.length_p_mm))),
-                ("length_n_mm", Json::Number(r2(dp.length_n_mm))),
-                ("skew_mm", Json::Number(r2(dp.skew_mm))),
-                ("skew_ps", Json::Number(r2(dp.skew_ps))),
-                ("z_diff_ohm", Json::Number(r2(dp.z_diff_ohm))),
+                ("length_p_mm", j_r2(dp.length_p_mm)),
+                ("length_n_mm", j_r2(dp.length_n_mm)),
+                ("skew_mm", j_r2(dp.skew_mm)),
+                ("skew_ps", j_r2(dp.skew_ps)),
+                ("z_diff_ohm", j_r2(dp.z_diff_ohm)),
             ])
         })
         .collect();
@@ -372,13 +384,13 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         .map(|a| {
             Json::obj(vec![
                 ("net", Json::str_val(&a.net_name)),
-                ("current_a", Json::Number(r3(a.current_a))),
-                ("trace_width_mm", Json::Number(r3(a.trace_width_mm))),
+                ("current_a", j_r3(a.current_a)),
+                ("trace_width_mm", j_r3(a.trace_width_mm)),
                 ("is_inner", Json::Bool(a.is_inner)),
-                ("delta_t_c", Json::Number(r2(a.delta_t_c))),
-                ("ampacity_10c_a", Json::Number(r3(a.ampacity_10c_a))),
-                ("recommended_width_10c_mm", Json::Number(r3(a.recommended_width_10c_mm))),
-                ("recommended_width_20c_mm", Json::Number(r3(a.recommended_width_20c_mm))),
+                ("delta_t_c", j_r2(a.delta_t_c)),
+                ("ampacity_10c_a", j_r3(a.ampacity_10c_a)),
+                ("recommended_width_10c_mm", j_r3(a.recommended_width_10c_mm)),
+                ("recommended_width_20c_mm", j_r3(a.recommended_width_20c_mm)),
             ])
         })
         .collect();
@@ -391,11 +403,11 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
                 ("net_a", Json::str_val(&ct.net_a)),
                 ("net_b", Json::str_val(&ct.net_b)),
                 ("layer", Json::str_val(&ct.layer)),
-                ("parallel_length_mm", Json::Number(r2(ct.parallel_length_mm))),
-                ("spacing_mm", Json::Number(r3(ct.spacing_mm))),
-                ("min_3w_spacing_mm", Json::Number(r3(ct.min_3w_spacing_mm))),
-                ("kb_ratio", Json::Number(r3(ct.kb_ratio))),
-                ("crosstalk_pct", Json::Number(r2(ct.crosstalk_pct))),
+                ("parallel_length_mm", j_r2(ct.parallel_length_mm)),
+                ("spacing_mm", j_r3(ct.spacing_mm)),
+                ("min_3w_spacing_mm", j_r3(ct.min_3w_spacing_mm)),
+                ("kb_ratio", j_r3(ct.kb_ratio)),
+                ("crosstalk_pct", j_r2(ct.crosstalk_pct)),
                 ("violates_3w", Json::Bool(ct.violates_3w)),
             ])
         })
@@ -407,14 +419,14 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
         .map(|ir| {
             Json::obj(vec![
                 ("net", Json::str_val(&ir.net_name)),
-                ("rail_voltage_v", Json::Number(r3(ir.rail_voltage_v))),
-                ("current_a", Json::Number(r3(ir.current_a))),
-                ("trace_length_mm", Json::Number(r2(ir.trace_length_mm))),
+                ("rail_voltage_v", j_r3(ir.rail_voltage_v)),
+                ("current_a", j_r3(ir.current_a)),
+                ("trace_length_mm", j_r2(ir.trace_length_mm)),
                 ("via_count", Json::Number(ir.via_count as f64)),
-                ("resistance_ohm", Json::Number((ir.resistance_ohm * 1e4).round() / 1e4)),
-                ("voltage_drop_mv", Json::Number(r2(ir.voltage_drop_mv))),
-                ("drop_pct", Json::Number(r2(ir.drop_pct))),
-                ("joule_loss_mw", Json::Number(r2(ir.joule_loss_mw))),
+                ("resistance_ohm", j_r4(ir.resistance_ohm)),
+                ("voltage_drop_mv", j_r2(ir.voltage_drop_mv)),
+                ("drop_pct", j_r2(ir.drop_pct)),
+                ("joule_loss_mw", j_r2(ir.joule_loss_mw)),
                 ("exceeds_limit", Json::Bool(ir.exceeds_limit)),
             ])
         })
@@ -431,13 +443,12 @@ pub fn si_to_json(si: &SignalIntegrityReport) -> Json {
 }
 
 fn mc_stats_to_json(st: &McChannelStats) -> Json {
-    let r4 = |v: f64| (v * 1e4).round() / 1e4;
     Json::obj(vec![
-        ("nominal", Json::Number(r4(st.nominal))),
-        ("min", Json::Number(r4(st.min))),
-        ("max", Json::Number(r4(st.max))),
-        ("mean", Json::Number(r4(st.mean))),
-        ("std_dev", Json::Number(r4(st.std_dev))),
+        ("nominal", j_r4(st.nominal)),
+        ("min", j_r4(st.min)),
+        ("max", j_r4(st.max)),
+        ("mean", j_r4(st.mean)),
+        ("std_dev", j_r4(st.std_dev)),
     ])
 }
 
@@ -616,18 +627,16 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .fft
         .iter()
         .map(|f| {
-            let r2 = |v: f64| (v * 100.0).round() / 100.0;
-            let r4 = |v: f64| (v * 1e4).round() / 1e4;
             Json::obj(vec![
                 ("net", Json::str_val(&f.net_name)),
                 ("fft_points", Json::Number(f.fft_points as f64)),
-                ("fundamental_hz", Json::Number(r2(f.fundamental_hz))),
-                ("fundamental_v_peak", Json::Number(r4(f.fundamental_v_peak))),
-                ("thd_pct", Json::Number(r4(f.thd_pct))),
-                ("thd_db", Json::Number(r2(f.thd_db))),
-                ("sfdr_db", Json::Number(r2(f.sfdr_db))),
-                ("sinad_db", Json::Number(r2(f.sinad_db))),
-                ("enob_bits", Json::Number(r2(f.enob_bits))),
+                ("fundamental_hz", j_r2(f.fundamental_hz)),
+                ("fundamental_v_peak", j_r4(f.fundamental_v_peak)),
+                ("thd_pct", j_r4(f.thd_pct)),
+                ("thd_db", j_r2(f.thd_db)),
+                ("sfdr_db", j_r2(f.sfdr_db)),
+                ("sinad_db", j_r2(f.sinad_db)),
+                ("enob_bits", j_r2(f.enob_bits)),
             ])
         })
         .collect();
@@ -681,23 +690,16 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .sparams
         .iter()
         .map(|sp| {
-            let r2 = |v: f64| (v * 100.0).round() / 100.0;
-            let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
             Json::obj(vec![
                 ("port1", Json::str_val(&sp.port1_net)),
                 ("port2", Json::str_val(&sp.port2_net)),
-                ("z0_ohm", Json::Number(r2(sp.z0_ohm))),
+                ("z0_ohm", j_r2(sp.z0_ohm)),
                 ("points", Json::Number(sp.points.len() as f64)),
-                (
-                    "cutoff_3db_hz",
-                    sp.cutoff_3db_hz
-                        .map(|f| Json::Number(r2(f)))
-                        .unwrap_or(Json::Null),
-                ),
-                ("min_return_loss_db", Json::Number(r2(sp.min_return_loss_db))),
-                ("max_return_loss_db", Json::Number(r2(sp.max_return_loss_db))),
-                ("min_insertion_loss_db", Json::Number(r3(sp.min_insertion_loss_db))),
-                ("max_vswr", Json::Number(r3(sp.max_vswr))),
+                ("cutoff_3db_hz", j_opt_r2(sp.cutoff_3db_hz)),
+                ("min_return_loss_db", j_r2(sp.min_return_loss_db)),
+                ("max_return_loss_db", j_r2(sp.max_return_loss_db)),
+                ("min_insertion_loss_db", j_r3(sp.min_insertion_loss_db)),
+                ("max_vswr", j_r3(sp.max_vswr)),
             ])
         })
         .collect();
@@ -741,24 +743,18 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         .pdn
         .iter()
         .map(|p| {
-            let r4 = |v: f64| (v * 1e4).round() / 1e4;
             let ars: Vec<Json> = p
                 .anti_resonances
                 .iter()
-                .map(|&(fa, za)| {
-                    Json::obj(vec![
-                        ("freq_hz", Json::Number((fa * 100.0).round() / 100.0)),
-                        ("z_ohm", Json::Number(r4(za))),
-                    ])
-                })
+                .map(|&(fa, za)| Json::obj(vec![("freq_hz", j_r2(fa)), ("z_ohm", j_r4(za))]))
                 .collect();
             Json::obj(vec![
                 ("rail_net", Json::str_val(&p.rail_net)),
-                ("z_target_ohm", Json::Number(r4(p.z_target_ohm))),
-                ("z_min_ohm", Json::Number(r4(p.z_min_ohm))),
-                ("f_min_hz", Json::Number((p.f_min_hz * 100.0).round() / 100.0)),
-                ("z_max_ohm", Json::Number(r4(p.z_max_ohm))),
-                ("f_max_hz", Json::Number((p.f_max_hz * 100.0).round() / 100.0)),
+                ("z_target_ohm", j_r4(p.z_target_ohm)),
+                ("z_min_ohm", j_r4(p.z_min_ohm)),
+                ("f_min_hz", j_r2(p.f_min_hz)),
+                ("z_max_ohm", j_r4(p.z_max_ohm)),
+                ("f_max_hz", j_r2(p.f_max_hz)),
                 ("anti_resonances", Json::Array(ars)),
                 ("exceeds_target", Json::Bool(p.exceeds_target)),
             ])
@@ -875,64 +871,35 @@ pub fn outcome_to_json(out: &BuildOutcome) -> Json {
         (
             "timings_ms",
             Json::obj(vec![
-                ("compile", Json::Number((out.timings.compile_ms * 100.0).round() / 100.0)),
-                ("sim", Json::Number((out.timings.sim_ms * 100.0).round() / 100.0)),
-                ("layout_route", Json::Number((out.timings.layout_route_ms * 100.0).round() / 100.0)),
-                ("render", Json::Number((out.timings.render_ms * 100.0).round() / 100.0)),
-                ("export", Json::Number((out.timings.export_ms * 100.0).round() / 100.0)),
-                ("total", Json::Number((out.timings.total_ms * 100.0).round() / 100.0)),
+                ("compile", j_r2(out.timings.compile_ms)),
+                ("sim", j_r2(out.timings.sim_ms)),
+                ("layout_route", j_r2(out.timings.layout_route_ms)),
+                ("render", j_r2(out.timings.render_ms)),
+                ("export", j_r2(out.timings.export_ms)),
+                ("total", j_r2(out.timings.total_ms)),
             ]),
         ),
         (
             "artifacts",
             Json::obj(vec![
-                ("schematic_svg", Json::str_val(out.artifacts.schematic_svg.display().to_string())),
-                ("schematic_png", Json::str_val(out.artifacts.schematic_png.display().to_string())),
-                ("pcb_top_png", Json::str_val(out.artifacts.pcb_top_png.display().to_string())),
-                ("pcb_bottom_png", Json::str_val(out.artifacts.pcb_bottom_png.display().to_string())),
-                ("drill_file", Json::str_val(out.artifacts.export.drill_file.display().to_string())),
-                ("bom_csv", Json::str_val(out.artifacts.export.bom_file.display().to_string())),
-                ("cpl_csv", Json::str_val(out.artifacts.export.cpl_file.display().to_string())),
-                ("kicad_sch", Json::str_val(out.artifacts.export.kicad_sch.display().to_string())),
-                ("kicad_pcb", Json::str_val(out.artifacts.export.kicad_pcb.display().to_string())),
-                ("model_3d_glb", Json::str_val(out.artifacts.export.model_3d_glb.display().to_string())),
-                ("board_dxf", Json::str_val(out.artifacts.export.board_dxf.display().to_string())),
-                ("assembly_top_svg", Json::str_val(out.artifacts.export.assembly_top_svg.display().to_string())),
-                (
-                    "assembly_bot_svg",
-                    out.artifacts
-                        .export
-                        .assembly_bot_svg
-                        .as_ref()
-                        .map(|p| Json::str_val(p.display().to_string()))
-                        .unwrap_or(Json::Null),
-                ),
-                (
-                    "html_viewer",
-                    out.artifacts
-                        .html_viewer
-                        .as_ref()
-                        .map(|p| Json::str_val(p.display().to_string()))
-                        .unwrap_or(Json::Null),
-                ),
-                (
-                    "fab_gerber_zip",
-                    out.artifacts
-                        .fab_gerber_zip
-                        .as_ref()
-                        .map(|p| Json::str_val(p.display().to_string()))
-                        .unwrap_or(Json::Null),
-                ),
+                ("schematic_svg", j_path(&out.artifacts.schematic_svg)),
+                ("schematic_png", j_path(&out.artifacts.schematic_png)),
+                ("pcb_top_png", j_path(&out.artifacts.pcb_top_png)),
+                ("pcb_bottom_png", j_path(&out.artifacts.pcb_bottom_png)),
+                ("drill_file", j_path(&out.artifacts.export.drill_file)),
+                ("bom_csv", j_path(&out.artifacts.export.bom_file)),
+                ("cpl_csv", j_path(&out.artifacts.export.cpl_file)),
+                ("kicad_sch", j_path(&out.artifacts.export.kicad_sch)),
+                ("kicad_pcb", j_path(&out.artifacts.export.kicad_pcb)),
+                ("model_3d_glb", j_path(&out.artifacts.export.model_3d_glb)),
+                ("board_dxf", j_path(&out.artifacts.export.board_dxf)),
+                ("assembly_top_svg", j_path(&out.artifacts.export.assembly_top_svg)),
+                ("assembly_bot_svg", j_opt_path(out.artifacts.export.assembly_bot_svg.as_ref())),
+                ("html_viewer", j_opt_path(out.artifacts.html_viewer.as_ref())),
+                ("fab_gerber_zip", j_opt_path(out.artifacts.fab_gerber_zip.as_ref())),
                 (
                     "gerbers",
-                    Json::Array(
-                        out.artifacts
-                            .export
-                            .gerber_files
-                            .iter()
-                            .map(|p| Json::str_val(p.display().to_string()))
-                            .collect(),
-                    ),
+                    Json::Array(out.artifacts.export.gerber_files.iter().map(|p| j_path(p)).collect()),
                 ),
             ]),
         ),

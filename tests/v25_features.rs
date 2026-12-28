@@ -3129,3 +3129,145 @@ fn test_v2516_ecad_mcad_board_outline_dxf_and_kicad_rounded_mounting_holes() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_v2517_tline_bergeron_matched_source_term_underdamped_ac_and_cir() {
+    let sample_at = |t_vec: &[f64], v_vec: &[f64], t_q: f64| -> f64 {
+        let idx = t_vec.partition_point(|&t| t < t_q).min(v_vec.len() - 1);
+        v_vec[idx]
+    };
+
+    // 1. Fully matched: Rs=50, Z0=50, RL=50, Td=2ns, Vs=2V -> V(OUT) steps to 1.000V at t=2ns (<1% err, <1% OS)
+    let matched_dsl = r#"
+        board "TLine Matched" { size: 40mm x 24mm }
+        parts {
+            RS: res_0603 = 50
+            RL: res_0603 = 50
+        }
+        nets {
+            VS  { RS.1 }
+            TX  { RS.2 }
+            OUT { RL.1 }
+            GND { RL.2 } @pour
+        }
+        sim {
+            supply VS = step(v1=0V, v2=2V, at=0s, rise=50ps)
+            tline T1 (TX, GND, OUT, GND) z0=50 td=2ns
+            tran 0s..8ns step 40ps uic probe(TX, OUT)
+        }
+    "#;
+    let c_m = parse_kirch(matched_dsl).expect("parse matched tline");
+    let s_m = run_all_simulations(&c_m).expect("sim matched tline");
+    let tr_m = &s_m.transients[0];
+    let out_m = tr_m.traces.get("OUT").expect("OUT");
+    assert!(sample_at(&tr_m.time_s, out_m, 1.5e-9).abs() < 0.05, "OUT must be 0 before Td");
+    let v_m_ss = sample_at(&tr_m.time_s, out_m, 6.0e-9);
+    assert!((v_m_ss - 1.0).abs() < 0.01, "matched OUT expected 1.00V, got {v_m_ss:.4}V");
+    assert!(tr_m.stats["OUT"].overshoot_pct.unwrap_or(99.0) < 1.0);
+
+    // 2. Source series terminated + open load (Rs=50, RL=1M): TX=1V plateau on (0,4ns), OUT=2V at t=2ns zero ringing
+    let src_term_dsl = matched_dsl.replace("RL: res_0603 = 50", "RL: res_0603 = 1M");
+    let c_st = parse_kirch(&src_term_dsl).expect("parse src-term tline");
+    let s_st = run_all_simulations(&c_st).expect("sim src-term tline");
+    let tr_st = &s_st.transients[0];
+    let tx_st = tr_st.traces.get("TX").expect("TX");
+    let out_st = tr_st.traces.get("OUT").expect("OUT");
+    let v_tx_mid = sample_at(&tr_st.time_s, tx_st, 1.5e-9);
+    let v_tx_end = sample_at(&tr_st.time_s, tx_st, 6.5e-9);
+    let v_out_end = sample_at(&tr_st.time_s, out_st, 6.5e-9);
+    assert!((v_tx_mid - 1.0).abs() < 0.02, "TX plateau expected 1.00V, got {v_tx_mid:.4}V");
+    assert!((v_tx_end - 2.0).abs() < 0.02, "TX final expected 2.00V, got {v_tx_end:.4}V");
+    assert!((v_out_end - 2.0).abs() < 0.02, "OUT final expected 2.00V, got {v_out_end:.4}V");
+    assert!(tr_st.stats["OUT"].overshoot_pct.unwrap_or(99.0) < 1.0);
+
+    // 3. Under-terminated strong reflection (Rs=10, Z0=50, RL=1M, Vs=1V): first reflection peak = 2*50/60 = 1.6667V (<1.5%)
+    let ring_dsl = r#"
+        board "TLine Underdamped Reflection" { size: 40mm x 24mm }
+        parts {
+            RS: res_0603 = 10
+            RL: res_0603 = 1M
+        }
+        nets {
+            VS  { RS.1 }
+            TX  { RS.2 }
+            OUT { RL.1 }
+            GND { RL.2 } @pour
+        }
+        sim {
+            supply VS = step(v1=0V, v2=1V, at=0s, rise=40ps)
+            tline T1 (TX, OUT) z0=50 td=2ns
+            tran 0s..10ns step 40ps uic probe(TX, OUT)
+        }
+    "#;
+    let c_r = parse_kirch(ring_dsl).expect("parse ring tline");
+    let s_r = run_all_simulations(&c_r).expect("sim ring tline");
+    let v_peak = s_r.transients[0].stats["OUT"].max;
+    let v_exact = 2.0 * (50.0 / 60.0); // 1.66667 V
+    let rel_err = ((v_peak - v_exact) / v_exact).abs();
+    assert!(
+        rel_err < 0.015,
+        "Bergeron first reflection peak err {:.2}% (got {v_peak:.4}V vs exact {v_exact:.4}V)",
+        rel_err * 100.0
+    );
+
+    // 4. AC quarter-wave impedance transformer (f = 1/(4*2ns) = 125MHz, Z0=50, RL=100 => Zin = 50^2/100 = 25Ω) + SPICE3 .cir
+    let qw_dsl = r#"
+        board "Quarter-Wave Transformer" { size: 40mm x 24mm }
+        parts {
+            RL: res_0603 = 100
+        }
+        nets {
+            IN  { }
+            OUT { RL.1 }
+            GND { RL.2 } @pour
+        }
+        sim {
+            supply IN = dc(1V)
+            tline T1 (IN, OUT) z0=50 td=2ns
+            zin node(IN) f_start=125MHz f_stop=250MHz points=5
+        }
+    "#;
+    let c_qw = parse_kirch(qw_dsl).expect("parse quarter-wave");
+    let s_qw = run_all_simulations(&c_qw).expect("sim quarter-wave");
+    let z_qw = s_qw.impedances[0].z_low_ohm; // at 125 MHz = lambda/4
+    assert!(
+        ((z_qw - 25.0) / 25.0).abs() < 0.01,
+        "quarter-wave Zin expected 25.0Ω, got {z_qw:.3}Ω"
+    );
+
+    let cir = export_spice_cir(ring_dsl).expect("export tline .cir");
+    assert!(cir.contains("T1 TX 0 OUT 0 Z0=50 TD=2e-9") || cir.contains("T1 TX 0 OUT 0 Z0=50 TD=2.000000e-9"), "missing T1 card:\n{cir}");
+}
+
+#[test]
+fn test_v2517_html_viewer_rounded_corners_mounting_holes_and_bottom_flip() {
+    let dsl = r#"
+        board "HTML6 View Sync" {
+            size: 50mm x 34mm
+            layers: 2
+            corner_radius: 2.5mm
+            mounting_hole (4.5mm, 4.5mm) drill=3.2mm pad=5.8mm net=GND
+            mounting_hole (45.5mm, 29.5mm) drill=3.2mm
+        }
+        parts {
+            R1: res_0805 = 1k @ (18mm, 17mm, 0deg)
+            R2: res_0805 = 1k @ (32mm, 17mm, 0deg, bottom)
+        }
+        nets {
+            SIG { R1.1, R2.1 }
+            GND { R1.2, R2.2 } @pour
+        }
+    "#;
+    let tmp = std::env::temp_dir().join("kirch_v2517_html_sync");
+    let _ = fs::remove_dir_all(&tmp);
+    let out = run_full_build_opts(dsl, None, &tmp, true, true, false).expect("build html viewer");
+    let hp = out.artifacts.html_viewer.as_ref().expect("html_viewer path");
+    let html = fs::read_to_string(hp).expect("read html");
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(!html.contains("<script src") && !html.contains("https://"));
+    assert!(html.contains("\"cr\":2.5"), "missing corner_radius in HTML JSON");
+    assert!(html.contains("\"mhs\":["), "missing mounting holes in HTML JSON");
+    assert!(html.contains("\"bot\":true"), "missing @bottom flag in HTML JSON");
+    assert!(html.contains("function flip()") && html.contains("id=\"flp\""), "missing Top/Bottom flip control");
+    let _ = fs::remove_dir_all(&tmp);
+}

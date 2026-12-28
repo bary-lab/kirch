@@ -200,6 +200,16 @@ pub(crate) enum SpiceElem {
         v_th: f64,
         v_hyst: f64,
     },
+    /// Lossless 2-port transmission line (`Z0`, propagation delay `td`).
+    TLine {
+        name: String,
+        n1p: usize,
+        n1n: usize,
+        n2p: usize,
+        n2n: usize,
+        z0: f64,
+        td: f64,
+    },
 }
 
 /// Real per-component electrical power and thermal estimation computed from DC OP.
@@ -897,6 +907,25 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
         });
     }
 
+    // Resolve lossless 2-port transmission lines (`tline T1 (IN, OUT) z0=50 td=2ns`)
+    for tl in &circuit.sim.tlines {
+        let lookup = |net: &str| -> Result<usize, String> {
+            net_to_node
+                .get(&net.to_ascii_uppercase())
+                .copied()
+                .ok_or_else(|| format!("tline '{}' references unknown net '{net}'", tl.name))
+        };
+        elements.push(SpiceElem::TLine {
+            name: tl.name.clone(),
+            n1p: lookup(&tl.port1_pos)?,
+            n1n: lookup(&tl.port1_neg)?,
+            n2p: lookup(&tl.port2_pos)?,
+            n2n: lookup(&tl.port2_neg)?,
+            z0: tl.z0_ohm.max(1.0),
+            td: tl.td_s.max(1e-12),
+        });
+    }
+
     Ok(SpiceNetlist {
         num_nodes: next_node - 1,
         num_branches: next_branch,
@@ -1207,6 +1236,13 @@ fn solve_nr_dc(
                     a[row * dim + row] -= 1e-6;
                 }
                 SpiceElem::MutualInductance { .. } => {}
+                SpiceElem::TLine { n1p, n1n, n2p, n2n, .. } => {
+                    // DC steady-state: lossless wire continuity between port 1 and port 2
+                    stamp_g(&mut a, dim, *n1p, *n2p, 1e3);
+                    if n1n != n2n {
+                        stamp_g(&mut a, dim, *n1n, *n2n, 1e3);
+                    }
+                }
                 SpiceElem::VSource { name, n_pos, n_neg, waveform, branch } => {
                     let row = netlist.num_nodes + *branch;
                     if *n_pos > 0 {

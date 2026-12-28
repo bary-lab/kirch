@@ -247,6 +247,23 @@ fn assemble_ac_system(
                 c_stamp_y(&mut a, dim, *n1, *n2, Complex64::new(g, 0.0));
                 c_stamp_vccs(&mut a, dim, *n1, *n2, *n_cp, *n_cn, Complex64::new(dg_dvc * v_s, 0.0));
             }
+            SpiceElem::TLine { n1p, n1n, n2p, n2n, z0, td, .. } => {
+                // Exact hyperbolic 2-port admittance matrix with tiny alpha=1e-6 damping to avoid half-wave singularities:
+                // Y11 = Y22 = cosh(gamma*l) / (Z0 * sinh(gamma*l)),  Y12 = Y21 = -1 / (Z0 * sinh(gamma*l))
+                let alpha = 1e-6_f64;
+                let theta = omega * *td;
+                let (sa, ca) = (alpha.sinh(), alpha.cosh());
+                let (st, ct) = (theta.sin(), theta.cos());
+                let sinh_g = Complex64::new(sa * ct, ca * st);
+                let cosh_g = Complex64::new(ca * ct, sa * st);
+                let denom = Complex64::new(*z0, 0.0) * sinh_g;
+                let y11 = cosh_g / denom;
+                let y12 = Complex64::new(-1.0, 0.0) / denom;
+                c_stamp_y(&mut a, dim, *n1p, *n1n, y11);
+                c_stamp_y(&mut a, dim, *n2p, *n2n, y11);
+                c_stamp_vccs(&mut a, dim, *n1p, *n1n, *n2p, *n2n, y12);
+                c_stamp_vccs(&mut a, dim, *n2p, *n2n, *n1p, *n1n, y12);
+            }
         }
     }
 

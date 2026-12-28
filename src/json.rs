@@ -1,6 +1,6 @@
 //! Zero-dependency RFC 8259 JSON parser and serializer for CLI output and MCP JSON-RPC.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
@@ -69,9 +69,9 @@ impl Json {
                 if !n.is_finite() {
                     out.push_str("null");
                 } else if (*n - n.trunc()).abs() == 0.0 && n.abs() < 1e15 {
-                    out.push_str(&format!("{:.0}", n));
+                    let _ = write!(out, "{n:.0}");
                 } else {
-                    out.push_str(&format!("{n}"));
+                    let _ = write!(out, "{n}");
                 }
             }
             Json::Str(s) => write_escaped_str(out, s),

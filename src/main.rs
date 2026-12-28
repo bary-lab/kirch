@@ -96,7 +96,12 @@ fn indexed_path(dir: &std::path::Path, stem: &str, ext: &str, i: usize) -> PathB
 #[inline(never)]
 fn print_diags<'a>(it: impl Iterator<Item = &'a kirch::check::Diagnostic>) {
     for d in it {
-        println!("  [{} {}] {}", d.severity.as_str().to_uppercase(), d.code, d.message);
+        println!(
+            "  [{} {}] {}",
+            d.severity.as_str().to_ascii_uppercase(),
+            d.code,
+            d.message
+        );
     }
 }
 
@@ -584,9 +589,7 @@ fn run() -> Result<(), String> {
                     errs,
                     warns
                 );
-                for d in &erc {
-                    println!("  [{} {}] {}", d.severity.as_str().to_uppercase(), d.code, d.message);
-                }
+                print_diags(erc.iter());
             }
             Ok(())
         }

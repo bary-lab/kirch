@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::circuit::{
     AnalysisSpec, BoardSpec, Circuit, CouplingSpec, DesignRules, KeepoutZone, MaskColor,
     MountingHole, Net, NetClass, PartInstance, PinRef, SimAssertion, SimSpec, SourceKind,
-    SourceSpec, Waveform,
+    SourceSpec, TLineSpec, Waveform,
 };
 use crate::kicad_mod::load_kicad_mod;
 use crate::library::lookup_component;
@@ -332,6 +332,43 @@ impl Parser {
                 }
                 "couple" => {
                     sim.couplings.push(self.parse_couple_stmt(line, col)?);
+                }
+                "tline" => {
+                    let (name, _, _) = self.expect_atom()?;
+                    let nodes = self.parse_name_list_parens()?;
+                    let (p1p, p1n, p2p, p2n) = match nodes.len() {
+                        2 => (nodes[0].clone(), "GND".to_string(), nodes[1].clone(), "GND".to_string()),
+                        4 => (nodes[0].clone(), nodes[1].clone(), nodes[2].clone(), nodes[3].clone()),
+                        other => {
+                            return Err(format!(
+                                "line {line}:{col}: tline '{name}' expects 2 or 4 nodes, got {other}"
+                            ));
+                        }
+                    };
+                    let mut z0_ohm = 50.0_f64;
+                    let mut td_s = 1e-9_f64;
+                    while matches!(self.peek_offset(1).kind, TokKind::Eq) {
+                        let (k, _, _) = self.expect_atom()?;
+                        self.expect_tok(&TokKind::Eq)?;
+                        let v = self.expect_eng()?;
+                        match k.to_ascii_lowercase().as_str() {
+                            "z0" | "z" => z0_ohm = v.max(1.0),
+                            "td" | "delay" => td_s = v.max(1e-12),
+                            _ => {}
+                        }
+                        if matches!(self.peek().kind, TokKind::Comma) {
+                            self.bump();
+                        }
+                    }
+                    sim.tlines.push(TLineSpec {
+                        name,
+                        port1_pos: p1p,
+                        port1_neg: p1n,
+                        port2_pos: p2p,
+                        port2_neg: p2n,
+                        z0_ohm,
+                        td_s,
+                    });
                 }
                 "parts" => self.parse_parts(&mut parts, &mut part_index, &mut top_uses, &mut sim.couplings, None)?,
                 "nets" => self.parse_nets(&mut raw_nets)?,
@@ -1085,6 +1122,37 @@ impl Parser {
         Ok(())
     }
 
+    #[inline(never)]
+    fn try_kv_eng(&mut self) -> Result<Option<(String, f64)>, String> {
+        if matches!(self.peek_offset(1).kind, TokKind::Eq)
+            && let TokKind::Ident(k) = self.peek().kind.clone()
+        {
+            self.bump();
+            self.expect_tok(&TokKind::Eq)?;
+            let v = self.expect_eng()?;
+            return Ok(Some((k.to_ascii_lowercase(), v)));
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn try_range_eng(&mut self) -> Result<Option<(f64, f64)>, String> {
+        if matches!(self.peek().kind, TokKind::Ident(_))
+            && matches!(self.peek_offset(1).kind, TokKind::DotDot)
+        {
+            let a = self.expect_eng()?;
+            self.expect_tok(&TokKind::DotDot)?;
+            let b = self.expect_eng()?;
+            return Ok(Some((a, b)));
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn parse_first_name_parens(&mut self) -> Result<Option<String>, String> {
+        Ok(self.parse_name_list_parens()?.into_iter().next())
+    }
+
     fn parse_kv_parens(&mut self) -> Result<BTreeMap<String, String>, String> {
         let mut map = BTreeMap::new();
         self.expect_tok(&TokKind::LParen)?;
@@ -1151,6 +1219,43 @@ impl Parser {
                 }
                 "couple" => {
                     sim.couplings.push(self.parse_couple_stmt(line, col)?);
+                }
+                "tline" => {
+                    let (name, _, _) = self.expect_atom()?;
+                    let nodes = self.parse_name_list_parens()?;
+                    let (p1p, p1n, p2p, p2n) = match nodes.len() {
+                        2 => (nodes[0].clone(), "GND".to_string(), nodes[1].clone(), "GND".to_string()),
+                        4 => (nodes[0].clone(), nodes[1].clone(), nodes[2].clone(), nodes[3].clone()),
+                        other => {
+                            return Err(format!(
+                                "line {line}:{col}: tline '{name}' expects 2 or 4 nodes, got {other}"
+                            ));
+                        }
+                    };
+                    let mut z0_ohm = 50.0_f64;
+                    let mut td_s = 1e-9_f64;
+                    while matches!(self.peek_offset(1).kind, TokKind::Eq) {
+                        let (k, _, _) = self.expect_atom()?;
+                        self.expect_tok(&TokKind::Eq)?;
+                        let v = self.expect_eng()?;
+                        match k.to_ascii_lowercase().as_str() {
+                            "z0" | "z" => z0_ohm = v.max(1.0),
+                            "td" | "delay" => td_s = v.max(1e-12),
+                            _ => {}
+                        }
+                        if matches!(self.peek().kind, TokKind::Comma) {
+                            self.bump();
+                        }
+                    }
+                    sim.tlines.push(TLineSpec {
+                        name,
+                        port1_pos: p1p,
+                        port1_neg: p1n,
+                        port2_pos: p2p,
+                        port2_neg: p2n,
+                        z0_ohm,
+                        td_s,
+                    });
                 }
                 "op" => {
                     sim.analyses.push(AnalysisSpec::Op);
@@ -1312,13 +1417,8 @@ impl Parser {
                     let mut seed = 42u64;
                     let mut probes = Vec::new();
                     loop {
-                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
-                            && let TokKind::Ident(k) = self.peek().kind.clone()
-                        {
-                            self.bump();
-                            self.expect_tok(&TokKind::Eq)?;
-                            let v = self.expect_eng()?;
-                            match k.to_ascii_lowercase().as_str() {
+                        if let Some((k, v)) = self.try_kv_eng()? {
+                            match k.as_str() {
                                 "runs" | "n" => runs = (v.round() as usize).clamp(2, 500),
                                 "tol" | "tolerance" => tol_override = Some(v.clamp(0.0001, 0.5)),
                                 "seed" => seed = v.abs().round() as u64,
@@ -1357,20 +1457,17 @@ impl Parser {
                             match k.to_ascii_lowercase().as_str() {
                                 "temp" | "t" => {
                                     let a = self.expect_eng()?;
-                                    if matches!(self.peek().kind, TokKind::DotDot) {
+                                    let b = if matches!(self.peek().kind, TokKind::DotDot) {
                                         self.bump();
-                                        let b = self.expect_eng()?;
-                                        t_min_c = a.min(b).clamp(-100.0, 250.0);
-                                        t_max_c = a.max(b).clamp(-100.0, 250.0);
+                                        self.expect_eng()?
                                     } else {
-                                        let tc = a.clamp(-100.0, 250.0);
-                                        t_min_c = tc;
-                                        t_max_c = tc;
-                                    }
+                                        a
+                                    };
+                                    t_min_c = a.min(b).clamp(-100.0, 250.0);
+                                    t_max_c = a.max(b).clamp(-100.0, 250.0);
                                 }
                                 "tol" | "tolerance" => {
-                                    let v = self.expect_eng()?;
-                                    tol_override = Some(v.clamp(0.0001, 0.5));
+                                    tol_override = Some(self.expect_eng()?.clamp(0.0001, 0.5));
                                 }
                                 _ => {
                                     let _ = self.expect_eng()?;
@@ -1385,12 +1482,7 @@ impl Parser {
                             probes = self.parse_name_list_parens()?;
                             continue;
                         }
-                        if matches!(self.peek().kind, TokKind::Ident(_))
-                            && matches!(self.peek_offset(1).kind, TokKind::DotDot)
-                        {
-                            let a = self.expect_eng()?;
-                            self.expect_tok(&TokKind::DotDot)?;
-                            let b = self.expect_eng()?;
+                        if let Some((a, b)) = self.try_range_eng()? {
                             t_min_c = a.min(b).clamp(-100.0, 250.0);
                             t_max_c = a.max(b).clamp(-100.0, 250.0);
                             continue;
@@ -1411,13 +1503,8 @@ impl Parser {
                     let mut max_peaking_db = 6.0_f64;
                     let mut output_net: Option<String> = None;
                     loop {
-                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
-                            && let TokKind::Ident(k) = self.peek().kind.clone()
-                        {
-                            self.bump();
-                            self.expect_tok(&TokKind::Eq)?;
-                            let v = self.expect_eng()?;
-                            match k.to_ascii_lowercase().as_str() {
+                        if let Some((k, v)) = self.try_kv_eng()? {
+                            match k.as_str() {
                                 "pm" | "min_pm" | "phase_margin" => min_pm_deg = v.clamp(0.0, 180.0),
                                 "gm" | "min_gm" | "gain_margin" => min_gm_db = v.clamp(0.0, 60.0),
                                 "peak" | "max_peak" | "peaking" => max_peaking_db = v.clamp(0.0, 40.0),
@@ -1429,8 +1516,7 @@ impl Parser {
                             && matches!(next_kw.to_ascii_lowercase().as_str(), "output" | "out" | "probe")
                         {
                             self.bump();
-                            let list = self.parse_name_list_parens()?;
-                            output_net = list.first().cloned();
+                            output_net = self.parse_first_name_parens()?;
                             continue;
                         }
                         break;
@@ -1452,13 +1538,8 @@ impl Parser {
                     let mut f_stop = 1e8_f64;
                     let mut points = 80usize;
                     loop {
-                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
-                            && let TokKind::Ident(k) = self.peek().kind.clone()
-                        {
-                            self.bump();
-                            self.expect_tok(&TokKind::Eq)?;
-                            let v = self.expect_eng()?;
-                            match k.to_ascii_lowercase().as_str() {
+                        if let Some((k, v)) = self.try_kv_eng()? {
+                            match k.as_str() {
                                 "z_target" | "ztarget" | "target" => z_target_ohm = Some(v.max(1e-4)),
                                 "v_ripple" | "vripple" | "dv" => v_ripple = Some(v.abs()),
                                 "i_step" | "istep" | "di" => i_step = Some(v.abs()),
@@ -1469,21 +1550,17 @@ impl Parser {
                             }
                             continue;
                         }
-                        if matches!(self.peek().kind, TokKind::Ident(_))
-                            && matches!(self.peek_offset(1).kind, TokKind::DotDot)
-                        {
-                            f_start = self.expect_eng()?.max(1.0);
-                            self.expect_tok(&TokKind::DotDot)?;
-                            f_stop = self.expect_eng()?.max(10.0);
+                        if let Some((a, b)) = self.try_range_eng()? {
+                            f_start = a.max(1.0);
+                            f_stop = b.max(10.0);
                             continue;
                         }
                         if let TokKind::Ident(next_kw) = self.peek().kind.clone() {
                             match next_kw.to_ascii_lowercase().as_str() {
                                 "rail" | "net" | "probe" | "output" => {
                                     self.bump();
-                                    let list = self.parse_name_list_parens()?;
-                                    if let Some(r) = list.first() {
-                                        rail_net = r.clone();
+                                    if let Some(r) = self.parse_first_name_parens()? {
+                                        rail_net = r;
                                     }
                                     continue;
                                 }
@@ -1650,13 +1727,8 @@ impl Parser {
                     let mut port1_net = String::new();
                     let mut port2_net = String::new();
                     loop {
-                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
-                            && let TokKind::Ident(k) = self.peek().kind.clone()
-                        {
-                            self.bump();
-                            self.expect_tok(&TokKind::Eq)?;
-                            let v = self.expect_eng()?;
-                            if matches!(k.to_ascii_lowercase().as_str(), "z0" | "r0" | "zref") {
+                        if let Some((k, v)) = self.try_kv_eng()? {
+                            if matches!(k.as_str(), "z0" | "r0" | "zref") {
                                 z0_ohm = v.max(1.0);
                             }
                             continue;
@@ -1670,17 +1742,15 @@ impl Parser {
                                 }
                                 "port1" | "p1" | "in" | "input" => {
                                     self.bump();
-                                    let list = self.parse_name_list_parens()?;
-                                    if let Some(s) = list.first() {
-                                        port1_net = s.clone();
+                                    if let Some(s) = self.parse_first_name_parens()? {
+                                        port1_net = s;
                                     }
                                     continue;
                                 }
                                 "port2" | "p2" | "out" | "output" => {
                                     self.bump();
-                                    let list = self.parse_name_list_parens()?;
-                                    if let Some(s) = list.first() {
-                                        port2_net = s.clone();
+                                    if let Some(s) = self.parse_first_name_parens()? {
+                                        port2_net = s;
                                     }
                                     continue;
                                 }
@@ -1710,13 +1780,8 @@ impl Parser {
                     let mut f_stop = 10_000_000.0_f64;
                     let mut points = 40usize;
                     loop {
-                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
-                            && let TokKind::Ident(k) = self.peek().kind.clone()
-                        {
-                            self.bump();
-                            self.expect_tok(&TokKind::Eq)?;
-                            let v = self.expect_eng()?;
-                            match k.to_ascii_lowercase().as_str() {
+                        if let Some((k, v)) = self.try_kv_eng()? {
+                            match k.as_str() {
                                 "f_start" | "start" => f_start = v,
                                 "f_stop" | "stop" => f_stop = v,
                                 "points" | "pts" => points = v.round() as usize,
@@ -1728,9 +1793,8 @@ impl Parser {
                             match next_kw.to_ascii_lowercase().as_str() {
                                 "node" | "net" | "port" | "output" | "input" => {
                                     self.bump();
-                                    let list = self.parse_name_list_parens()?;
-                                    if let Some(s) = list.first() {
-                                        node_net = s.clone();
+                                    if let Some(s) = self.parse_first_name_parens()? {
+                                        node_net = s;
                                     }
                                     continue;
                                 }
@@ -1763,13 +1827,8 @@ impl Parser {
                     let mut f_stop = 1_000_000.0_f64;
                     let mut points = 40usize;
                     loop {
-                        if matches!(self.peek_offset(1).kind, TokKind::Eq)
-                            && let TokKind::Ident(k) = self.peek().kind.clone()
-                        {
-                            self.bump();
-                            self.expect_tok(&TokKind::Eq)?;
-                            let v = self.expect_eng()?;
-                            match k.to_ascii_lowercase().as_str() {
+                        if let Some((k, v)) = self.try_kv_eng()? {
+                            match k.as_str() {
                                 "min_db" | "min" | "spec" => min_db = v,
                                 "f_start" | "start" => f_start = v,
                                 "f_stop" | "stop" => f_stop = v,
@@ -1782,17 +1841,15 @@ impl Parser {
                             match next_kw.to_ascii_lowercase().as_str() {
                                 "supply" | "rail" | "in" | "input" => {
                                     self.bump();
-                                    let list = self.parse_name_list_parens()?;
-                                    if let Some(s) = list.first() {
-                                        supply_net = s.clone();
+                                    if let Some(s) = self.parse_first_name_parens()? {
+                                        supply_net = s;
                                     }
                                     continue;
                                 }
                                 "output" | "out" => {
                                     self.bump();
-                                    let list = self.parse_name_list_parens()?;
-                                    if let Some(s) = list.first() {
-                                        output_net = s.clone();
+                                    if let Some(s) = self.parse_first_name_parens()? {
+                                        output_net = s;
                                     }
                                     continue;
                                 }

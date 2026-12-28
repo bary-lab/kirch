@@ -373,8 +373,7 @@ pub fn parse_eng_value(raw: &str) -> Result<f64, String> {
     }
 
     // Strip known base unit tails so only the SI prefix remains
-    let lower = suffix.to_lowercase();
-    if lower.starts_with("meg") {
+    if suffix.len() >= 3 && suffix.as_bytes()[..3].eq_ignore_ascii_case(b"meg") {
         return Ok(num * 1e6);
     }
     // Check base units without prefix first
@@ -394,10 +393,10 @@ pub fn parse_eng_value(raw: &str) -> Result<f64, String> {
 
     // Ensure rest is empty or a valid electrical unit
     let rest_valid = rest.is_empty()
-        || matches!(
-            rest.to_lowercase().as_str(),
-            "v" | "a" | "f" | "h" | "hz" | "s" | "w" | "ohm" | "ohms" | "ω" | "r"
-        );
+        || matches!(rest, "Ω" | "ω")
+        || ["v", "a", "f", "h", "hz", "s", "w", "ohm", "ohms", "r"]
+            .iter()
+            .any(|u| rest.eq_ignore_ascii_case(u));
     if !rest_valid {
         return Err(format!("unknown unit suffix '{suffix}' in '{raw}'"));
     }

@@ -184,6 +184,77 @@ impl ComponentSpec {
     }
 }
 
+#[inline(never)]
+fn build_spec(
+    type_name: &str,
+    kind: PartKind,
+    fp: &str,
+    symbol: SymbolStyle,
+    dims: [f64; 6],
+    pin_table: &str,
+) -> ComponentSpec {
+    let mut pins = Vec::new();
+    for line in pin_table.lines() {
+        let mut it = line.trim().split('|');
+        let (Some(num), Some(name), Some(aliases), Some(el), Some(xs), Some(ys), Some(ws), Some(hs), Some(sh), Some(ds), Some(sd)) = (
+            it.next(), it.next(), it.next(), it.next(), it.next(), it.next(),
+            it.next(), it.next(), it.next(), it.next(), it.next(),
+        ) else {
+            continue;
+        };
+        let elec = match el {
+            "I" => PinElecType::Input,
+            "O" => PinElecType::Output,
+            "B" => PinElecType::BiDir,
+            "Pi" => PinElecType::PowerIn,
+            "Po" => PinElecType::PowerOut,
+            "G" => PinElecType::Ground,
+            "N" => PinElecType::NoConnect,
+            _ => PinElecType::Passive,
+        };
+        let shape = match sh {
+            "C" => PadShape::Circle,
+            "S" => PadShape::Rect,
+            "O" => PadShape::Oval,
+            _ => PadShape::RoundRect,
+        };
+        let side = match sd {
+            "L" => SchSide::Left,
+            "R" => SchSide::Right,
+            "T" => SchSide::Top,
+            _ => SchSide::Bottom,
+        };
+        let pf = |s: &str| s.parse::<f64>().unwrap_or(0.0);
+        let d = pf(ds);
+        pins.push(pin(
+            num,
+            name,
+            aliases,
+            elec,
+            pf(xs),
+            pf(ys),
+            pf(ws),
+            pf(hs),
+            shape,
+            (d > 0.0).then_some(d),
+            side,
+        ));
+    }
+    ComponentSpec {
+        type_name: type_name.to_string(),
+        kind,
+        footprint_name: fp.to_string(),
+        symbol,
+        body_w: dims[0],
+        body_h: dims[1],
+        courtyard_w: dims[2],
+        courtyard_h: dims[3],
+        rtheta_ja: dims[4],
+        max_power_w: dims[5],
+        pins,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pin(
     num: &str,
@@ -364,258 +435,83 @@ pub fn lookup_component(raw_type: &str) -> Option<ComponentSpec> {
         ),
 
         // ---- Transistors (SOT-23) ----
-        "npn_sot23" | "npn" => ComponentSpec {
-            type_name: "npn_sot23".to_string(),
-            kind: PartKind::Npn,
-            footprint_name: "SOT-23".to_string(),
-            symbol: SymbolStyle::Npn,
-            body_w: 2.9,
-            body_h: 1.3,
-            courtyard_w: 3.8,
-            courtyard_h: 3.8,
-            rtheta_ja: 350.0,
-            max_power_w: 0.25,
-            pins: vec![
-                pin("1", "B", "BASE", PinElecType::Input, -0.95, 1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Left),
-                pin("2", "E", "EMITTER", PinElecType::Passive, 0.95, 1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Bottom),
-                pin("3", "C", "COLLECTOR", PinElecType::Passive, 0.0, -1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Top),
-            ],
-        },
-        "pnp_sot23" | "pnp" => ComponentSpec {
-            type_name: "pnp_sot23".to_string(),
-            kind: PartKind::Pnp,
-            footprint_name: "SOT-23".to_string(),
-            symbol: SymbolStyle::Pnp,
-            body_w: 2.9,
-            body_h: 1.3,
-            courtyard_w: 3.8,
-            courtyard_h: 3.8,
-            rtheta_ja: 350.0,
-            max_power_w: 0.25,
-            pins: vec![
-                pin("1", "B", "BASE", PinElecType::Input, -0.95, 1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Left),
-                pin("2", "E", "EMITTER", PinElecType::Passive, 0.95, 1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Top),
-                pin("3", "C", "COLLECTOR", PinElecType::Passive, 0.0, -1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Bottom),
-            ],
-        },
-        "nmos_sot23" | "nmos" => ComponentSpec {
-            type_name: "nmos_sot23".to_string(),
-            kind: PartKind::Nmos,
-            footprint_name: "SOT-23".to_string(),
-            symbol: SymbolStyle::Nmos,
-            body_w: 2.9,
-            body_h: 1.3,
-            courtyard_w: 3.8,
-            courtyard_h: 3.8,
-            rtheta_ja: 350.0,
-            max_power_w: 0.3,
-            pins: vec![
-                pin("1", "G", "GATE", PinElecType::Input, -0.95, 1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Left),
-                pin("2", "S", "SOURCE", PinElecType::Passive, 0.95, 1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Bottom),
-                pin("3", "D", "DRAIN", PinElecType::Passive, 0.0, -1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Top),
-            ],
-        },
-        "pmos_sot23" | "pmos" => ComponentSpec {
-            type_name: "pmos_sot23".to_string(),
-            kind: PartKind::Pmos,
-            footprint_name: "SOT-23".to_string(),
-            symbol: SymbolStyle::Pmos,
-            body_w: 2.9,
-            body_h: 1.3,
-            courtyard_w: 3.8,
-            courtyard_h: 3.8,
-            rtheta_ja: 350.0,
-            max_power_w: 0.3,
-            pins: vec![
-                pin("1", "G", "GATE", PinElecType::Input, -0.95, 1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Left),
-                pin("2", "S", "SOURCE", PinElecType::Passive, 0.95, 1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Top),
-                pin("3", "D", "DRAIN", PinElecType::Passive, 0.0, -1.1, 0.7, 0.9, PadShape::RoundRect, None, SchSide::Bottom),
-            ],
-        },
-        "mosfet_to252" | "dpak_nmos" => ComponentSpec {
-            type_name: "mosfet_to252".to_string(),
-            kind: PartKind::Nmos,
-            footprint_name: "TO-252-2_DPAK".to_string(),
-            symbol: SymbolStyle::Nmos,
-            body_w: 6.6,
-            body_h: 6.1,
-            courtyard_w: 7.8,
-            courtyard_h: 10.4,
-            rtheta_ja: 50.0,
-            max_power_w: 2.5,
-            pins: vec![
-                pin("1", "G", "GATE", PinElecType::Input, -2.28, 3.8, 1.3, 2.2, PadShape::RoundRect, None, SchSide::Left),
-                pin("2", "D", "DRAIN TAB", PinElecType::Passive, 0.0, -2.6, 5.6, 5.4, PadShape::RoundRect, None, SchSide::Top),
-                pin("3", "S", "SOURCE", PinElecType::Passive, 2.28, 3.8, 1.3, 2.2, PadShape::RoundRect, None, SchSide::Bottom),
-            ],
-        },
+        "npn_sot23" | "npn" => build_spec(
+            "npn_sot23", PartKind::Npn, "SOT-23", SymbolStyle::Npn,
+            [2.9, 1.3, 3.8, 3.8, 350.0, 0.25],
+            "1|B|BASE|I|-0.95|1.1|0.7|0.9|R|0|L\n2|E|EMITTER|P|0.95|1.1|0.7|0.9|R|0|B\n3|C|COLLECTOR|P|0|-1.1|0.7|0.9|R|0|T",
+        ),
+        "pnp_sot23" | "pnp" => build_spec(
+            "pnp_sot23", PartKind::Pnp, "SOT-23", SymbolStyle::Pnp,
+            [2.9, 1.3, 3.8, 3.8, 350.0, 0.25],
+            "1|B|BASE|I|-0.95|1.1|0.7|0.9|R|0|L\n2|E|EMITTER|P|0.95|1.1|0.7|0.9|R|0|T\n3|C|COLLECTOR|P|0|-1.1|0.7|0.9|R|0|B",
+        ),
+        "nmos_sot23" | "nmos" => build_spec(
+            "nmos_sot23", PartKind::Nmos, "SOT-23", SymbolStyle::Nmos,
+            [2.9, 1.3, 3.8, 3.8, 350.0, 0.3],
+            "1|G|GATE|I|-0.95|1.1|0.7|0.9|R|0|L\n2|S|SOURCE|P|0.95|1.1|0.7|0.9|R|0|B\n3|D|DRAIN|P|0|-1.1|0.7|0.9|R|0|T",
+        ),
+        "pmos_sot23" | "pmos" => build_spec(
+            "pmos_sot23", PartKind::Pmos, "SOT-23", SymbolStyle::Pmos,
+            [2.9, 1.3, 3.8, 3.8, 350.0, 0.3],
+            "1|G|GATE|I|-0.95|1.1|0.7|0.9|R|0|L\n2|S|SOURCE|P|0.95|1.1|0.7|0.9|R|0|T\n3|D|DRAIN|P|0|-1.1|0.7|0.9|R|0|B",
+        ),
+        "mosfet_to252" | "dpak_nmos" => build_spec(
+            "mosfet_to252", PartKind::Nmos, "TO-252-2_DPAK", SymbolStyle::Nmos,
+            [6.6, 6.1, 7.8, 10.4, 50.0, 2.5],
+            "1|G|GATE|I|-2.28|3.8|1.3|2.2|R|0|L\n2|D|DRAIN TAB|P|0|-2.6|5.6|5.4|R|0|T\n3|S|SOURCE|P|2.28|3.8|1.3|2.2|R|0|B",
+        ),
 
         // ---- Op-Amp (SOIC-8 standard pinout, e.g. TL071 / OPA134 / uA741) ----
-        "opamp_soic8" | "opamp" => ComponentSpec {
-            type_name: "opamp_soic8".to_string(),
-            kind: PartKind::OpAmp,
-            footprint_name: "SOIC-8_3.9x4.9mm_P1.27mm".to_string(),
-            symbol: SymbolStyle::OpAmp,
-            body_w: 3.9,
-            body_h: 4.9,
-            courtyard_w: 7.8,
-            courtyard_h: 5.8,
-            rtheta_ja: 120.0,
-            max_power_w: 0.6,
-            pins: vec![
-                pin("1", "NULL1", "NC1", PinElecType::NoConnect, -2.7, -1.905, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Bottom),
-                pin("2", "INM", "IN- - INV", PinElecType::Input, -2.7, -0.635, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Left),
-                pin("3", "INP", "IN+ + NONINV", PinElecType::Input, -2.7, 0.635, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Left),
-                pin("4", "VEE", "V- VSS GND", PinElecType::PowerIn, -2.7, 1.905, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Bottom),
-                pin("5", "NULL2", "NC2", PinElecType::NoConnect, 2.7, 1.905, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Bottom),
-                pin("6", "OUT", "VO Y", PinElecType::Output, 2.7, 0.635, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Right),
-                pin("7", "VCC", "V+ VDD", PinElecType::PowerIn, 2.7, -0.635, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Top),
-                pin("8", "NC", "NC3", PinElecType::NoConnect, 2.7, -1.905, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Top),
-            ],
-        },
+        "opamp_soic8" | "opamp" => build_spec(
+            "opamp_soic8", PartKind::OpAmp, "SOIC-8_3.9x4.9mm_P1.27mm", SymbolStyle::OpAmp,
+            [3.9, 4.9, 7.8, 5.8, 120.0, 0.6],
+            "1|NULL1|NC1|N|-2.7|-1.905|1.5|0.62|R|0|B\n2|INM|IN- - INV|I|-2.7|-0.635|1.5|0.62|R|0|L\n3|INP|IN+ + NONINV|I|-2.7|0.635|1.5|0.62|R|0|L\n4|VEE|V- VSS GND|Pi|-2.7|1.905|1.5|0.62|R|0|B\n5|NULL2|NC2|N|2.7|1.905|1.5|0.62|R|0|B\n6|OUT|VO Y|O|2.7|0.635|1.5|0.62|R|0|R\n7|VCC|V+ VDD|Pi|2.7|-0.635|1.5|0.62|R|0|T\n8|NC|NC3|N|2.7|-1.905|1.5|0.62|R|0|T",
+        ),
 
         // ---- NE555 Timer (SOIC-8) ----
-        "timer555_soic8" | "ne555" | "555" => ComponentSpec {
-            type_name: "timer555_soic8".to_string(),
-            kind: PartKind::Timer555,
-            footprint_name: "SOIC-8_3.9x4.9mm_P1.27mm".to_string(),
-            symbol: SymbolStyle::IcBox,
-            body_w: 3.9,
-            body_h: 4.9,
-            courtyard_w: 7.8,
-            courtyard_h: 5.8,
-            rtheta_ja: 120.0,
-            max_power_w: 0.6,
-            pins: vec![
-                pin("1", "GND", "VSS", PinElecType::Ground, -2.7, -1.905, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Bottom),
-                pin("2", "TRIG", "TR", PinElecType::Input, -2.7, -0.635, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Left),
-                pin("3", "OUT", "Q", PinElecType::Output, -2.7, 0.635, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Right),
-                pin("4", "RST", "RESET", PinElecType::Input, -2.7, 1.905, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Top),
-                pin("5", "CV", "CTRL", PinElecType::Passive, 2.7, 1.905, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Right),
-                pin("6", "THRES", "THR", PinElecType::Input, 2.7, 0.635, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Left),
-                pin("7", "DIS", "DISCH", PinElecType::Output, 2.7, -0.635, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Left),
-                pin("8", "VCC", "VDD", PinElecType::PowerIn, 2.7, -1.905, 1.5, 0.62, PadShape::RoundRect, None, SchSide::Top),
-            ],
-        },
+        "timer555_soic8" | "ne555" | "555" => build_spec(
+            "timer555_soic8", PartKind::Timer555, "SOIC-8_3.9x4.9mm_P1.27mm", SymbolStyle::IcBox,
+            [3.9, 4.9, 7.8, 5.8, 120.0, 0.6],
+            "1|GND|VSS|G|-2.7|-1.905|1.5|0.62|R|0|B\n2|TRIG|TR|I|-2.7|-0.635|1.5|0.62|R|0|L\n3|OUT|Q|O|-2.7|0.635|1.5|0.62|R|0|R\n4|RST|RESET|I|-2.7|1.905|1.5|0.62|R|0|T\n5|CV|CTRL|P|2.7|1.905|1.5|0.62|R|0|R\n6|THRES|THR|I|2.7|0.635|1.5|0.62|R|0|L\n7|DIS|DISCH|O|2.7|-0.635|1.5|0.62|R|0|L\n8|VCC|VDD|Pi|2.7|-1.905|1.5|0.62|R|0|T",
+        ),
 
         // ---- LDO Voltage Regulators ----
-        "ldo_sot223" | "ams1117" | "ldo" => ComponentSpec {
-            type_name: "ldo_sot223".to_string(),
-            kind: PartKind::Ldo,
-            footprint_name: "SOT-223-3_TabPin2".to_string(),
-            symbol: SymbolStyle::IcBox,
-            body_w: 6.5,
-            body_h: 3.5,
-            courtyard_w: 7.8,
-            courtyard_h: 8.4,
-            rtheta_ja: 90.0,
-            max_power_w: 1.0,
-            pins: vec![
-                pin("1", "GND", "ADJ", PinElecType::Ground, -2.3, 3.1, 1.1, 1.6, PadShape::RoundRect, None, SchSide::Bottom),
-                pin("2", "OUT", "VOUT", PinElecType::PowerOut, 0.0, 3.1, 1.1, 1.6, PadShape::RoundRect, None, SchSide::Right),
-                pin("3", "IN", "VIN", PinElecType::PowerIn, 2.3, 3.1, 1.1, 1.6, PadShape::RoundRect, None, SchSide::Left),
-                pin("4", "TAB", "OUT_TAB", PinElecType::NoConnect, 0.0, -3.1, 3.4, 1.6, PadShape::RoundRect, None, SchSide::Top),
-            ],
-        },
-        "ldo_sot23_5" => ComponentSpec {
-            type_name: "ldo_sot23_5".to_string(),
-            kind: PartKind::Ldo,
-            footprint_name: "SOT-23-5".to_string(),
-            symbol: SymbolStyle::IcBox,
-            body_w: 2.9,
-            body_h: 1.6,
-            courtyard_w: 4.0,
-            courtyard_h: 4.4,
-            rtheta_ja: 220.0,
-            max_power_w: 0.4,
-            pins: vec![
-                pin("1", "IN", "VIN", PinElecType::PowerIn, -0.95, 1.3, 0.55, 1.0, PadShape::RoundRect, None, SchSide::Left),
-                pin("2", "GND", "VSS", PinElecType::Ground, 0.0, 1.3, 0.55, 1.0, PadShape::RoundRect, None, SchSide::Bottom),
-                pin("3", "EN", "SHDN", PinElecType::Input, 0.95, 1.3, 0.55, 1.0, PadShape::RoundRect, None, SchSide::Left),
-                pin("4", "NC", "BYP", PinElecType::NoConnect, 0.95, -1.3, 0.55, 1.0, PadShape::RoundRect, None, SchSide::Bottom),
-                pin("5", "OUT", "VOUT", PinElecType::PowerOut, -0.95, -1.3, 0.55, 1.0, PadShape::RoundRect, None, SchSide::Right),
-            ],
-        },
+        "ldo_sot223" | "ams1117" | "ldo" => build_spec(
+            "ldo_sot223", PartKind::Ldo, "SOT-223-3_TabPin2", SymbolStyle::IcBox,
+            [6.5, 3.5, 7.8, 8.4, 90.0, 1.0],
+            "1|GND|ADJ|G|-2.3|3.1|1.1|1.6|R|0|B\n2|OUT|VOUT|Po|0|3.1|1.1|1.6|R|0|R\n3|IN|VIN|Pi|2.3|3.1|1.1|1.6|R|0|L\n4|TAB|OUT_TAB|N|0|-3.1|3.4|1.6|R|0|T",
+        ),
+        "ldo_sot23_5" => build_spec(
+            "ldo_sot23_5", PartKind::Ldo, "SOT-23-5", SymbolStyle::IcBox,
+            [2.9, 1.6, 4.0, 4.4, 220.0, 0.4],
+            "1|IN|VIN|Pi|-0.95|1.3|0.55|1|R|0|L\n2|GND|VSS|G|0|1.3|0.55|1|R|0|B\n3|EN|SHDN|I|0.95|1.3|0.55|1|R|0|L\n4|NC|BYP|N|0.95|-1.3|0.55|1|R|0|B\n5|OUT|VOUT|Po|-0.95|-1.3|0.55|1|R|0|R",
+        ),
 
         // ---- Crystal 3225 SMD ----
-        "xtal_3225" | "crystal" | "xtal" => ComponentSpec {
-            type_name: "xtal_3225".to_string(),
-            kind: PartKind::Crystal,
-            footprint_name: "Crystal_SMD_3225-4Pin_3.2x2.5mm".to_string(),
-            symbol: SymbolStyle::Crystal,
-            body_w: 3.2,
-            body_h: 2.5,
-            courtyard_w: 4.4,
-            courtyard_h: 3.6,
-            rtheta_ja: 200.0,
-            max_power_w: 0.01,
-            pins: vec![
-                pin("1", "X1", "IN XI", PinElecType::Passive, -1.1, 0.85, 1.1, 0.9, PadShape::RoundRect, None, SchSide::Left),
-                pin("2", "GND1", "GND", PinElecType::Ground, 1.1, 0.85, 1.1, 0.9, PadShape::RoundRect, None, SchSide::Bottom),
-                pin("3", "X2", "OUT XO", PinElecType::Passive, 1.1, -0.85, 1.1, 0.9, PadShape::RoundRect, None, SchSide::Right),
-                pin("4", "GND2", "SHIELD", PinElecType::NoConnect, -1.1, -0.85, 1.1, 0.9, PadShape::RoundRect, None, SchSide::Bottom),
-            ],
-        },
+        "xtal_3225" | "crystal" | "xtal" => build_spec(
+            "xtal_3225", PartKind::Crystal, "Crystal_SMD_3225-4Pin_3.2x2.5mm", SymbolStyle::Crystal,
+            [3.2, 2.5, 4.4, 3.6, 200.0, 0.01],
+            "1|X1|IN XI|P|-1.1|0.85|1.1|0.9|R|0|L\n2|GND1|GND|G|1.1|0.85|1.1|0.9|R|0|B\n3|X2|OUT XO|P|1.1|-0.85|1.1|0.9|R|0|R\n4|GND2|SHIELD|N|-1.1|-0.85|1.1|0.9|R|0|B",
+        ),
 
         // ---- Tactile Switch & Voltage-Controlled Switch ----
-        "tact_sw" | "switch" | "button" => ComponentSpec {
-            type_name: "tact_sw".to_string(),
-            kind: PartKind::Switch,
-            footprint_name: "SW_SPST_SMD_4.5x4.5mm".to_string(),
-            symbol: SymbolStyle::Switch,
-            body_w: 4.5,
-            body_h: 4.5,
-            courtyard_w: 7.4,
-            courtyard_h: 5.6,
-            rtheta_ja: 200.0,
-            max_power_w: 0.05,
-            pins: vec![
-                pin("1", "A", "IN", PinElecType::Passive, -2.8, 0.0, 1.2, 1.4, PadShape::RoundRect, None, SchSide::Left),
-                pin("2", "B", "OUT", PinElecType::Passive, 2.8, 0.0, 1.2, 1.4, PadShape::RoundRect, None, SchSide::Right),
-            ],
-        },
-        "sw" | "vsw" | "vswitch" | "switch_vc" => ComponentSpec {
-            type_name: "sw".to_string(),
-            kind: PartKind::VSwitch,
-            footprint_name: "SW_VC_4Pin_3.2x2.8mm".to_string(),
-            symbol: SymbolStyle::IcBox,
-            body_w: 3.2,
-            body_h: 2.8,
-            courtyard_w: 5.4,
-            courtyard_h: 4.2,
-            rtheta_ja: 90.0,
-            max_power_w: 1.5,
-            pins: vec![
-                pin("1", "IN", "D A P S1 POS", PinElecType::Passive, -1.6, -0.75, 0.9, 0.6, PadShape::RoundRect, None, SchSide::Left),
-                pin("2", "OUT", "S B N S2 NEG", PinElecType::Passive, 1.6, -0.75, 0.9, 0.6, PadShape::RoundRect, None, SchSide::Right),
-                pin("3", "CTRL_P", "CTRL G GATE CP VP", PinElecType::Input, -1.6, 0.75, 0.9, 0.6, PadShape::RoundRect, None, SchSide::Top),
-                pin("4", "CTRL_N", "REF CN VN GND", PinElecType::Input, 1.6, 0.75, 0.9, 0.6, PadShape::RoundRect, None, SchSide::Bottom),
-            ],
-        },
+        "tact_sw" | "switch" | "button" => build_spec(
+            "tact_sw", PartKind::Switch, "SW_SPST_SMD_4.5x4.5mm", SymbolStyle::Switch,
+            [4.5, 4.5, 7.4, 5.6, 200.0, 0.05],
+            "1|A|IN|P|-2.8|0|1.2|1.4|R|0|L\n2|B|OUT|P|2.8|0|1.2|1.4|R|0|R",
+        ),
+        "sw" | "vsw" | "vswitch" | "switch_vc" => build_spec(
+            "sw", PartKind::VSwitch, "SW_VC_4Pin_3.2x2.8mm", SymbolStyle::IcBox,
+            [3.2, 2.8, 5.4, 4.2, 90.0, 1.5],
+            "1|IN|D A P S1 POS|P|-1.6|-0.75|0.9|0.6|R|0|L\n2|OUT|S B N S2 NEG|P|1.6|-0.75|0.9|0.6|R|0|R\n3|CTRL_P|CTRL G GATE CP VP|I|-1.6|0.75|0.9|0.6|R|0|T\n4|CTRL_N|REF CN VN GND|I|1.6|0.75|0.9|0.6|R|0|B",
+        ),
 
         // ---- I2C Sensor (8-pin SOIC/LGA breakout footprint, e.g. BME280 / SHT40) ----
-        "i2c_sensor_lga8" | "i2c_sensor" | "bme280" => ComponentSpec {
-            type_name: "i2c_sensor_lga8".to_string(),
-            kind: PartKind::Sensor,
-            footprint_name: "LGA-8_4.2x5.0mm_P1.27mm".to_string(),
-            symbol: SymbolStyle::IcBox,
-            body_w: 3.4,
-            body_h: 4.6,
-            courtyard_w: 6.8,
-            courtyard_h: 5.6,
-            rtheta_ja: 150.0,
-            max_power_w: 0.05,
-            pins: vec![
-                pin("1", "VDD", "VCC 3V3", PinElecType::PowerIn, -2.1, -1.905, 1.2, 0.65, PadShape::RoundRect, None, SchSide::Top),
-                pin("2", "GND", "VSS", PinElecType::Ground, -2.1, -0.635, 1.2, 0.65, PadShape::RoundRect, None, SchSide::Bottom),
-                pin("3", "SCL", "SCK", PinElecType::Input, -2.1, 0.635, 1.2, 0.65, PadShape::RoundRect, None, SchSide::Left),
-                pin("4", "SDA", "SDI", PinElecType::BiDir, -2.1, 1.905, 1.2, 0.65, PadShape::RoundRect, None, SchSide::Left),
-                pin("5", "ADDR", "SDO", PinElecType::Input, 2.1, 1.905, 1.2, 0.65, PadShape::RoundRect, None, SchSide::Right),
-                pin("6", "CSB", "CS", PinElecType::Input, 2.1, 0.635, 1.2, 0.65, PadShape::RoundRect, None, SchSide::Right),
-                pin("7", "INT", "DRDY", PinElecType::Output, 2.1, -0.635, 1.2, 0.65, PadShape::RoundRect, None, SchSide::Right),
-                pin("8", "NC", "", PinElecType::NoConnect, 2.1, -1.905, 1.2, 0.65, PadShape::RoundRect, None, SchSide::Right),
-            ],
-        },
+        "i2c_sensor_lga8" | "i2c_sensor" | "bme280" => build_spec(
+            "i2c_sensor_lga8", PartKind::Sensor, "LGA-8_4.2x5.0mm_P1.27mm", SymbolStyle::IcBox,
+            [3.4, 4.6, 6.8, 5.6, 150.0, 0.05],
+            "1|VDD|VCC 3V3|Pi|-2.1|-1.905|1.2|0.65|R|0|T\n2|GND|VSS|G|-2.1|-0.635|1.2|0.65|R|0|B\n3|SCL|SCK|I|-2.1|0.635|1.2|0.65|R|0|L\n4|SDA|SDI|B|-2.1|1.905|1.2|0.65|R|0|L\n5|ADDR|SDO|I|2.1|1.905|1.2|0.65|R|0|R\n6|CSB|CS|I|2.1|0.635|1.2|0.65|R|0|R\n7|INT|DRDY|O|2.1|-0.635|1.2|0.65|R|0|R\n8|NC||N|2.1|-1.905|1.2|0.65|R|0|R",
+        ),
 
         // ---- MCU Modules: RP2040 / ESP32 / STM32 ----
         "rp2040_mod" | "rp2040" => build_mcu_module(
@@ -703,73 +599,26 @@ pub fn lookup_component(raw_type: &str) -> Option<ComponentSpec> {
         ),
 
         // ---- Connectors ----
-        "usb_c_power" | "usb_c" | "usbc" => ComponentSpec {
-            type_name: "usb_c_power".to_string(),
-            kind: PartKind::Connector,
-            footprint_name: "USB_C_Receptacle_HRO_TYPE-C-31-M-12".to_string(),
-            symbol: SymbolStyle::Connector,
-            body_w: 7.4,
-            body_h: 9.0,
-            courtyard_w: 9.2,
-            courtyard_h: 10.6,
-            rtheta_ja: 80.0,
-            max_power_w: 15.0,
-            pins: vec![
-                pin("1", "VBUS", "5V PWR", PinElecType::PowerOut, 3.2, -3.125, 1.4, 0.8, PadShape::RoundRect, None, SchSide::Right),
-                pin("2", "CC1", "", PinElecType::Passive, 3.2, -1.875, 1.4, 0.8, PadShape::RoundRect, None, SchSide::Right),
-                pin("3", "DP", "D+", PinElecType::BiDir, 3.2, -0.625, 1.4, 0.8, PadShape::RoundRect, None, SchSide::Right),
-                pin("4", "DN", "D-", PinElecType::BiDir, 3.2, 0.625, 1.4, 0.8, PadShape::RoundRect, None, SchSide::Right),
-                pin("5", "CC2", "", PinElecType::Passive, 3.2, 1.875, 1.4, 0.8, PadShape::RoundRect, None, SchSide::Right),
-                pin("6", "GND", "VSS", PinElecType::Ground, 3.2, 3.125, 1.4, 0.8, PadShape::RoundRect, None, SchSide::Right),
-            ],
-        },
-        "audio_jack" | "jack_3v5" => ComponentSpec {
-            type_name: "audio_jack".to_string(),
-            kind: PartKind::Connector,
-            footprint_name: "Jack_3.5mm_TRS_Horizontal".to_string(),
-            symbol: SymbolStyle::Connector,
-            body_w: 8.0,
-            body_h: 6.0,
-            courtyard_w: 9.4,
-            courtyard_h: 7.6,
-            rtheta_ja: 100.0,
-            max_power_w: 1.0,
-            pins: vec![
-                pin("1", "TIP", "SIG IN OUT L", PinElecType::Passive, 2.5, -2.0, 1.7, 1.7, PadShape::Circle, Some(1.0), SchSide::Right),
-                pin("2", "RING", "R", PinElecType::NoConnect, 2.5, 0.0, 1.7, 1.7, PadShape::Circle, Some(1.0), SchSide::Right),
-                pin("3", "SLEEVE", "GND", PinElecType::Ground, 2.5, 2.0, 1.7, 1.7, PadShape::Circle, Some(1.0), SchSide::Right),
-            ],
-        },
+        "usb_c_power" | "usb_c" | "usbc" => build_spec(
+            "usb_c_power", PartKind::Connector, "USB_C_Receptacle_HRO_TYPE-C-31-M-12", SymbolStyle::Connector,
+            [7.4, 9.0, 9.2, 10.6, 80.0, 15.0],
+            "1|VBUS|5V PWR|Po|3.2|-3.125|1.4|0.8|R|0|R\n2|CC1||P|3.2|-1.875|1.4|0.8|R|0|R\n3|DP|D+|B|3.2|-0.625|1.4|0.8|R|0|R\n4|DN|D-|B|3.2|0.625|1.4|0.8|R|0|R\n5|CC2||P|3.2|1.875|1.4|0.8|R|0|R\n6|GND|VSS|G|3.2|3.125|1.4|0.8|R|0|R",
+        ),
+        "audio_jack" | "jack_3v5" => build_spec(
+            "audio_jack", PartKind::Connector, "Jack_3.5mm_TRS_Horizontal", SymbolStyle::Connector,
+            [8.0, 6.0, 9.4, 7.6, 100.0, 1.0],
+            "1|TIP|SIG IN OUT L|P|2.5|-2|1.7|1.7|C|1|R\n2|RING|R|N|2.5|0|1.7|1.7|C|1|R\n3|SLEEVE|GND|G|2.5|2|1.7|1.7|C|1|R",
+        ),
         "header_1x2" | "conn_1x2" => build_header_1xn("header_1x2", 2),
         "header_1x3" | "conn_1x3" => build_header_1xn("header_1x3", 3),
         "header_1x4" | "conn_1x4" => build_header_1xn("header_1x4", 4),
         "header_1x6" | "conn_1x6" => build_header_1xn("header_1x6", 6),
         "header_2x4" | "conn_2x4" => build_header_2xn("header_2x4", 4),
-        "tp_1mm" | "tp" | "testpoint" | "testpoint_1mm" => ComponentSpec {
-            type_name: "tp_1mm".to_string(),
-            kind: PartKind::TestPoint,
-            footprint_name: "TestPoint_Pad_D1.0mm".to_string(),
-            symbol: SymbolStyle::Connector,
-            body_w: 1.0,
-            body_h: 1.0,
-            courtyard_w: 1.8,
-            courtyard_h: 1.8,
-            rtheta_ja: 100.0,
-            max_power_w: 0.5,
-            pins: vec![pin(
-                "1",
-                "TP",
-                "P PAD IN SIG",
-                PinElecType::Passive,
-                0.0,
-                0.0,
-                1.0,
-                1.0,
-                PadShape::Circle,
-                None,
-                SchSide::Left,
-            )],
-        },
+        "tp_1mm" | "tp" | "testpoint" | "testpoint_1mm" => build_spec(
+            "tp_1mm", PartKind::TestPoint, "TestPoint_Pad_D1.0mm", SymbolStyle::Connector,
+            [1.0, 1.0, 1.8, 1.8, 100.0, 0.5],
+            "1|TP|P PAD IN SIG|P|0|0|1|1|C|0|L",
+        ),
         _ => return None,
     };
     Some(spec)

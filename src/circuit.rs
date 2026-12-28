@@ -530,10 +530,23 @@ pub struct CouplingSpec {
     pub k: f64,
 }
 
+/// Lossless 2-port transmission line (`tline T1 (IN, GND, OUT, GND) z0=50 td=2ns` or `tline T1 (IN, OUT) z0=50 td=2ns`).
+#[derive(Debug, Clone)]
+pub struct TLineSpec {
+    pub name: String,
+    pub port1_pos: String,
+    pub port1_neg: String,
+    pub port2_pos: String,
+    pub port2_neg: String,
+    pub z0_ohm: f64,
+    pub td_s: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimSpec {
     pub sources: Vec<SourceSpec>,
     pub couplings: Vec<CouplingSpec>,
+    pub tlines: Vec<TLineSpec>,
     pub analyses: Vec<AnalysisSpec>,
     pub assertions: Vec<SimAssertion>,
 }

@@ -410,3 +410,16 @@
   - 新增纯 Rust `generate_board_dxf`（随 `export_all_manufacturing` 写出 `board_outline.dxf`，同步暴露 `wasm_api::export_board_dxf`），按 AutoCAD R12 标准输出 `BOARD_OUTLINE`（`LINE` + 圆角 `ARC`）、`MOUNTING_HOLES`/`MOUNTING_PADS`（`CIRCLE`）、`COURTYARDS` 与 `KEEPOUTS` 分层实体。
   - `generate_kicad_pcb` 同步输出 `corner_radius` 的 4 段 `gr_line` + 4 段 `gr_arc` 圆角外框与 `MountingHole` PTH/NPTH 封装，实现 KiCad / Gerber / DXF / 3D GLB / SVG 五视图几何 100% 一致。
 - **验证状态**：**95/95** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,002,496 B (979.0 KB <= 988 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.17` — SPICE 无损传输线 (`tline` Bergeron + AC) + HTML5 六视图翻转同步 + `release-lite` 体积瘦身 (`-16.5 KB`)
+- **SPICE 无损传输线元件 (`src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/spice_ac.rs`, `src/spice_tran.rs`, `src/export.rs`)**：
+  - `.kirch` `sim { ... }` 新增 `tline T1 (IN, GND, OUT, GND) z0=50 td=2ns` 及简洁二端口语法 `tline T1 (IN, OUT) z0=50 td=2ns`（默认参考 `GND`），同步支持标准 SPICE3 `.cir` `T1 p1p p1n p2p p2n Z0=... TD=...` 卡片导出。
+  - **DC**：1 mΩ 理想直流连通导通；**AC**：精确双曲/三角二端口导纳矩阵（$\gamma l = 10^{-6} + j\omega T_d$，自动规避半波奇异点）；**Transient**：经典 Bergeron 特征线诺顿等效模型（端口电导 $G=1/Z_0$ + 亚步长线性插值历史缓冲受控电流源，自动限制 $h_{\max} \le 0.1 T_d$）。
+  - **解析黄金验证**：匹配端接（$R_s=Z_0=R_L=50\,\Omega$）负载精确阶跃至 $V_s/2$（误差 `< 1%`、超调 `< 1%`）；源端串联端接 + 开路负载（$R_s=50\,\Omega, R_L=1\,\text{M}\Omega$）源端呈现 $V_s/2$ 平台、负载在 $t=T_d$ 精确翻倍至 $V_s$ 且零振铃（误差 `< 1%`）；欠端接强反射（$R_s=10\,\Omega, Z_0=50\,\Omega$）首峰精确命中 $2\frac{Z_0}{R_s+Z_0}V_s = 1.6667\,V_s$（误差 `< 1.5%`）；AC $\lambda/4$ 四分之一波长变换器（$125\,\text{MHz}, R_L=100\,\Omega$）实测 $Z_{\text{in}} = 25.0\,\Omega$（误差 `< 1%`）。
+- **HTML5 查看器六视图几何同步与 Top/Bottom 一键翻转 (`src/html_viewer.rs`)**：
+  - `board_viewer.html` 新增 `corner_radius` 圆角板框/铺铜、`mounting_holes` 金属化/非金属化安装孔、`@bottom` 背面器件/焊盘/丝印及 `Top/Bottom` 一键镜像翻转按钮（`id="flp"`, `flip()`），实现 **Gerber / KiCad / DXF / 2D PNG / 3D GLB / HTML5 六视图 100% 几何一致**。
+- **`release-lite` 体积无损回落瘦身 (`src/math.rs`, `src/main.rs`, `src/library.rs`, `src/dsl.rs`, `src/pipeline.rs`, `src/export.rs`, `src/json.rs`)**：
+  - 消除全库最后 4 处 Unicode `.to_lowercase()`/`.to_uppercase()`（保留 `Ω`/`ω`/`µ`/`μ` 精确解析）剥离标准库 Unicode 大小写折叠表；将 `library.rs` 12 组多引脚封装表重构为无 `__DATA_CONST` 指针重定位的紧凑静态表；抽离 `dsl.rs` 键值/范围解析器、`pipeline.rs` 统一 JSON 舍入与路径助手、`export.rs` 倒角多边形循环与 `json.rs` 零分配数字格式化，将 `release-lite` 反降 **`-16.5 KB`** 回落至 **`985,968 B`（`962.9 KB <= 968 KB`）**！
+- **验证状态**：**97/97** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **985,968 B (962.9 KB <= 968 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

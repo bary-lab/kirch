@@ -1339,6 +1339,21 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
         );
     }
 
+    // Lossless 2-port transmission lines (`T1 p1p p1n p2p p2n Z0=50 TD=2e-9`)
+    for tl in &circuit.sim.tlines {
+        let p1p = spice_net_lookup(circuit, &tl.port1_pos);
+        let p1n = spice_net_lookup(circuit, &tl.port1_neg);
+        let p2p = spice_net_lookup(circuit, &tl.port2_pos);
+        let p2n = spice_net_lookup(circuit, &tl.port2_neg);
+        let _ = writeln!(
+            s,
+            "{} {p1p} {p1n} {p2p} {p2n} Z0={} TD={}",
+            spice_card_name('T', &tl.name),
+            fmt_spice_num(tl.z0_ohm),
+            fmt_spice_num(tl.td_s)
+        );
+    }
+
     // Independent voltage & current sources
     let mut first_vsrc: Option<String> = None;
     for src in &circuit.sim.sources {
@@ -1886,25 +1901,21 @@ pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: b
             let ch = (w.min(h) * 0.24).clamp(0.35, 1.2);
             let near_left = (p1x - x0).abs() <= (p1x - (x0 + w)).abs();
             let near_top = (p1y - y0).abs() <= (p1y - (y0 + h)).abs();
-            let pts = match (near_left, near_top) {
-                (true, true) => format!(
-                    "{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}",
-                    x0 + ch, y0, x0 + w, y0, x0 + w, y0 + h, x0, y0 + h, x0, y0 + ch
-                ),
-                (false, true) => format!(
-                    "{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}",
-                    x0, y0, x0 + w - ch, y0, x0 + w, y0 + ch, x0 + w, y0 + h, x0, y0 + h
-                ),
-                (true, false) => format!(
-                    "{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}",
-                    x0, y0, x0 + w, y0, x0 + w, y0 + h, x0 + ch, y0 + h, x0, y0 + h - ch
-                ),
-                (false, false) => format!(
-                    "{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}",
-                    x0, y0, x0 + w, y0, x0 + w, y0 + h - ch, x0 + w - ch, y0 + h, x0, y0 + h
-                ),
+            let (x1, y1) = (x0 + w, y0 + h);
+            let pts: [(f64, f64); 5] = match (near_left, near_top) {
+                (true, true) => [(x0 + ch, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0 + ch)],
+                (false, true) => [(x0, y0), (x1 - ch, y0), (x1, y0 + ch), (x1, y1), (x0, y1)],
+                (true, false) => [(x0, y0), (x1, y0), (x1, y1), (x0 + ch, y1), (x0, y1 - ch)],
+                (false, false) => [(x0, y0), (x1, y0), (x1, y1 - ch), (x1 - ch, y1), (x0, y1)],
             };
-            let _ = writeln!(s, r##"<polygon class="body" points="{pts}"/>"##);
+            s.push_str(r##"<polygon class="body" points=""##);
+            for (k, &(px, py)) in pts.iter().enumerate() {
+                if k > 0 {
+                    s.push(' ');
+                }
+                let _ = write!(s, "{px:.2},{py:.2}");
+            }
+            s.push_str("\"/>\n");
         } else {
             let _ = writeln!(
                 s,
