@@ -219,7 +219,7 @@ pub fn run_erc(circuit: &Circuit) -> Vec<Diagnostic> {
     }
 
     // 4. Shorted independent voltage sources across the same net pair (ERC-006)
-    let mut vsrc_pairs: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let mut vsrc_pairs: Vec<((String, String), Vec<String>)> = Vec::new();
     for src in &circuit.sim.sources {
         if src.kind != SourceKind::Voltage {
             continue;
@@ -227,7 +227,11 @@ pub fn run_erc(circuit: &Circuit) -> Vec<Diagnostic> {
         let a = src.pos_net.to_ascii_uppercase();
         let b = src.neg_net.to_ascii_uppercase();
         let pair = if a <= b { (a, b) } else { (b, a) };
-        vsrc_pairs.entry(pair).or_default().push(src.name.clone());
+        if let Some((_, names)) = vsrc_pairs.iter_mut().find(|(k, _)| *k == pair) {
+            names.push(src.name.clone());
+        } else {
+            vsrc_pairs.push((pair, vec![src.name.clone()]));
+        }
     }
     for ((n1, n2), names) in vsrc_pairs {
         if names.len() >= 2 {
@@ -1561,7 +1565,8 @@ pub fn run_hv_clearance_drc(
     }
 
     // Track worst clearance violation per ordered net pair `(min_ni, max_ni) -> (dv, actual_mm, req_mm)`
-    let mut worst: BTreeMap<(usize, usize), (f64, f64, f64)> = BTreeMap::new();
+    type HvPairEntry = ((usize, usize), (f64, f64, f64));
+    let mut worst: Vec<HvPairEntry> = Vec::new();
     let mut record = |na: usize, nb: usize, actual_mm: f64| {
         if na == nb || na >= net_v.len() || nb >= net_v.len() {
             return;
@@ -1572,9 +1577,12 @@ pub fn run_hv_clearance_drc(
             return;
         }
         let key = if na < nb { (na, nb) } else { (nb, na) };
-        let entry = worst.entry(key).or_insert((dv, f64::INFINITY, req));
-        if actual_mm < entry.1 {
-            *entry = (dv, actual_mm, req);
+        if let Some((_, entry)) = worst.iter_mut().find(|(k, _)| *k == key) {
+            if actual_mm < entry.1 {
+                *entry = (dv, actual_mm, req);
+            }
+        } else {
+            worst.push((key, (dv, actual_mm, req)));
         }
     };
 

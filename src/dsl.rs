@@ -1,6 +1,6 @@
 //! Compact declarative `.kirch` hardware DSL parser and strongly-typed netlist compiler.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::circuit::{
@@ -13,7 +13,7 @@ use crate::kicad_mod::load_kicad_mod;
 use crate::library::lookup_component;
 use crate::math::{Rect, parse_eng_value};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum TokKind {
     Ident(String),
     Str(String),
@@ -33,7 +33,31 @@ enum TokKind {
     Eof,
 }
 
-#[derive(Debug, Clone)]
+impl TokKind {
+    #[inline(never)]
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Ident(_) => "identifier",
+            Self::Str(_) => "string",
+            Self::LBrace => "'{'",
+            Self::RBrace => "'}'",
+            Self::LParen => "'('",
+            Self::RParen => "')'",
+            Self::Colon => "':'",
+            Self::Comma => "','",
+            Self::Semi => "';'",
+            Self::Eq => "'='",
+            Self::Lt => "'<'",
+            Self::Gt => "'>'",
+            Self::At => "'@'",
+            Self::Dot => "'.'",
+            Self::DotDot => "'..'",
+            Self::Eof => "EOF",
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Token {
     kind: TokKind,
     line: usize,
@@ -265,6 +289,7 @@ impl Parser {
         &self.tokens[(self.pos + off).min(self.tokens.len() - 1)]
     }
 
+    #[inline(never)]
     fn bump(&mut self) -> Token {
         let tok = self.peek().clone();
         if self.pos + 1 < self.tokens.len() {
@@ -279,6 +304,7 @@ impl Parser {
         }
     }
 
+    #[inline(never)]
     fn expect_tok(&mut self, expected: &TokKind) -> Result<Token, String> {
         let tok = self.peek().clone();
         if &tok.kind == expected {
@@ -286,23 +312,25 @@ impl Parser {
             Ok(tok)
         } else {
             Err(format!(
-                "line {}:{}: expected {:?}, found {:?}",
-                tok.line, tok.col, expected, tok.kind
+                "line {}:{}: expected {}, found {}",
+                tok.line, tok.col, expected.label(), tok.kind.label()
             ))
         }
     }
 
+    #[inline(never)]
     fn expect_atom(&mut self) -> Result<(String, usize, usize), String> {
         let tok = self.bump();
         match tok.kind {
             TokKind::Ident(s) | TokKind::Str(s) => Ok((s, tok.line, tok.col)),
             other => Err(format!(
-                "line {}:{}: expected identifier or string, found {:?}",
-                tok.line, tok.col, other
+                "line {}:{}: expected identifier or string, found {}",
+                tok.line, tok.col, other.label()
             )),
         }
     }
 
+    #[inline(never)]
     fn expect_eng(&mut self) -> Result<f64, String> {
         let (raw, line, col) = self.expect_atom()?;
         let v = parse_eng_value(&raw).map_err(|e| format!("line {line}:{col}: {e}"))?;
@@ -315,9 +343,9 @@ impl Parser {
     fn parse_circuit(&mut self) -> Result<Circuit, String> {
         let mut board = BoardSpec::default();
         let mut parts: Vec<PartInstance> = Vec::new();
-        let mut part_index: HashMap<String, usize> = HashMap::new();
+        let mut part_index: BTreeMap<String, usize> = BTreeMap::new();
         let mut raw_nets: Vec<RawNet> = Vec::new();
-        let mut subckts: HashMap<String, SubcktDef> = HashMap::new();
+        let mut subckts: Vec<(String, SubcktDef)> = Vec::new();
         let mut top_uses: Vec<SubcktUse> = Vec::new();
         let mut sim = SimSpec::default();
 
@@ -335,41 +363,7 @@ impl Parser {
                     sim.couplings.push(self.parse_couple_stmt(line, col)?);
                 }
                 "tline" => {
-                    let (name, _, _) = self.expect_atom()?;
-                    let nodes = self.parse_name_list_parens()?;
-                    let (p1p, p1n, p2p, p2n) = match nodes.len() {
-                        2 => (nodes[0].clone(), "GND".to_string(), nodes[1].clone(), "GND".to_string()),
-                        4 => (nodes[0].clone(), nodes[1].clone(), nodes[2].clone(), nodes[3].clone()),
-                        other => {
-                            return Err(format!(
-                                "line {line}:{col}: tline '{name}' expects 2 or 4 nodes, got {other}"
-                            ));
-                        }
-                    };
-                    let mut z0_ohm = 50.0_f64;
-                    let mut td_s = 1e-9_f64;
-                    while matches!(self.peek_offset(1).kind, TokKind::Eq) {
-                        let (k, _, _) = self.expect_atom()?;
-                        self.expect_tok(&TokKind::Eq)?;
-                        let v = self.expect_eng()?;
-                        match k.to_ascii_lowercase().as_str() {
-                            "z0" | "z" => z0_ohm = v.max(1.0),
-                            "td" | "delay" => td_s = v.max(1e-12),
-                            _ => {}
-                        }
-                        if matches!(self.peek().kind, TokKind::Comma) {
-                            self.bump();
-                        }
-                    }
-                    sim.tlines.push(TLineSpec {
-                        name,
-                        port1_pos: p1p,
-                        port1_neg: p1n,
-                        port2_pos: p2p,
-                        port2_neg: p2n,
-                        z0_ohm,
-                        td_s,
-                    });
+                    sim.tlines.push(self.parse_tline_stmt(line, col)?);
                 }
                 "parts" => self.parse_parts(&mut parts, &mut part_index, &mut top_uses, &mut sim.couplings, None)?,
                 "nets" => self.parse_nets(&mut raw_nets)?,
@@ -404,8 +398,8 @@ impl Parser {
 
         // Resolve strongly-typed nets and validate all part.pin references
         let mut nets: Vec<Net> = Vec::new();
-        let mut net_map: HashMap<String, usize> = HashMap::new();
-        let mut pin_owner: HashMap<PinRef, String> = HashMap::new();
+        let mut net_map: BTreeMap<String, usize> = BTreeMap::new();
+        let mut pin_owner: Vec<(PinRef, String)> = Vec::new();
 
         for rn in raw_nets {
             let is_ground = is_ground_net_name(&rn.name);
@@ -458,7 +452,7 @@ impl Parser {
                     ));
                 };
                 let pref = PinRef { part_idx: p_idx, pin_idx };
-                if let Some(prev_net) = pin_owner.get(&pref) {
+                if let Some((_, prev_net)) = pin_owner.iter().find(|(pr, _)| *pr == pref) {
                     if !prev_net.eq_ignore_ascii_case(&rn.name) {
                         return Err(format!(
                             "line {line}:{col}: pin '{}.{}' is connected to both net '{}' and net '{}'",
@@ -467,7 +461,7 @@ impl Parser {
                     }
                     continue;
                 }
-                pin_owner.insert(pref, rn.name.clone());
+                pin_owner.push((pref, rn.name.clone()));
                 nets[net_idx].pins.push(pref);
             }
         }
@@ -747,7 +741,7 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_subckt(&mut self, subckts: &mut HashMap<String, SubcktDef>) -> Result<(), String> {
+    fn parse_subckt(&mut self, subckts: &mut Vec<(String, SubcktDef)>) -> Result<(), String> {
         let (name, line, col) = self.expect_atom()?;
         let mut ports = Vec::new();
         let mut default_params = BTreeMap::new();
@@ -776,7 +770,7 @@ impl Parser {
 
         let mut parts = Vec::new();
         let mut part_param_exprs = Vec::new();
-        let mut part_index = HashMap::new();
+        let mut part_index = BTreeMap::new();
         let mut nets = Vec::new();
         let mut uses = Vec::new();
 
@@ -806,10 +800,10 @@ impl Parser {
         self.expect_tok(&TokKind::RBrace)?;
 
         let key = name.to_ascii_lowercase();
-        if subckts.contains_key(&key) {
+        if subckts.iter().any(|(k, _)| k == &key) {
             return Err(format!("line {line}:{col}: duplicate subckt '{name}'"));
         }
-        subckts.insert(
+        subckts.push((
             key,
             SubcktDef {
                 ports,
@@ -819,7 +813,7 @@ impl Parser {
                 nets,
                 uses,
             },
-        );
+        ));
         Ok(())
     }
 
@@ -879,7 +873,7 @@ impl Parser {
     fn parse_parts(
         &mut self,
         parts: &mut Vec<PartInstance>,
-        part_index: &mut HashMap<String, usize>,
+        part_index: &mut BTreeMap<String, usize>,
         uses: &mut Vec<SubcktUse>,
         couplings: &mut Vec<CouplingSpec>,
         mut part_param_exprs: Option<&mut Vec<BTreeMap<String, String>>>,
@@ -1191,6 +1185,43 @@ impl Parser {
         Ok(self.parse_name_list_parens()?.into_iter().next())
     }
 
+    #[inline(never)]
+    fn parse_tline_stmt(&mut self, line: usize, col: usize) -> Result<TLineSpec, String> {
+        let (name, _, _) = self.expect_atom()?;
+        let nodes = self.parse_name_list_parens()?;
+        let (p1p, p1n, p2p, p2n) = match nodes.len() {
+            2 => (nodes[0].clone(), "GND".to_string(), nodes[1].clone(), "GND".to_string()),
+            4 => (nodes[0].clone(), nodes[1].clone(), nodes[2].clone(), nodes[3].clone()),
+            other => {
+                return Err(format!(
+                    "line {line}:{col}: tline '{name}' expects 2 or 4 nodes, got {other}"
+                ));
+            }
+        };
+        let mut z0_ohm = 50.0_f64;
+        let mut td_s = 1e-9_f64;
+        while let Some((k, v)) = self.try_kv_eng()? {
+            match k.as_str() {
+                "z0" | "z" => z0_ohm = v.max(1.0),
+                "td" | "delay" => td_s = v.max(1e-12),
+                _ => {}
+            }
+            if matches!(self.peek().kind, TokKind::Comma) {
+                self.bump();
+            }
+        }
+        Ok(TLineSpec {
+            name,
+            port1_pos: p1p,
+            port1_neg: p1n,
+            port2_pos: p2p,
+            port2_neg: p2n,
+            z0_ohm,
+            td_s,
+        })
+    }
+
+    #[inline(never)]
     fn parse_kv_parens(&mut self) -> Result<BTreeMap<String, String>, String> {
         let mut map = BTreeMap::new();
         self.expect_tok(&TokKind::LParen)?;
@@ -1259,41 +1290,7 @@ impl Parser {
                     sim.couplings.push(self.parse_couple_stmt(line, col)?);
                 }
                 "tline" => {
-                    let (name, _, _) = self.expect_atom()?;
-                    let nodes = self.parse_name_list_parens()?;
-                    let (p1p, p1n, p2p, p2n) = match nodes.len() {
-                        2 => (nodes[0].clone(), "GND".to_string(), nodes[1].clone(), "GND".to_string()),
-                        4 => (nodes[0].clone(), nodes[1].clone(), nodes[2].clone(), nodes[3].clone()),
-                        other => {
-                            return Err(format!(
-                                "line {line}:{col}: tline '{name}' expects 2 or 4 nodes, got {other}"
-                            ));
-                        }
-                    };
-                    let mut z0_ohm = 50.0_f64;
-                    let mut td_s = 1e-9_f64;
-                    while matches!(self.peek_offset(1).kind, TokKind::Eq) {
-                        let (k, _, _) = self.expect_atom()?;
-                        self.expect_tok(&TokKind::Eq)?;
-                        let v = self.expect_eng()?;
-                        match k.to_ascii_lowercase().as_str() {
-                            "z0" | "z" => z0_ohm = v.max(1.0),
-                            "td" | "delay" => td_s = v.max(1e-12),
-                            _ => {}
-                        }
-                        if matches!(self.peek().kind, TokKind::Comma) {
-                            self.bump();
-                        }
-                    }
-                    sim.tlines.push(TLineSpec {
-                        name,
-                        port1_pos: p1p,
-                        port1_neg: p1n,
-                        port2_pos: p2p,
-                        port2_neg: p2n,
-                        z0_ohm,
-                        td_s,
-                    });
+                    sim.tlines.push(self.parse_tline_stmt(line, col)?);
                 }
                 "vcvs" | "vccs" => {
                     let is_vcvs = kw.eq_ignore_ascii_case("vcvs");
@@ -1878,6 +1875,23 @@ impl Parser {
                         points: points.clamp(4, 2000),
                     });
                 }
+                "sens" | "sensitivity" => {
+                    let mut output_net = String::new();
+                    if self.eat_kw(&["output", "out", "probe", "node", "net"])
+                        || matches!(self.peek().kind, TokKind::LParen)
+                    {
+                        if let Some(s) = self.parse_first_name_parens()? {
+                            output_net = s;
+                        }
+                    } else if let TokKind::Ident(s) = self.peek().kind.clone() {
+                        self.bump();
+                        output_net = s;
+                    }
+                    if output_net.is_empty() {
+                        return Err(format!("line {line}:{col}: sens requires output(NET)"));
+                    }
+                    sim.analyses.push(AnalysisSpec::Sensitivity { output_net });
+                }
                 "assert" => {
                     let (mode, mline, mcol) = self.expect_atom()?;
                     match mode.to_ascii_lowercase().as_str() {
@@ -2025,6 +2039,7 @@ impl Parser {
         Ok(())
     }
 
+    #[inline(never)]
     fn parse_name_list_parens(&mut self) -> Result<Vec<String>, String> {
         self.expect_tok(&TokKind::LParen)?;
         let mut out = Vec::new();
@@ -2048,6 +2063,7 @@ impl Parser {
         Ok(out)
     }
 
+    #[inline(never)]
     fn parse_waveform(&mut self) -> Result<Waveform, String> {
         let (kind, line, col) = self.expect_atom()?;
         match kind.to_ascii_lowercase().as_str() {
@@ -2239,13 +2255,13 @@ fn resolve_subckt_param_ref(
 
 #[allow(clippy::too_many_arguments)]
 fn expand_subckt_use(
-    subckts: &HashMap<String, SubcktDef>,
+    subckts: &[(String, SubcktDef)],
     use_stmt: &SubcktUse,
     prefix: &str,
     parent_port_map: Option<&BTreeMap<String, String>>,
     parent_params: Option<&BTreeMap<String, String>>,
     out_parts: &mut Vec<PartInstance>,
-    part_index: &mut HashMap<String, usize>,
+    part_index: &mut BTreeMap<String, usize>,
     out_nets: &mut Vec<RawNet>,
     depth: usize,
 ) -> Result<(), String> {
@@ -2256,7 +2272,7 @@ fn expand_subckt_use(
         ));
     }
     let key = use_stmt.subckt_name.to_ascii_lowercase();
-    let Some(def) = subckts.get(&key) else {
+    let Some((_, def)) = subckts.iter().find(|(k, _)| k == &key) else {
         return Err(format!(
             "line {}:{}: unknown subckt '{}'",
             use_stmt.line, use_stmt.col, use_stmt.subckt_name

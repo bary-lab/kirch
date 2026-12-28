@@ -2,7 +2,6 @@
 //! Deterministic IPC-6012 / JLCPCB process tier detection, consolidated BOM grouping,
 //! drill tool counting, solder-joint telemetry, and multi-quantity cost quotes (qty 5/10/100/1000).
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as FmtWrite;
 
 use crate::circuit::Circuit;
@@ -316,12 +315,13 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
     let mut smd_joints = 0usize;
     let mut tht_joints = 0usize;
     let mut total_drills = 0usize;
-    let mut drill_tools_50um: BTreeSet<i64> = BTreeSet::new();
+    let mut drill_tools_50um: Vec<i64> = Vec::new();
     let mut has_fine_pitch_pkg = false;
 
     // Group BOM lines by (part_type, value_str, footprint_name)
     type BomKey = (String, String, String);
-    let mut groups: BTreeMap<BomKey, (PartKind, bool, Vec<String>)> = BTreeMap::new();
+    type BomGroup = (BomKey, (PartKind, bool, Vec<String>));
+    let mut groups: Vec<BomGroup> = Vec::new();
 
     for p in &circuit.parts {
         let is_tht = p.spec.pins.iter().any(|pin| pin.drill.is_some());
@@ -338,7 +338,10 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
             if let Some(d) = pin.drill {
                 tht_joints += 1;
                 total_drills += 1;
-                drill_tools_50um.insert((d * 20.0).round() as i64);
+                let k = (d * 20.0).round() as i64;
+                if !drill_tools_50um.contains(&k) {
+                    drill_tools_50um.push(k);
+                }
             } else {
                 smd_joints += 1;
             }
@@ -348,18 +351,22 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
             p.value_str.clone(),
             p.spec.footprint_name.clone(),
         );
-        groups
-            .entry(key)
-            .or_insert_with(|| (p.spec.kind, is_tht, Vec::new()))
-            .2
-            .push(p.designator.clone());
+        if let Some((_, val)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            val.2.push(p.designator.clone());
+        } else {
+            groups.push((key, (p.spec.kind, is_tht, vec![p.designator.clone()])));
+        }
     }
+    crate::math::compact_sort_by(&mut groups, |a, b| a.0.cmp(&b.0));
 
     if let Some(b) = board {
         for v in &b.vias {
             total_drills += 1;
             min_via_drill_mm = min_via_drill_mm.min(v.drill);
-            drill_tools_50um.insert((v.drill * 20.0).round() as i64);
+            let k = (v.drill * 20.0).round() as i64;
+            if !drill_tools_50um.contains(&k) {
+                drill_tools_50um.push(k);
+            }
         }
     }
 
@@ -385,7 +392,7 @@ pub fn analyze_dfm(circuit: &Circuit, board: Option<&PcbBoard>, qty: usize) -> D
     let mut base_bom_per_board = 0.0_f64;
     let mut bom = Vec::with_capacity(groups.len());
     for (idx, ((ty, val, fp), (kind, is_tht, mut des_list))) in groups.into_iter().enumerate() {
-        des_list.sort();
+        crate::math::compact_sort(&mut des_list);
         let q_per = des_list.len();
         let base_u = base_unit_cost_usd(kind, &fp);
         base_bom_per_board += base_u * (q_per as f64);

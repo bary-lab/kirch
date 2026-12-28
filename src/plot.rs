@@ -260,6 +260,7 @@ fn draw_glow_polyline(c: &mut Canvas, pts: &[(f32, f32)], col: Color, core_w: f3
 }
 
 /// Render a multi-channel Transient waveform PNG in professional digital oscilloscope style.
+#[inline(never)]
 pub fn render_transient_png(
     title: &str,
     tran: &TransientResult,
@@ -408,6 +409,7 @@ pub fn render_transient_png(
 }
 
 /// Render a dual-pane AC Bode plot (Magnitude dB top + Unwrapped Phase deg bottom) PNG.
+#[inline(never)]
 pub fn render_bode_png(title: &str, ac: &AcResult, path: &Path) -> Result<(), String> {
     let w = 1400u32;
     let h = 920u32;
@@ -542,6 +544,7 @@ pub fn render_bode_png(title: &str, ac: &AcResult, path: &Path) -> Result<(), St
 }
 
 /// Render a DC transfer sweep PNG (e.g., LDO line regulation & dropout curve).
+#[inline(never)]
 pub fn render_dc_sweep_png(title: &str, dc: &DcSweepResult, path: &Path) -> Result<(), String> {
     let w = 1300u32;
     let h = 760u32;
@@ -612,6 +615,7 @@ pub fn render_dc_sweep_png(title: &str, dc: &DcSweepResult, path: &Path) -> Resu
 }
 
 /// Render dark-theme log-log SPICE Noise Spectral Density (`nV/sqrt(Hz)` vs `Hz`) PNG plot.
+#[inline(never)]
 pub fn render_noise_png(
     title: &str,
     noise: &NoiseResult,
@@ -719,6 +723,7 @@ pub fn render_noise_png(
 }
 
 /// Render dark-theme FFT Spectrum Analyzer PNG (`dBV` vs `Hz`, with `THD`, `SFDR`, `ENOB` readout).
+#[inline(never)]
 pub fn render_fft_png(title: &str, fft: &FftResult, path: &Path) -> Result<(), String> {
     let w = 1400u32;
     let h = 820u32;
@@ -819,6 +824,7 @@ pub fn render_fft_png(title: &str, fft: &FftResult, path: &Path) -> Result<(), S
 }
 
 /// Render dark-theme Log-Log PDN Impedance Spectrum PNG (`|Z_pdn(f)|` vs `Hz` with red dashed `Z_target` line & anti-resonance markers).
+#[inline(never)]
 pub fn render_pdn_png(title: &str, pdn: &PdnResult, path: &Path) -> Result<(), String> {
     let w = 1400u32;
     let h = 820u32;
@@ -924,6 +930,7 @@ pub fn render_pdn_png(title: &str, pdn: &PdnResult, path: &Path) -> Result<(), S
 }
 
 /// Render a Monte Carlo distribution histogram PNG (`mc_hist.png`) with LSL/USL spec lines, mean marker, and Cpk/Yield badge.
+#[inline(never)]
 pub fn render_mc_hist_png(title: &str, mc: &MonteCarloResult, path: &Path) -> Result<(), String> {
     let (w, h) = (1280u32, 720u32);
     let mut c = Canvas::new(w, h, BG_OUTER);

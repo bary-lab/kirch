@@ -525,6 +525,25 @@ pub struct PsrrResult {
     pub meets_spec: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct SensitivityEntry {
+    pub element: String,
+    pub param: String,
+    pub value: f64,
+    /// Exact absolute sensitivity `dV_out / d(param)` (V per unit parameter).
+    pub abs_sens: f64,
+    /// Normalized relative sensitivity `(p / V_out) * (dV_out / dp)` (% change in V_out per 1% param change).
+    pub rel_sens: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SensitivityResult {
+    pub output_net: String,
+    pub output_voltage_v: f64,
+    /// Entries sorted descending by `|rel_sens|`.
+    pub entries: Vec<SensitivityEntry>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimReport {
     pub op: Option<OpResult>,
@@ -541,6 +560,7 @@ pub struct SimReport {
     pub pdn: Vec<PdnResult>,
     pub impedances: Vec<ImpedanceResult>,
     pub psrr: Vec<PsrrResult>,
+    pub sensitivity: Vec<SensitivityResult>,
     pub assertions: Vec<AssertionOutcome>,
 }
 
@@ -921,22 +941,28 @@ pub(crate) fn compile_spice(circuit: &Circuit) -> Result<SpiceNetlist, String> {
     }
 
     // Resolve mutual inductance couplings (`couple K1 L1 L2 k=0.98`)
-    let mut ind_lookup: BTreeMap<String, (usize, usize, f64)> = BTreeMap::new();
+    let mut ind_lookup: Vec<(String, usize, usize, f64)> = Vec::new();
     let mut ind_ord = 0usize;
     for elem in &elements {
         if let SpiceElem::Inductor { name, l, branch, .. } = elem {
-            ind_lookup.insert(name.to_ascii_uppercase(), (ind_ord, *branch, *l));
+            ind_lookup.push((name.to_ascii_uppercase(), ind_ord, *branch, *l));
             ind_ord += 1;
         }
     }
     for cpl in &circuit.sim.couplings {
-        let Some(&(l1_idx, b1, l1_val)) = ind_lookup.get(&cpl.l1.to_ascii_uppercase()) else {
+        let Some(&(_, l1_idx, b1, l1_val)) = ind_lookup
+            .iter()
+            .find(|(n, _, _, _)| n.eq_ignore_ascii_case(&cpl.l1))
+        else {
             return Err(format!(
                 "coupling '{}' references unknown inductor '{}'",
                 cpl.name, cpl.l1
             ));
         };
-        let Some(&(l2_idx, b2, l2_val)) = ind_lookup.get(&cpl.l2.to_ascii_uppercase()) else {
+        let Some(&(_, l2_idx, b2, l2_val)) = ind_lookup
+            .iter()
+            .find(|(n, _, _, _)| n.eq_ignore_ascii_case(&cpl.l2))
+        else {
             return Err(format!(
                 "coupling '{}' references unknown inductor '{}'",
                 cpl.name, cpl.l2
@@ -1324,6 +1350,148 @@ pub(crate) fn solve_dc_point(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn assemble_dc_system(
+    netlist: &SpiceNetlist,
+    x: &[f64],
+    source_override: Option<(&str, f64)>,
+    source_scale: f64,
+    gmin: f64,
+    vt: f64,
+    use_pnjlim: bool,
+    iter: usize,
+    junc_prev: &mut Vec<f64>,
+) -> (Vec<f64>, Vec<f64>, bool) {
+    let dim = netlist.dim();
+    let mut a = vec![0.0_f64; dim * dim];
+    let mut b = vec![0.0_f64; dim];
+
+    for n in 1..=netlist.num_nodes {
+        a[(n - 1) * dim + (n - 1)] += gmin;
+    }
+
+    let mut j_idx = 0usize;
+    let mut noncon = false;
+    let bjt_iter = if use_pnjlim { iter } else { usize::MAX };
+    for elem in &netlist.elements {
+        match elem {
+            SpiceElem::Resistor { n1, n2, r, .. } => {
+                stamp_g(&mut a, dim, *n1, *n2, 1.0 / *r);
+            }
+            SpiceElem::Capacitor { n1, n2, .. } => {
+                stamp_g(&mut a, dim, *n1, *n2, gmin);
+            }
+            SpiceElem::Inductor { n1, n2, branch, .. } => {
+                let row = netlist.num_nodes + *branch;
+                if *n1 > 0 {
+                    a[(*n1 - 1) * dim + row] += 1.0;
+                    a[row * dim + (*n1 - 1)] += 1.0;
+                }
+                if *n2 > 0 {
+                    a[(*n2 - 1) * dim + row] -= 1.0;
+                    a[row * dim + (*n2 - 1)] -= 1.0;
+                }
+                a[row * dim + row] -= 1e-6;
+            }
+            SpiceElem::MutualInductance { .. } => {}
+            SpiceElem::TLine { n1p, n1n, n2p, n2n, .. } => {
+                stamp_g(&mut a, dim, *n1p, *n2p, 1e3);
+                if n1n != n2n {
+                    stamp_g(&mut a, dim, *n1n, *n2n, 1e3);
+                }
+            }
+            SpiceElem::Vcvs { n_op, n_on, n_cp, n_cn, gain, branch, .. } => {
+                stamp_vcvs_mna(&mut a, dim, netlist.num_nodes + *branch, *n_op, *n_on, *n_cp, *n_cn, *gain);
+            }
+            SpiceElem::Vccs { n_op, n_on, n_cp, n_cn, gm, .. } => {
+                stamp_vccs(&mut a, dim, *n_op, *n_on, *n_cp, *n_cn, *gm);
+            }
+            SpiceElem::Cccs { n_op, n_on, ctrl_branch, gain, .. } => {
+                stamp_cccs_mna(&mut a, dim, netlist.num_nodes + *ctrl_branch, *n_op, *n_on, *gain);
+            }
+            SpiceElem::Ccvs { n_op, n_on, ctrl_branch, rm, branch, .. } => {
+                stamp_ccvs_mna(&mut a, dim, netlist.num_nodes + *branch, netlist.num_nodes + *ctrl_branch, *n_op, *n_on, *rm);
+            }
+            SpiceElem::VSource { name, n_pos, n_neg, waveform, branch } => {
+                let row = netlist.num_nodes + *branch;
+                if *n_pos > 0 {
+                    a[(*n_pos - 1) * dim + row] += 1.0;
+                    a[row * dim + (*n_pos - 1)] += 1.0;
+                }
+                if *n_neg > 0 {
+                    a[(*n_neg - 1) * dim + row] -= 1.0;
+                    a[row * dim + (*n_neg - 1)] -= 1.0;
+                }
+                let v_dc = match source_override {
+                    Some((sname, val)) if sname.eq_ignore_ascii_case(name) => val,
+                    _ => waveform.dc_value(),
+                };
+                b[row] = v_dc * source_scale;
+            }
+            SpiceElem::ISource { name, n_pos, n_neg, waveform } => {
+                let i_dc = match source_override {
+                    Some((sname, val)) if sname.eq_ignore_ascii_case(name) => val,
+                    _ => waveform.dc_value(),
+                };
+                stamp_rhs(&mut b, *n_pos, *n_neg, i_dc * source_scale);
+            }
+            SpiceElem::Diode { n_a, n_k, is, n_id, vz, .. } => {
+                let vd_raw = node_v(x, *n_a) - node_v(x, *n_k);
+                let vd = if !use_pnjlim {
+                    vd_raw
+                } else {
+                    let nvt = *n_id * vt;
+                    let vcrit = nvt * (nvt / (std::f64::consts::SQRT_2 * (*is).max(1e-30))).max(1.0).ln();
+                    let v = if iter == 0 {
+                        vd_raw.clamp(-1.0, vcrit.min(1.6))
+                    } else {
+                        pnjlim(vd_raw, junc_prev[j_idx], nvt, vcrit)
+                    };
+                    if (v - vd_raw).abs() > 1e-5 {
+                        noncon = true;
+                    }
+                    if j_idx == junc_prev.len() {
+                        junc_prev.push(v);
+                    } else {
+                        junc_prev[j_idx] = v;
+                    }
+                    j_idx += 1;
+                    v
+                };
+                let (id, gd) = diode_iv_vt(vd, *is, *n_id, *vz, vt);
+                let ieq = id - gd * vd;
+                stamp_g(&mut a, dim, *n_a, *n_k, gd);
+                stamp_rhs(&mut b, *n_a, *n_k, ieq);
+            }
+            SpiceElem::Bjt { is_npn, n_c, n_b, n_e, is, bf, br, .. } => {
+                stamp_bjt_mna(
+                    &mut a, &mut b, dim, x, junc_prev, &mut j_idx, &mut noncon,
+                    bjt_iter, vt, gmin, *is_npn, *n_c, *n_b, *n_e, *is, *bf, *br,
+                );
+            }
+            SpiceElem::Mosfet { is_nmos, n_d, n_g, n_s, vth, kp, lambda, .. } => {
+                stamp_mosfet_mna(&mut a, &mut b, dim, x, gmin, *is_nmos, *n_d, *n_g, *n_s, *vth, *kp, *lambda);
+            }
+            SpiceElem::OpAmp { n_inp, n_inm, n_out, n_vcc, n_vee, n_int, aol, r_out, .. } => {
+                stamp_opamp_dc(&mut a, &mut b, dim, x, *n_inp, *n_inm, *n_out, *n_vcc, *n_vee, *n_int, *aol, *r_out);
+            }
+            SpiceElem::Ldo { n_in, n_out, n_gnd, n_en, v_ref, v_drop, iq, r_out, .. } => {
+                stamp_ldo(&mut a, &mut b, dim, x, *n_in, *n_out, *n_gnd, *n_en, *v_ref, *v_drop, *iq, *r_out);
+            }
+            SpiceElem::Timer555 { n_gnd, n_out, n_cv, n_vcc, .. } => {
+                stamp_g(&mut a, dim, *n_vcc, *n_cv, 1.0 / 5000.0);
+                stamp_g(&mut a, dim, *n_cv, *n_gnd, 1.0 / 10_000.0);
+                stamp_g(&mut a, dim, *n_out, *n_gnd, 1.0 / 1000.0);
+            }
+            SpiceElem::VSwitch { n1, n2, n_cp, n_cn, r_on, r_off, v_th, v_hyst, .. } => {
+                stamp_vswitch_mna(&mut a, &mut b, dim, x, *n1, *n2, *n_cp, *n_cn, *r_on, *r_off, *v_th, *v_hyst);
+            }
+        }
+    }
+    (a, b, noncon)
+}
+
+#[inline(never)]
 fn solve_nr_dc(
     netlist: &SpiceNetlist,
     source_override: Option<(&str, f64)>,
@@ -1340,142 +1508,16 @@ fn solve_nr_dc(
         _ => vec![0.0_f64; dim],
     };
 
-    // Track limited junction voltages across NR iterations for `pnjlim`
     let mut junc_prev: Vec<f64> = Vec::new();
     let max_iters = 120usize;
     let vt = thermal_voltage(netlist.temp_c);
 
     for iter in 0..max_iters {
-        let mut a = vec![0.0_f64; dim * dim];
-        let mut b = vec![0.0_f64; dim];
-
-        // Stamp global Gmin to GND on every voltage node for numerical stability
-        for n in 1..=netlist.num_nodes {
-            a[(n - 1) * dim + (n - 1)] += gmin;
-        }
-
-        let mut j_idx = 0usize;
-        let mut noncon = false;
-        for elem in &netlist.elements {
-            match elem {
-                SpiceElem::Resistor { n1, n2, r, .. } => {
-                    stamp_g(&mut a, dim, *n1, *n2, 1.0 / *r);
-                }
-                SpiceElem::Capacitor { n1, n2, .. } => {
-                    // Open circuit at DC (tiny leakage conductance)
-                    stamp_g(&mut a, dim, *n1, *n2, gmin);
-                }
-                SpiceElem::Inductor { n1, n2, branch, .. } => {
-                    // Short circuit at DC with tiny series resistance 1e-6 Ohm
-                    let row = netlist.num_nodes + *branch;
-                    if *n1 > 0 {
-                        a[(*n1 - 1) * dim + row] += 1.0;
-                        a[row * dim + (*n1 - 1)] += 1.0;
-                    }
-                    if *n2 > 0 {
-                        a[(*n2 - 1) * dim + row] -= 1.0;
-                        a[row * dim + (*n2 - 1)] -= 1.0;
-                    }
-                    a[row * dim + row] -= 1e-6;
-                }
-                SpiceElem::MutualInductance { .. } => {}
-                SpiceElem::TLine { n1p, n1n, n2p, n2n, .. } => {
-                    // DC steady-state: lossless wire continuity between port 1 and port 2
-                    stamp_g(&mut a, dim, *n1p, *n2p, 1e3);
-                    if n1n != n2n {
-                        stamp_g(&mut a, dim, *n1n, *n2n, 1e3);
-                    }
-                }
-                SpiceElem::Vcvs { n_op, n_on, n_cp, n_cn, gain, branch, .. } => {
-                    stamp_vcvs_mna(&mut a, dim, netlist.num_nodes + *branch, *n_op, *n_on, *n_cp, *n_cn, *gain);
-                }
-                SpiceElem::Vccs { n_op, n_on, n_cp, n_cn, gm, .. } => {
-                    stamp_vccs(&mut a, dim, *n_op, *n_on, *n_cp, *n_cn, *gm);
-                }
-                SpiceElem::Cccs { n_op, n_on, ctrl_branch, gain, .. } => {
-                    stamp_cccs_mna(&mut a, dim, netlist.num_nodes + *ctrl_branch, *n_op, *n_on, *gain);
-                }
-                SpiceElem::Ccvs { n_op, n_on, ctrl_branch, rm, branch, .. } => {
-                    stamp_ccvs_mna(&mut a, dim, netlist.num_nodes + *branch, netlist.num_nodes + *ctrl_branch, *n_op, *n_on, *rm);
-                }
-                SpiceElem::VSource { name, n_pos, n_neg, waveform, branch } => {
-                    let row = netlist.num_nodes + *branch;
-                    if *n_pos > 0 {
-                        a[(*n_pos - 1) * dim + row] += 1.0;
-                        a[row * dim + (*n_pos - 1)] += 1.0;
-                    }
-                    if *n_neg > 0 {
-                        a[(*n_neg - 1) * dim + row] -= 1.0;
-                        a[row * dim + (*n_neg - 1)] -= 1.0;
-                    }
-                    let v_dc = match source_override {
-                        Some((sname, val)) if sname.eq_ignore_ascii_case(name) => val,
-                        _ => waveform.dc_value(),
-                    };
-                    b[row] = v_dc * source_scale;
-                }
-                SpiceElem::ISource { name, n_pos, n_neg, waveform } => {
-                    let i_dc = match source_override {
-                        Some((sname, val)) if sname.eq_ignore_ascii_case(name) => val,
-                        _ => waveform.dc_value(),
-                    };
-                    stamp_rhs(&mut b, *n_pos, *n_neg, i_dc * source_scale);
-                }
-                SpiceElem::Diode { n_a, n_k, is, n_id, vz, .. } => {
-                    let vd_raw = node_v(&x, *n_a) - node_v(&x, *n_k);
-                    let nvt = *n_id * vt;
-                    let vcrit = nvt * (nvt / (std::f64::consts::SQRT_2 * (*is).max(1e-30))).max(1.0).ln();
-                    let vd = if iter == 0 {
-                        vd_raw.clamp(-1.0, vcrit.min(1.6))
-                    } else {
-                        pnjlim(vd_raw, junc_prev[j_idx], nvt, vcrit)
-                    };
-                    if (vd - vd_raw).abs() > 1e-5 {
-                        noncon = true;
-                    }
-                    if j_idx == junc_prev.len() {
-                        junc_prev.push(vd);
-                    } else {
-                        junc_prev[j_idx] = vd;
-                    }
-                    j_idx += 1;
-
-                    let (id, gd) = diode_iv_vt(vd, *is, *n_id, *vz, vt);
-                    let ieq = id - gd * vd;
-                    stamp_g(&mut a, dim, *n_a, *n_k, gd);
-                    stamp_rhs(&mut b, *n_a, *n_k, ieq);
-                }
-                SpiceElem::Bjt { is_npn, n_c, n_b, n_e, is, bf, br, .. } => {
-                    stamp_bjt_mna(
-                        &mut a, &mut b, dim, &x, &mut junc_prev, &mut j_idx, &mut noncon,
-                        iter, vt, gmin, *is_npn, *n_c, *n_b, *n_e, *is, *bf, *br,
-                    );
-                }
-                SpiceElem::Mosfet { is_nmos, n_d, n_g, n_s, vth, kp, lambda, .. } => {
-                    stamp_mosfet_mna(&mut a, &mut b, dim, &x, gmin, *is_nmos, *n_d, *n_g, *n_s, *vth, *kp, *lambda);
-                }
-                SpiceElem::OpAmp { n_inp, n_inm, n_out, n_vcc, n_vee, n_int, aol, r_out, .. } => {
-                    stamp_opamp_dc(&mut a, &mut b, dim, &x, *n_inp, *n_inm, *n_out, *n_vcc, *n_vee, *n_int, *aol, *r_out);
-                }
-                SpiceElem::Ldo { n_in, n_out, n_gnd, n_en, v_ref, v_drop, iq, r_out, .. } => {
-                    stamp_ldo(&mut a, &mut b, dim, &x, *n_in, *n_out, *n_gnd, *n_en, *v_ref, *v_drop, *iq, *r_out);
-                }
-                SpiceElem::Timer555 { n_gnd, n_out, n_cv, n_vcc, .. } => {
-                    // Internal 3x5k resistive divider for DC bias (CV sits at 2/3 VCC)
-                    stamp_g(&mut a, dim, *n_vcc, *n_cv, 1.0 / 5000.0);
-                    stamp_g(&mut a, dim, *n_cv, *n_gnd, 1.0 / 10_000.0);
-                    // Weak pull-down on OUT in DC OP
-                    stamp_g(&mut a, dim, *n_out, *n_gnd, 1.0 / 1000.0);
-                }
-                SpiceElem::VSwitch { n1, n2, n_cp, n_cn, r_on, r_off, v_th, v_hyst, .. } => {
-                    stamp_vswitch_mna(&mut a, &mut b, dim, &x, *n1, *n2, *n_cp, *n_cn, *r_on, *r_off, *v_th, *v_hyst);
-                }
-            }
-        }
-
+        let (a, b, noncon) = assemble_dc_system(
+            netlist, &x, source_override, source_scale, gmin, vt, true, iter, &mut junc_prev,
+        );
         let x_next = solve_linear_real(dim, &a, &b)?;
 
-        // Check Newton-Raphson convergence (abstol + reltol)
         let mut max_err = 0.0_f64;
         for i in 0..dim {
             let tol = if i < netlist.num_nodes {
@@ -1493,6 +1535,136 @@ fn solve_nr_dc(
     }
 
     Err(format!("DC Newton-Raphson failed to converge after {max_iters} iterations"))
+}
+
+/// Adjoint-matrix DC sensitivity analysis (`J^T z = e_out`): computes exact `dV_out/dp` and
+/// normalized relative sensitivity `(p/V_out)*(dV_out/dp)` for all circuit parameters in 1 solve.
+#[inline(never)]
+fn run_dc_sensitivity(
+    netlist: &SpiceNetlist,
+    x_op: &[f64],
+    output_net: &str,
+) -> Result<SensitivityResult, String> {
+    let dim = netlist.dim();
+    let out_node = netlist
+        .node_id(output_net)
+        .ok_or_else(|| format!("sens analysis references unknown net '{output_net}'"))?;
+    if out_node == 0 {
+        return Ok(SensitivityResult {
+            output_net: output_net.to_string(),
+            output_voltage_v: 0.0,
+            entries: Vec::new(),
+        });
+    }
+    let v_out = node_v(x_op, out_node);
+    let vt = thermal_voltage(netlist.temp_c);
+    let mut dummy_junc = Vec::new();
+    let (jac, _, _) = assemble_dc_system(
+        netlist, x_op, None, 1.0, GMIN_DEFAULT, vt, false, usize::MAX, &mut dummy_junc,
+    );
+
+    // Transpose J -> J^T and solve J^T z = e_out
+    let mut jac_t = vec![0.0_f64; dim * dim];
+    for r in 0..dim {
+        for c in 0..dim {
+            jac_t[r * dim + c] = jac[c * dim + r];
+        }
+    }
+    let mut rhs = vec![0.0_f64; dim];
+    rhs[out_node - 1] = 1.0;
+    let z = solve_linear_real(dim, &jac_t, &rhs)?;
+
+    let zv = |n: usize| -> f64 { if n == 0 { 0.0 } else { z[n - 1] } };
+    let rel_of = |val: f64, abs_s: f64| -> f64 {
+        if v_out.abs() > 1e-12 {
+            (val / v_out) * abs_s
+        } else {
+            0.0
+        }
+    };
+
+    let mut entries = Vec::new();
+    for elem in &netlist.elements {
+        match elem {
+            SpiceElem::Resistor { name, n1, n2, r, .. } => {
+                let dv = node_v(x_op, *n1) - node_v(x_op, *n2);
+                let dz = zv(*n1) - zv(*n2);
+                let abs_s = dz * dv / (*r * *r);
+                entries.push(SensitivityEntry {
+                    element: name.clone(),
+                    param: "R".to_string(),
+                    value: *r,
+                    abs_sens: abs_s,
+                    rel_sens: rel_of(*r, abs_s),
+                });
+            }
+            SpiceElem::VSource { name, waveform, branch, .. } => {
+                let v_dc = waveform.dc_value();
+                let abs_s = z[netlist.num_nodes + *branch];
+                entries.push(SensitivityEntry {
+                    element: name.clone(),
+                    param: "DC".to_string(),
+                    value: v_dc,
+                    abs_sens: abs_s,
+                    rel_sens: rel_of(v_dc, abs_s),
+                });
+            }
+            SpiceElem::ISource { name, n_pos, n_neg, waveform } => {
+                let i_dc = waveform.dc_value();
+                let abs_s = zv(*n_neg) - zv(*n_pos);
+                entries.push(SensitivityEntry {
+                    element: name.clone(),
+                    param: "DC".to_string(),
+                    value: i_dc,
+                    abs_sens: abs_s,
+                    rel_sens: rel_of(i_dc, abs_s),
+                });
+            }
+            SpiceElem::Vcvs { name, n_cp, n_cn, gain, branch, .. } => {
+                let v_ctrl = node_v(x_op, *n_cp) - node_v(x_op, *n_cn);
+                let abs_s = z[netlist.num_nodes + *branch] * v_ctrl;
+                entries.push(SensitivityEntry {
+                    element: name.clone(),
+                    param: "gain".to_string(),
+                    value: *gain,
+                    abs_sens: abs_s,
+                    rel_sens: rel_of(*gain, abs_s),
+                });
+            }
+            SpiceElem::Vccs { name, n_op, n_on, n_cp, n_cn, gm } => {
+                let v_ctrl = node_v(x_op, *n_cp) - node_v(x_op, *n_cn);
+                let abs_s = -(zv(*n_op) - zv(*n_on)) * v_ctrl;
+                entries.push(SensitivityEntry {
+                    element: name.clone(),
+                    param: "gm".to_string(),
+                    value: *gm,
+                    abs_sens: abs_s,
+                    rel_sens: rel_of(*gm, abs_s),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    crate::math::compact_sort_by(&mut entries, |a, b| {
+        b.rel_sens
+            .abs()
+            .partial_cmp(&a.rel_sens.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.abs_sens
+                    .abs()
+                    .partial_cmp(&a.abs_sens.abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.element.cmp(&b.element))
+    });
+
+    Ok(SensitivityResult {
+        output_net: output_net.to_string(),
+        output_voltage_v: v_out,
+        entries,
+    })
 }
 
 #[inline(never)]
@@ -1532,15 +1704,20 @@ pub(crate) fn stamp_bjt_mna(
     let sign = if is_npn { 1.0 } else { -1.0 };
     let vbe_raw = sign * (node_v(x, n_b) - node_v(x, n_e));
     let vbc_raw = sign * (node_v(x, n_b) - node_v(x, n_c));
-    let vcrit = vt * (vt / (std::f64::consts::SQRT_2 * is.max(1e-30))).max(1.0).ln();
-    let vbe = if iter == 0 { vbe_raw.clamp(-1.0, 0.6) } else { pnjlim(vbe_raw, junc_prev[*j_idx], vt, vcrit) };
-    if (vbe - vbe_raw).abs() > 1e-5 { *noncon = true; }
-    if *j_idx == junc_prev.len() { junc_prev.push(vbe); } else { junc_prev[*j_idx] = vbe; }
-    *j_idx += 1;
-    let vbc = if iter == 0 { vbc_raw.clamp(-1.0, 0.5) } else { pnjlim(vbc_raw, junc_prev[*j_idx], vt, vcrit) };
-    if (vbc - vbc_raw).abs() > 1e-5 { *noncon = true; }
-    if *j_idx == junc_prev.len() { junc_prev.push(vbc); } else { junc_prev[*j_idx] = vbc; }
-    *j_idx += 1;
+    let (vbe, vbc) = if iter == usize::MAX {
+        (vbe_raw, vbc_raw)
+    } else {
+        let vcrit = vt * (vt / (std::f64::consts::SQRT_2 * is.max(1e-30))).max(1.0).ln();
+        let vbe = if iter == 0 { vbe_raw.clamp(-1.0, 0.6) } else { pnjlim(vbe_raw, junc_prev[*j_idx], vt, vcrit) };
+        if (vbe - vbe_raw).abs() > 1e-5 { *noncon = true; }
+        if *j_idx == junc_prev.len() { junc_prev.push(vbe); } else { junc_prev[*j_idx] = vbe; }
+        *j_idx += 1;
+        let vbc = if iter == 0 { vbc_raw.clamp(-1.0, 0.5) } else { pnjlim(vbc_raw, junc_prev[*j_idx], vt, vcrit) };
+        if (vbc - vbc_raw).abs() > 1e-5 { *noncon = true; }
+        if *j_idx == junc_prev.len() { junc_prev.push(vbc); } else { junc_prev[*j_idx] = vbc; }
+        *j_idx += 1;
+        (vbe, vbc)
+    };
     let ef = (vbe / vt).clamp(-80.0, 40.0).exp();
     let er = (vbc / vt).clamp(-80.0, 40.0).exp();
     let ifwd = is * (ef - 1.0);
@@ -2275,6 +2452,10 @@ pub fn run_all_simulations(circuit: &Circuit) -> Result<SimReport, String> {
                     &netlist, &x_op, supply_net, output_net, *min_db, *f_start, *f_stop, *points,
                 )?;
                 report.psrr.push(p);
+            }
+            AnalysisSpec::Sensitivity { output_net } => {
+                let s = run_dc_sensitivity(&netlist, &x_op, output_net)?;
+                report.sensitivity.push(s);
             }
         }
     }

@@ -2,8 +2,6 @@
 //! IPC-2141 / Hammerstad-Jensen microstrip & stripline characteristic impedance (`Z0`, `Zdiff`),
 //! trace-width synthesis, propagation delay, and differential pair intra-pair skew auditing.
 
-use std::collections::BTreeMap;
-
 use crate::circuit::{BoardSpec, Circuit, NetClass};
 use crate::pcb::{CopperLayer, PcbBoard};
 
@@ -435,7 +433,8 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
     }
 
     let mut net_reports = Vec::new();
-    let mut diff_groups: BTreeMap<String, Vec<(usize, f64, f64)>> = BTreeMap::new();
+    type DiffGroup = (String, Vec<(usize, f64, f64)>);
+    let mut diff_groups: Vec<DiffGroup> = Vec::new();
 
     for (ni, net) in circuit.nets.iter().enumerate() {
         let is_diff = matches!(net.class, NetClass::DiffPair { .. });
@@ -471,10 +470,11 @@ pub fn analyze_signal_integrity(circuit: &Circuit, board: &PcbBoard) -> SignalIn
                     routed_length_mm: len,
                     prop_delay_ps: len * res.delay_ps_per_mm,
                 });
-                diff_groups
-                    .entry(pair.clone())
-                    .or_default()
-                    .push((ni, res.z_diff_ohm, res.delay_ps_per_mm));
+                if let Some((_, list)) = diff_groups.iter_mut().find(|(k, _)| k == pair) {
+                    list.push((ni, res.z_diff_ohm, res.delay_ps_per_mm));
+                } else {
+                    diff_groups.push((pair.clone(), vec![(ni, res.z_diff_ohm, res.delay_ps_per_mm)]));
+                }
             }
             _ => {
                 let res = if mostly_inner {
@@ -640,7 +640,7 @@ fn analyze_parallel_crosstalk(
 ) -> Vec<CrosstalkPairReport> {
     // Accumulate (total_parallel_mm, min_center_spacing_mm, max_width_mm) per (net_lo, net_hi, layer)
     type PairKey = (usize, usize, u8);
-    let mut acc: BTreeMap<PairKey, (f64, f64, f64)> = BTreeMap::new();
+    let mut acc: Vec<(PairKey, (f64, f64, f64))> = Vec::new();
 
     let layer_id = |l: CopperLayer| -> u8 {
         match l {
@@ -715,10 +715,13 @@ fn analyze_parallel_crosstalk(
                 (b.net_idx, a.net_idx)
             };
             let key = (n_lo, n_hi, layer_id(a.layer));
-            let entry = acc.entry(key).or_insert((0.0, f64::INFINITY, 0.0));
-            entry.0 += ov;
-            entry.1 = entry.1.min(spacing);
-            entry.2 = entry.2.max(w_max);
+            if let Some((_, entry)) = acc.iter_mut().find(|(k, _)| *k == key) {
+                entry.0 += ov;
+                entry.1 = entry.1.min(spacing);
+                entry.2 = entry.2.max(w_max);
+            } else {
+                acc.push((key, (ov, spacing, w_max)));
+            }
         }
     }
 
@@ -750,7 +753,7 @@ fn analyze_parallel_crosstalk(
             violates_3w,
         });
     }
-    out.sort_by(|a, b| {
+    crate::math::compact_sort_by(&mut out, |a, b| {
         b.crosstalk_pct
             .partial_cmp(&a.crosstalk_pct)
             .unwrap_or(std::cmp::Ordering::Equal)

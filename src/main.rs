@@ -217,6 +217,24 @@ fn print_sim_summary(rep: &kirch::spice::SimReport) {
             if pdn.exceeds_target { "OVER" } else { "PASS" }
         );
     }
+    for s in &rep.sensitivity {
+        println!(
+            "SPICE DC Sensitivity ({}, V={:+.4}V, {} params):",
+            s.output_net,
+            s.output_voltage_v,
+            s.entries.len()
+        );
+        for e in s.entries.iter().take(6) {
+            println!(
+                "  {}.{:<4} ({:<8}) | dV/dp={:+.4e} | rel={:+.4} %/%",
+                e.element,
+                e.param,
+                format_eng(e.value, ""),
+                e.abs_sens,
+                e.rel_sens
+            );
+        }
+    }
     for a in &rep.assertions {
         println!(
             "Assert [{}]: {} (actual={:.4})",
@@ -227,6 +245,15 @@ fn print_sim_summary(rep: &kirch::spice::SimReport) {
     }
 }
 
+#[inline(never)]
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value after {flag}"))
+}
+
+#[inline(never)]
 fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String> {
     let mut file: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
@@ -239,17 +266,9 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "-o" | "--out" | "--out-dir" => {
-                i += 1;
-                if i >= args.len() {
-                    return Err("missing value after -o".to_string());
-                }
-                out_dir = Some(PathBuf::from(&args[i]));
-            }
+            "-o" | "--out" | "--out-dir" => out_dir = Some(PathBuf::from(next_arg(args, &mut i, "-o")?)),
             "--stitch-gnd" => {
-                i += 1;
-                let s = args.get(i).ok_or_else(|| "missing pitch after --stitch-gnd".to_string())?;
-                let v = parse_eng_value(s)?;
+                let v = parse_eng_value(next_arg(args, &mut i, "--stitch-gnd")?)?;
                 if !(1.0..=50.0).contains(&v) {
                     return Err(format!("--stitch-gnd {v}mm out of range (1.0..50.0mm)"));
                 }
@@ -260,9 +279,7 @@ fn parse_opts(args: &[String], default_autofix: bool) -> Result<CliOpts, String>
             "--html" => html = true,
             "--fab-zip" => fab_zip = true,
             "--json" => json = true,
-            other if !other.starts_with('-') => {
-                file = Some(PathBuf::from(other));
-            }
+            other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
             other => return Err(format!("unknown flag '{other}'")),
         }
         i += 1;
@@ -395,33 +412,17 @@ fn run() -> Result<(), String> {
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
-                    "-o" | "--out" | "--out-dir" => {
-                        i += 1;
-                        if i >= args.len() {
-                            return Err("missing value after -o".to_string());
-                        }
-                        out_dir = Some(PathBuf::from(&args[i]));
-                    }
+                    "-o" | "--out" | "--out-dir" => out_dir = Some(PathBuf::from(next_arg(&args, &mut i, "-o")?)),
                     "--cols" => {
-                        i += 1;
-                        let s = args.get(i).ok_or_else(|| "missing value after --cols".to_string())?;
+                        let s = next_arg(&args, &mut i, "--cols")?;
                         cfg.cols = s.parse().map_err(|_| format!("invalid --cols '{s}'"))?;
                     }
                     "--rows" => {
-                        i += 1;
-                        let s = args.get(i).ok_or_else(|| "missing value after --rows".to_string())?;
+                        let s = next_arg(&args, &mut i, "--rows")?;
                         cfg.rows = s.parse().map_err(|_| format!("invalid --rows '{s}'"))?;
                     }
-                    "--rail" => {
-                        i += 1;
-                        let s = args.get(i).ok_or_else(|| "missing value after --rail".to_string())?;
-                        cfg.rail_mm = parse_eng_value(s)?;
-                    }
-                    "--gap" => {
-                        i += 1;
-                        let s = args.get(i).ok_or_else(|| "missing value after --gap".to_string())?;
-                        cfg.gap_mm = parse_eng_value(s)?;
-                    }
+                    "--rail" => cfg.rail_mm = parse_eng_value(next_arg(&args, &mut i, "--rail")?)?,
+                    "--gap" => cfg.gap_mm = parse_eng_value(next_arg(&args, &mut i, "--gap")?)?,
                     "--vscore" => cfg.vscore = true,
                     "--no-vscore" => cfg.vscore = false,
                     "--fab-zip" => fab_zip = true,
@@ -492,8 +493,7 @@ fn run() -> Result<(), String> {
             while i < args.len() {
                 match args[i].as_str() {
                     "--qty" | "-q" => {
-                        i += 1;
-                        let s = args.get(i).ok_or_else(|| "missing value after --qty".to_string())?;
+                        let s = next_arg(&args, &mut i, "--qty")?;
                         qty = s.parse::<usize>().map_err(|_| format!("invalid --qty '{s}'"))?.max(1);
                     }
                     "--json" => json = true,
@@ -617,13 +617,7 @@ fn run() -> Result<(), String> {
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
-                    "-o" | "--out" => {
-                        i += 1;
-                        if i >= args.len() {
-                            return Err("missing path after -o".to_string());
-                        }
-                        out_file = Some(PathBuf::from(&args[i]));
-                    }
+                    "-o" | "--out" => out_file = Some(PathBuf::from(next_arg(&args, &mut i, "-o")?)),
                     "--json" => json = true,
                     other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
                     other => return Err(format!("unknown flag '{other}'")),
@@ -754,9 +748,9 @@ fn run() -> Result<(), String> {
             if opts.json {
                 println!("{}", outcome_to_json(&out).to_pretty_string());
             } else {
-                println!("=== kirch build: {} ===", out.circuit.board.name);
                 println!(
-                    "Board: {:.1}x{:.1}mm | {}L | {} parts | {} nets",
+                    "=== kirch build: {} ===\nBoard: {:.1}x{:.1}mm | {}L | {} parts | {} nets",
+                    out.circuit.board.name,
                     out.board.width_mm,
                     out.board.height_mm,
                     out.board.layers,
@@ -764,17 +758,14 @@ fn run() -> Result<(), String> {
                     out.circuit.nets.len()
                 );
                 print_sim_summary(&out.sim);
+                let st = &out.eval.si.stackup;
                 println!(
-                    "PCB Route: {:.1}% routed | {:.1}mm total trace | {} vias | {} teardrops | {} airwires",
+                    "PCB Route: {:.1}% routed | {:.1}mm total trace | {} vias | {} teardrops | {} airwires\nStackup SI: {}L {:.1}mm εr={:.1} {:.1}oz | Z0(ms)={:.1}Ω | Zdiff={:.1}Ω | w50={:.3}mm",
                     out.board.routing_completion_pct(&out.circuit),
                     out.board.total_trace_length_mm(),
                     out.board.vias.len(),
                     out.board.teardrops.len(),
-                    out.board.airwires.len()
-                );
-                let st = &out.eval.si.stackup;
-                println!(
-                    "Stackup SI: {}L {:.1}mm εr={:.1} {:.1}oz | Z0(ms)={:.1}Ω | Zdiff={:.1}Ω | w50={:.3}mm",
+                    out.board.airwires.len(),
                     st.layers,
                     st.thickness_mm,
                     st.substrate_er,
@@ -805,15 +796,15 @@ fn run() -> Result<(), String> {
                         .chain(out.eval.si_diags.iter()),
                 );
                 println!(
-                    "Timings: compile={:.1}ms  sim={:.1}ms  layout/route={:.1}ms  render={:.1}ms  export={:.1}ms  total={:.1}ms",
+                    "Timings: compile={:.1}ms  sim={:.1}ms  layout/route={:.1}ms  render={:.1}ms  export={:.1}ms  total={:.1}ms\nOutput directory: {}",
                     out.timings.compile_ms,
                     out.timings.sim_ms,
                     out.timings.layout_route_ms,
                     out.timings.render_ms,
                     out.timings.export_ms,
-                    out.timings.total_ms
+                    out.timings.total_ms,
+                    opts.out_dir.display()
                 );
-                println!("Output directory: {}", opts.out_dir.display());
             }
             if out.eval.drc_errors() > 0 || out.sim.assertions.iter().any(|a| !a.passed) {
                 return Err("build completed with DRC or assertion failures".to_string());

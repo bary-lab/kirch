@@ -517,6 +517,10 @@ pub enum AnalysisSpec {
         f_stop: f64,
         points: usize,
     },
+    /// Adjoint-matrix DC sensitivity analysis (`.SENS V(OUT)`).
+    Sensitivity {
+        output_net: String,
+    },
 }
 
 #[derive(Debug, Clone)]

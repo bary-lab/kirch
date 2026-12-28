@@ -448,3 +448,16 @@
   - `export_3d.rs` 新增顶/底双面白色 `Polarity_Marks` 几何（IC Pin-1 圆点与二极管/LED 阴极条带），与 `assembly_top/bot.svg` 100% 几何一致。
   - 共享 DC/Transient 公共 MNA 印记（`-85` 行）、统一三端仿真图表渲染与 `eval_summary_json`、压缩 `library.rs` 3 组 16-pin MCU 静态表（释放 `-2.2 KB` `__DATA_CONST`）及 `dsl.rs` 零分配 `eat_kw`（`-132` 行），全量新增能力同时将 `release-lite` 稳守在 `994.9 KB <= 998 KB`。
 - **验证状态**：**104/104** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **1,018,816 B (994.9 KB <= 998 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。
+
+---
+
+### `v2.5.20` — 深度 Mach-O 无损减重（`-65.2 KB` → `929.8 KB`）+ SPICE 伴随矩阵直流灵敏度分析 (`sens` / `.SENS`)
+- **专项 `release-lite` 无损减重手术 (`src/math.rs`, `src/dsl.rs`, `src/json.rs`, `src/export.rs`, `src/plot.rs`, `src/main.rs`, `src/si.rs`, `src/check.rs`, `src/dfm.rs`, `src/spice.rs`, `src/panel.rs`, `src/kicad_sch.rs`, `src/diff.rs`, `src/schematic.rs`, `src/router.rs`)**：
+  - 在 `src/math.rs` 新增零堆分配、零 `unwrap`、零 `unsafe` 的紧凑 Knuth 希尔排序 `compact_sort_by` / `compact_sort`，替换 `src/` 全部 10 处 `.sort*()`，彻底清除 `kirch` 全部 `core::slice::sort` 泛型单态化膨胀。
+  - 将全库 15+ 处小集合一次性 `BTreeMap`/`BTreeSet` 与全部 `HashMap`/`HashSet` 替换为紧凑 `Vec` / 直接索引数组，将 `hashbrown`/`SipHash`/`RandomState` 从二进制彻底剥离；同时合并 `dsl.rs` 重复 `tline` 解析、移除 `TokKind` `Debug` 格式化、提炼 `main.rs` `next_arg` 与 `#[inline(never)]` 边界。
+  - 在完整新增 `.SENS` 伴随灵敏度引擎的前提下，将 `release-lite` 从 `1,018,816 B (994.9 KB)` 强势压降至 **`952,096 B (929.8 KB)`**（净减 **`-66,720 B` / `-65.2 KB`**，跌破 `930 KB` 冲刺目标，重新腾出 **`68 KB`** `< 998 KB` 充裕余量！）。
+- **SPICE 伴随矩阵直流灵敏度分析 (`sens output(VOUT)` / `.SENS V(OUT)`, `src/circuit.rs`, `src/dsl.rs`, `src/spice.rs`, `src/export.rs`, `src/pipeline.rs`, `src/wasm_api.rs`, `src/main.rs`)**：
+  - 从 `solve_nr_dc` 抽取无重复 `assemble_dc_system`，在收敛工作点 $\mathbf{x}^*$ 处构造无 `pnjlim` 限幅的精确雅可比 $\mathbf{J}$，单次求解转置伴随线性系统 $\mathbf{J}^T \mathbf{z} = \mathbf{e}_{\text{out}}$，以与器件数无关的 $O(1)$ 次求解同时输出全部电阻、独立电压/电流源及 `vcvs`/`vccs` 的精确绝对灵敏度 $\frac{\partial V_{\text{out}}}{\partial p_i}$ 与归一化相对灵敏度 $S_{p_i}^{V_{\text{out}}}$（`% / 1%`）。
+  - 按 $|S_{\text{rel}}|$ 降序输出至 `simulation.sensitivity` JSON、CLI 汇总、`wasm_api` 及标准 SPICE3 `.cir` `.SENS V(<node>)` 卡片。
+  - **黄金解析验证**：电阻分压器（$R_1=3\text{k}, R_2=1\text{k}, V_{\text{in}}=10\text{V}$）精确命中 $S_{V_{\text{in}}}=+1.0000$、$S_{R_1}=-0.7500$、$S_{R_2}=+0.7500$（误差 `< 0.01%`）；非线性 1N4148 二极管并联电阻电路与 `vcvs` 闭环反馈放大器（含 `E1.gain`）全部参数伴随灵敏度与中心有限差分相对误差均 `< 0.1%`。
+- **验证状态**：**106/106** 全部测试通过 + 严格 Clippy + `wasm32-unknown-unknown` 全绿；`release-lite` 体积 **952,096 B (929.8 KB < 930 KB)**；0 外部依赖，`#![forbid(unsafe_code)]`，0 生产 `.unwrap()/.expect()`。

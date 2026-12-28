@@ -653,6 +653,36 @@ pub fn fft_radix2(buf: &mut [Complex64]) {
     }
 }
 
+/// Compact, zero-allocation Shell sort avoiding `core::slice::sort` monomorphization bloat.
+pub fn compact_sort_by<T, F>(slice: &mut [T], mut cmp: F)
+where
+    F: FnMut(&T, &T) -> std::cmp::Ordering,
+{
+    let n = slice.len();
+    if n < 2 {
+        return;
+    }
+    let mut gap = 1usize;
+    while gap < n / 3 {
+        gap = gap * 3 + 1;
+    }
+    while gap > 0 {
+        for i in gap..n {
+            let mut j = i;
+            while j >= gap && cmp(&slice[j - gap], &slice[j]) == std::cmp::Ordering::Greater {
+                slice.swap(j - gap, j);
+                j -= gap;
+            }
+        }
+        gap /= 3;
+    }
+}
+
+/// Compact, zero-allocation ascending sort for `Ord` elements.
+pub fn compact_sort<T: Ord>(slice: &mut [T]) {
+    compact_sort_by(slice, Ord::cmp);
+}
+
 impl fmt::Display for Point {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "({:.3}mm, {:.3}mm)", self.x, self.y)

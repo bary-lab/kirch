@@ -638,7 +638,9 @@ pub(crate) fn run_noise_analysis(
     } else {
         Vec::new()
     };
-    top_contributors.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    crate::math::compact_sort_by(&mut top_contributors, |a, b| {
+        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+    });
     top_contributors.truncate(6);
 
     Ok(NoiseResult {
@@ -997,7 +999,9 @@ pub(crate) fn run_pdn_analysis(
             }
         }
     }
-    anti_resonances.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    crate::math::compact_sort_by(&mut anti_resonances, |a, b| {
+        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     let z_tgt = z_target_ohm.max(1e-4);
     let exceeds_target = z_max_ohm > z_tgt;

@@ -13,6 +13,7 @@ pub enum Json {
 }
 
 impl Json {
+    #[inline(never)]
     pub fn obj(entries: Vec<(&str, Json)>) -> Self {
         Self::Object(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
     }
@@ -21,6 +22,7 @@ impl Json {
         Self::Str(s.into())
     }
 
+    #[inline(never)]
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -49,18 +51,21 @@ impl Json {
         }
     }
 
+    #[inline(never)]
     pub fn to_compact_string(&self) -> String {
         let mut out = String::new();
         self.write_fmt_buf(&mut out, None, 0);
         out
     }
 
+    #[inline(never)]
     pub fn to_pretty_string(&self) -> String {
         let mut out = String::new();
         self.write_fmt_buf(&mut out, Some(2), 0);
         out
     }
 
+    #[inline(never)]
     fn write_fmt_buf(&self, out: &mut String, indent: Option<usize>, depth: usize) {
         match self {
             Json::Null => out.push_str("null"),

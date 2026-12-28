@@ -3763,3 +3763,150 @@ fn test_v2519_3d_glb_polarity_marks_pin1_and_diode_cathode() {
     }
     assert!(has_pos_y && has_neg_y, "expected top (+Y) and bottom (-Y) 3D polarity vertices");
 }
+
+#[test]
+fn test_v2520_dc_sensitivity_divider_exact_and_cir() {
+    // Voltage divider: Vout = Vin * R2 / (R1 + R2), R1=3k, R2=1k, Vin=10V => Vout = 2.5V
+    // Exact relative sensitivities: S_Vin = +1.0000, S_R1 = -0.7500, S_R2 = +0.7500
+    let dsl = r#"
+        board "Divider Sensitivity" { size: 40mm x 26mm; layers: 2 }
+        parts {
+            R1: res_0603 = 3k
+            R2: res_0603 = 1k
+        }
+        nets {
+            VIN  { R1.1 }
+            VOUT { R1.2, R2.1 }
+            GND  { R2.2 }
+        }
+        sim {
+            supply VIN = dc(10V)
+            op
+            sens output(VOUT)
+        }
+    "#;
+    let c = parse_kirch(dsl).expect("parse divider sens");
+    let sim = run_all_simulations(&c).expect("sim divider sens");
+    assert_eq!(sim.sensitivity.len(), 1);
+    let sr = &sim.sensitivity[0];
+    assert_eq!(sr.output_net, "VOUT");
+    assert!((sr.output_voltage_v - 2.5).abs() < 1e-6);
+
+    // Must be sorted descending by |rel_sens|: V_VIN (1.0) first, then R1/R2 (0.75)
+    assert_eq!(sr.entries[0].element, "V_VIN");
+    assert!((sr.entries[0].rel_sens - 1.0).abs() < 1e-4, "S_Vin={}", sr.entries[0].rel_sens);
+    assert!((sr.entries[0].abs_sens - 0.25).abs() < 1e-6);
+
+    let find = |name: &str| sr.entries.iter().find(|e| e.element == name).expect("entry");
+    let r1 = find("R1");
+    let r2 = find("R2");
+    assert!(((r1.rel_sens - (-0.75)) / 0.75).abs() < 1e-4, "S_R1={}", r1.rel_sens);
+    assert!(((r2.rel_sens - 0.75) / 0.75).abs() < 1e-4, "S_R2={}", r2.rel_sens);
+    // Exact abs_sens: dV/dR1 = -10*1000 / 4000^2 = -6.25e-4 V/Ohm; dV/dR2 = +10*3000 / 4000^2 = +1.875e-3 V/Ohm
+    assert!(((r1.abs_sens - (-6.25e-4)) / 6.25e-4).abs() < 1e-4);
+    assert!(((r2.abs_sens - 1.875e-3) / 1.875e-3).abs() < 1e-4);
+
+    // SPICE3 .cir export includes `.SENS V(VOUT)`
+    let cir = export_spice_cir(dsl).expect("export sens cir");
+    assert!(cir.contains(".SENS V(VOUT)"), "missing .SENS card:\n{cir}");
+
+    // WASM JSON API exposes `simulation.sensitivity`
+    let j_str = compile_and_simulate_json(dsl).expect("wasm sens json");
+    assert!(j_str.contains("\"sensitivity\"") && j_str.contains("\"rel_sens\""));
+}
+
+#[test]
+fn test_v2520_dc_sensitivity_nonlinear_diode_and_vcvs_vs_finite_diff() {
+    // 1. Nonlinear Silicon Diode + Parallel Resistor network vs central finite difference (< 0.1% err)
+    let make_diode_dsl = |vin: f64, r1: f64, r2: f64| {
+        format!(
+            r#"
+            board "Nonlinear Diode Sens" {{ size: 40mm x 26mm; layers: 2 }}
+            parts {{
+                R1: res_0603 = {r1:.6}
+                R2: res_0603 = {r2:.6}
+                D1: diode_sod123 = 1N4148 (is=2.52e-9, n=1.75)
+            }}
+            nets {{
+                VIN  {{ R1.1 }}
+                VOUT {{ R1.2, R2.1, D1.A }}
+                GND  {{ R2.2, D1.K }}
+            }}
+            sim {{
+                supply VIN = dc({vin:.6})
+                op
+                sens output(VOUT)
+            }}
+        "#
+        )
+    };
+    let (vin0, r1_0, r2_0) = (5.0, 1000.0, 2000.0);
+    let c_d = parse_kirch(&make_diode_dsl(vin0, r1_0, r2_0)).expect("parse diode sens");
+    let sim_d = run_all_simulations(&c_d).expect("sim diode sens");
+    let sr_d = &sim_d.sensitivity[0];
+
+    let eval_diode_vout = |vin: f64, r1: f64, r2: f64| -> f64 {
+        let c = parse_kirch(&make_diode_dsl(vin, r1, r2)).expect("parse fd");
+        run_all_simulations(&c).expect("sim fd").op.expect("op").node_voltages["VOUT"]
+    };
+    let delta = 1e-4;
+    let fd_vin = (eval_diode_vout(vin0 * (1.0 + delta), r1_0, r2_0)
+        - eval_diode_vout(vin0 * (1.0 - delta), r1_0, r2_0))
+        / (2.0 * vin0 * delta);
+    let fd_r1 = (eval_diode_vout(vin0, r1_0 * (1.0 + delta), r2_0)
+        - eval_diode_vout(vin0, r1_0 * (1.0 - delta), r2_0))
+        / (2.0 * r1_0 * delta);
+    let fd_r2 = (eval_diode_vout(vin0, r1_0, r2_0 * (1.0 + delta))
+        - eval_diode_vout(vin0, r1_0, r2_0 * (1.0 - delta)))
+        / (2.0 * r2_0 * delta);
+
+    let find_d = |n: &str| sr_d.entries.iter().find(|e| e.element == n).expect("entry").abs_sens;
+    assert!(((find_d("V_VIN") - fd_vin) / fd_vin).abs() < 1e-3, "diode dV/dVin adj={} vs fd={fd_vin}", find_d("V_VIN"));
+    assert!(((find_d("R1") - fd_r1) / fd_r1).abs() < 1e-3, "diode dV/dR1 adj={} vs fd={fd_r1}", find_d("R1"));
+    assert!(((find_d("R2") - fd_r2) / fd_r2).abs() < 1e-3, "diode dV/dR2 adj={} vs fd={fd_r2}", find_d("R2"));
+
+    // 2. Closed-loop VCVS feedback amplifier (including E1.gain sensitivity!) vs central finite diff (< 0.1%)
+    let make_vcvs_dsl = |vin: f64, r1: f64, r2: f64, gain: f64| {
+        format!(
+            r#"
+            board "VCVS Feedback Sens" {{ size: 40mm x 26mm; layers: 2 }}
+            parts {{
+                R1: res_0603 = {r1:.6}
+                R2: res_0603 = {r2:.6}
+            }}
+            nets {{
+                VIN  {{ }}
+                VF   {{ R1.1, R2.1 }}
+                VOUT {{ R2.2 }}
+                GND  {{ R1.2 }}
+            }}
+            sim {{
+                supply VIN = dc({vin:.6})
+                vcvs E1 (VOUT, GND, VIN, VF) gain={gain:.6}
+                op
+                sens output(VOUT)
+            }}
+        "#
+        )
+    };
+    let (v0, rg0, rf0, a0) = (1.0, 1000.0, 9000.0, 200.0);
+    let c_v = parse_kirch(&make_vcvs_dsl(v0, rg0, rf0, a0)).expect("parse vcvs sens");
+    let sim_v = run_all_simulations(&c_v).expect("sim vcvs sens");
+    let sr_v = &sim_v.sensitivity[0];
+
+    let eval_vcvs = |vin: f64, r1: f64, r2: f64, g: f64| -> f64 {
+        let c = parse_kirch(&make_vcvs_dsl(vin, r1, r2, g)).expect("parse vcvs fd");
+        run_all_simulations(&c).expect("sim vcvs fd").op.expect("op").node_voltages["VOUT"]
+    };
+    let fd_v_r1 = (eval_vcvs(v0, rg0 * (1.0 + delta), rf0, a0) - eval_vcvs(v0, rg0 * (1.0 - delta), rf0, a0))
+        / (2.0 * rg0 * delta);
+    let fd_v_r2 = (eval_vcvs(v0, rg0, rf0 * (1.0 + delta), a0) - eval_vcvs(v0, rg0, rf0 * (1.0 - delta), a0))
+        / (2.0 * rf0 * delta);
+    let fd_v_a = (eval_vcvs(v0, rg0, rf0, a0 * (1.0 + delta)) - eval_vcvs(v0, rg0, rf0, a0 * (1.0 - delta)))
+        / (2.0 * a0 * delta);
+
+    let find_v = |n: &str| sr_v.entries.iter().find(|e| e.element == n).expect("entry").abs_sens;
+    assert!(((find_v("R1") - fd_v_r1) / fd_v_r1).abs() < 1e-3, "vcvs dV/dR1 adj={} vs fd={fd_v_r1}", find_v("R1"));
+    assert!(((find_v("R2") - fd_v_r2) / fd_v_r2).abs() < 1e-3, "vcvs dV/dR2 adj={} vs fd={fd_v_r2}", find_v("R2"));
+    assert!(((find_v("E1") - fd_v_a) / fd_v_a).abs() < 1e-3, "vcvs dV/dA adj={} vs fd={fd_v_a}", find_v("E1"));
+}

@@ -3,7 +3,7 @@
 //! `wire` segments, `junction` points, and `label`/`global_label`/power-symbol net connectivity,
 //! emitting clean compilable `.kirch` DSL.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::Path;
@@ -394,7 +394,7 @@ pub fn parse_kicad_sch(src: &str) -> Result<ImportedSchematic, String> {
     }
 
     // 1. Parse `lib_symbols` pin definitions
-    let mut lib_pins: BTreeMap<String, Vec<LibPin>> = BTreeMap::new();
+    let mut lib_pins: Vec<(String, Vec<LibPin>)> = Vec::new();
     if let Some(ls) = root.find_child("lib_symbols") {
         for sym in ls.iter().skip(1) {
             if sym.tag() == Some("symbol")
@@ -403,7 +403,11 @@ pub fn parse_kicad_sch(src: &str) -> Result<ImportedSchematic, String> {
             {
                 let mut pins = Vec::new();
                 collect_lib_pins(sym, &mut pins);
-                lib_pins.insert(lib_id.to_string(), pins);
+                if let Some((_, existing)) = lib_pins.iter_mut().find(|(k, _)| k == lib_id) {
+                    *existing = pins;
+                } else {
+                    lib_pins.push((lib_id.to_string(), pins));
+                }
             }
         }
     }
@@ -497,7 +501,7 @@ pub fn parse_kicad_sch(src: &str) -> Result<ImportedSchematic, String> {
                     } else {
                         lib_id.split(':').next_back().unwrap_or("GND").to_string()
                     };
-                    if let Some(lp) = lib_pins.get(&lib_id)
+                    if let Some((_, lp)) = lib_pins.iter().find(|(k, _)| k == &lib_id)
                         && !lp.is_empty()
                     {
                         for p in lp {
@@ -515,7 +519,11 @@ pub fn parse_kicad_sch(src: &str) -> Result<ImportedSchematic, String> {
                 } else {
                     sanitize_ident(&reference, &format!("U{}", parts.len() + 1))
                 };
-                let sym_pins = lib_pins.get(&lib_id).cloned().unwrap_or_default();
+                let sym_pins = lib_pins
+                    .iter()
+                    .find(|(k, _)| k == &lib_id)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
                 let kirch_type = infer_kirch_type(&lib_id, &footprint, &des, &value, sym_pins.len());
                 let spec = lookup_component(&kirch_type)
                     .or_else(|| lookup_component("res_0603"))
@@ -643,32 +651,45 @@ pub fn parse_kicad_sch(src: &str) -> Result<ImportedSchematic, String> {
     }
 
     // 4. Assemble deduplicated nets keyed by Union-Find root
-    let mut root_labels: BTreeMap<usize, Vec<(String, bool)>> = BTreeMap::new();
+    let mut root_labels: Vec<(usize, Vec<(String, bool)>)> = Vec::new();
     for (li, (lname, _, _, is_global)) in labels.iter().enumerate() {
         let r = uf.find(w_cnt + p_cnt + li);
-        root_labels
-            .entry(r)
-            .or_default()
-            .push((sanitize_ident(lname, "NET"), *is_global));
+        let item = (sanitize_ident(lname, "NET"), *is_global);
+        if let Some((_, list)) = root_labels.iter_mut().find(|(k, _)| *k == r) {
+            list.push(item);
+        } else {
+            root_labels.push((r, vec![item]));
+        }
     }
 
-    let mut root_pins: BTreeMap<usize, BTreeSet<(String, String)>> = BTreeMap::new();
+    let mut root_pins: Vec<(usize, Vec<(String, String)>)> = Vec::new();
     for (pi, pin) in placed_pins.iter().enumerate() {
         let r = uf.find(w_cnt + pi);
-        let des = parts[pin.part_idx].designator.clone();
-        root_pins.entry(r).or_default().insert((des, pin.pin_name.clone()));
+        let item = (parts[pin.part_idx].designator.clone(), pin.pin_name.clone());
+        if let Some((_, list)) = root_pins.iter_mut().find(|(k, _)| *k == r) {
+            if !list.contains(&item) {
+                list.push(item);
+            }
+        } else {
+            root_pins.push((r, vec![item]));
+        }
     }
+    crate::math::compact_sort_by(&mut root_pins, |a, b| a.0.cmp(&b.0));
 
-    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    let mut used_names: Vec<String> = Vec::new();
     let mut auto_idx = 1usize;
     let mut nets: Vec<ImportedNet> = Vec::new();
 
-    for (root_id, conns) in root_pins {
+    for (root_id, mut conns) in root_pins {
         if conns.is_empty() {
             continue;
         }
+        crate::math::compact_sort(&mut conns);
         // Skip isolated single-pin nodes with no label
-        let attached_labels = root_labels.get(&root_id);
+        let attached_labels = root_labels
+            .iter()
+            .find(|(k, _)| *k == root_id)
+            .map(|(_, v)| v);
         if conns.len() < 2 && attached_labels.is_none() {
             continue;
         }
@@ -684,7 +705,7 @@ pub fn parse_kicad_sch(src: &str) -> Result<ImportedSchematic, String> {
             }
         } else {
             let mut candidate = format!("NET_{auto_idx}");
-            while used_names.contains(&candidate.to_ascii_uppercase()) {
+            while used_names.iter().any(|u| u.eq_ignore_ascii_case(&candidate)) {
                 auto_idx += 1;
                 candidate = format!("NET_{auto_idx}");
             }
@@ -694,15 +715,15 @@ pub fn parse_kicad_sch(src: &str) -> Result<ImportedSchematic, String> {
 
         let mut unique_name = chosen;
         let mut dup = 2usize;
-        while used_names.contains(&unique_name.to_ascii_uppercase()) {
+        while used_names.iter().any(|u| u.eq_ignore_ascii_case(&unique_name)) {
             unique_name = format!("{unique_name}_{dup}");
             dup += 1;
         }
-        used_names.insert(unique_name.to_ascii_uppercase());
+        used_names.push(unique_name.to_ascii_uppercase());
 
         nets.push(ImportedNet {
             name: unique_name,
-            connections: conns.into_iter().collect(),
+            connections: conns,
         });
     }
 

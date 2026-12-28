@@ -2,7 +2,7 @@
 //! PathFinder rip-up & reroute, power trace widths, differential pair guidance, and strict no-acute-angle turns.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
 use crate::circuit::{Circuit, NetClass};
 use crate::math::{Point, Rect, point_to_segment_dist, segment_to_rect_dist, segment_to_segment_dist};
@@ -64,14 +64,14 @@ struct RoutedConn {
 }
 
 struct BgaFanout {
-    map: HashMap<usize, (f64, f64)>,
+    map: Vec<Option<(f64, f64)>>,
     traces: Vec<TraceSegment>,
     vias: Vec<Via>,
 }
 
 /// Automatic 45-degree BGA dog-bone via fanout for interior balls on BGA packages.
 fn generate_bga_dogbone_fanout(circuit: &Circuit, board: &PcbBoard) -> BgaFanout {
-    let mut map = HashMap::new();
+    let mut map = vec![None; board.pads.len()];
     let mut traces = Vec::new();
     let mut vias = Vec::new();
     let rules = &circuit.board.rules;
@@ -157,7 +157,7 @@ fn generate_bga_dogbone_fanout(circuit: &Circuit, board: &PcbBoard) -> BgaFanout
             });
 
             if safe_pads && safe_vias && safe_ko {
-                map.insert(pad_idx, (vx, vy));
+                map[pad_idx] = Some((vx, vy));
                 traces.push(TraceSegment {
                     net_idx,
                     layer: CopperLayer::FCu,
@@ -192,20 +192,20 @@ pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usiz
     let fanout = generate_bga_dogbone_fanout(circuit, board);
     let (bga_fanout_map, fanout_traces, fanout_vias) = (fanout.map, fanout.traces, fanout.vias);
 
-    // Group pads by net
-    let mut net_pads: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Group pads by net (O(1) direct indexing)
+    let mut net_pads: Vec<Vec<usize>> = vec![Vec::new(); circuit.nets.len()];
     for (idx, pad) in board.pads.iter().enumerate() {
-        if let Some(nidx) = pad.net_idx {
-            net_pads.entry(nidx).or_default().push(idx);
+        if let Some(nidx) = pad.net_idx
+            && nidx < net_pads.len()
+        {
+            net_pads[nidx].push(idx);
         }
     }
 
     // Build MST connections for every multi-pad net
     let mut conns: Vec<Connection> = Vec::new();
     for (net_idx, net) in circuit.nets.iter().enumerate() {
-        let Some(p_indices) = net_pads.get(&net_idx) else {
-            continue;
-        };
+        let p_indices = &net_pads[net_idx];
         if p_indices.len() < 2 {
             continue;
         }
@@ -249,7 +249,7 @@ pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usiz
     }
 
     // Initial ordering: diff pairs -> power -> short signals -> long signals -> GND
-    conns.sort_by(|a, b| {
+    crate::math::compact_sort_by(&mut conns, |a, b| {
         a.priority
             .cmp(&b.priority)
             .then_with(|| a.manhattan.partial_cmp(&b.manhattan).unwrap_or(Ordering::Equal))
@@ -272,11 +272,14 @@ pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usiz
         let mut airwires: Vec<Airwire> = Vec::new();
 
         // Keep track of routed diff-pair traces to guide sibling trace parallel
-        let mut diff_guides: HashMap<String, Vec<TraceSegment>> = HashMap::new();
+        let mut diff_guides: Vec<(String, Vec<TraceSegment>)> = Vec::new();
 
         for &ci in &order {
             let conn = &conns[ci];
-            let guide = conn.diff_pair.as_ref().and_then(|p| diff_guides.get(p));
+            let guide = conn
+                .diff_pair
+                .as_ref()
+                .and_then(|p| diff_guides.iter().find(|(k, _)| k == p).map(|(_, v)| v.as_slice()));
             let is_power = matches!(circuit.nets[conn.net_idx].class, NetClass::Power { .. });
             let is_gnd = circuit.nets[conn.net_idx].is_ground;
 
@@ -290,14 +293,18 @@ pub fn route_pcb(circuit: &Circuit, board: &mut PcbBoard, max_ripup_rounds: usiz
                 &all_traces,
                 &all_vias,
                 &history_cost,
-                guide.map(|v| v.as_slice()),
+                guide,
                 is_power,
                 is_gnd,
-                bga_fanout_map.get(&conn.pad_a).copied(),
-                bga_fanout_map.get(&conn.pad_b).copied(),
+                bga_fanout_map[conn.pad_a],
+                bga_fanout_map[conn.pad_b],
             ) {
                 if let Some(pair) = &conn.diff_pair {
-                    diff_guides.entry(pair.clone()).or_default().extend(rc.traces.clone());
+                    if let Some((_, list)) = diff_guides.iter_mut().find(|(k, _)| k == pair) {
+                        list.extend(rc.traces.clone());
+                    } else {
+                        diff_guides.push((pair.clone(), rc.traces.clone()));
+                    }
                 }
                 all_traces.extend(rc.traces.clone());
                 all_vias.extend(rc.vias.clone());
@@ -678,7 +685,9 @@ fn meander_net_towards_target(
             .filter(|(_, t)| t.net_idx == short_net && t.length() >= 1.8)
             .map(|(idx, t)| (idx, t.length()))
             .collect();
-        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+        crate::math::compact_sort_by(&mut candidates, |a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal)
+        });
 
         let mut applied = false;
         for (seg_idx, seg_len) in candidates {
@@ -755,10 +764,14 @@ fn meander_net_towards_target(
 /// True serpentine / trombone length-matching for `@diff_pair` nets and `length_match` bus groups:
 /// inserts DRC-verified 45°-chamfered trombone meanders on shorter nets to reduce skew.
 fn match_diff_pair_lengths(circuit: &Circuit, board: &mut PcbBoard) {
-    let mut pairs: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut pairs: Vec<(String, Vec<usize>)> = Vec::new();
     for (ni, net) in circuit.nets.iter().enumerate() {
         if let NetClass::DiffPair { pair, .. } = &net.class {
-            pairs.entry(pair.clone()).or_default().push(ni);
+            if let Some((_, list)) = pairs.iter_mut().find(|(k, _)| k == pair) {
+                list.push(ni);
+            } else {
+                pairs.push((pair.clone(), vec![ni]));
+            }
         }
     }
     for (_pair_name, members) in pairs {

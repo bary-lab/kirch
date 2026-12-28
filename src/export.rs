@@ -33,14 +33,13 @@ pub struct ExportManifest {
     pub board_dxf: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ApertureKey {
     Circle(i64),       // diameter in nanometers
     Rect(i64, i64),    // width, height in nanometers
 }
 
 pub(crate) struct ApertureTable {
-    map: BTreeMap<ApertureKey, usize>,
     defs: Vec<(usize, ApertureKey)>,
     next_id: usize,
 }
@@ -48,7 +47,6 @@ pub(crate) struct ApertureTable {
 impl ApertureTable {
     pub(crate) fn new() -> Self {
         Self {
-            map: BTreeMap::new(),
             defs: Vec::new(),
             next_id: 10,
         }
@@ -68,12 +66,11 @@ impl ApertureTable {
     }
 
     fn insert(&mut self, key: ApertureKey) -> usize {
-        if let Some(&id) = self.map.get(&key) {
-            return id;
+        if let Some((id, _)) = self.defs.iter().find(|(_, k)| *k == key) {
+            return *id;
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.map.insert(key.clone(), id);
         self.defs.push((id, key));
         id
     }
@@ -542,23 +539,30 @@ fn generate_outline_gerber(circuit: &Circuit, board: &PcbBoard) -> String {
 }
 
 /// Generate standard metric Excellon drill file (`.drl`).
+#[inline(never)]
 pub fn generate_excellon_drill(board: &PcbBoard) -> String {
     // Group drills by diameter rounded to 0.01mm
-    let mut tools: BTreeMap<i64, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut tools: Vec<(i64, Vec<(f64, f64)>)> = Vec::new();
+    let mut add_hole = |d_mm: f64, x: f64, y: f64| {
+        let key = (d_mm * 1000.0).round() as i64;
+        if let Some((_, list)) = tools.iter_mut().find(|(k, _)| *k == key) {
+            list.push((x, y));
+        } else {
+            tools.push((key, vec![(x, y)]));
+        }
+    };
     for v in &board.vias {
-        let key = (v.drill * 1000.0).round() as i64;
-        tools.entry(key).or_default().push((v.x, board.height_mm - v.y));
+        add_hole(v.drill, v.x, board.height_mm - v.y);
     }
     for pad in &board.pads {
         if let Some(d) = pad.drill {
-            let key = (d * 1000.0).round() as i64;
-            tools.entry(key).or_default().push((pad.x, board.height_mm - pad.y));
+            add_hole(d, pad.x, board.height_mm - pad.y);
         }
     }
     for mh in &board.mounting_holes {
-        let key = (mh.drill_mm * 1000.0).round() as i64;
-        tools.entry(key).or_default().push((mh.x_mm, board.height_mm - mh.y_mm));
+        add_hole(mh.drill_mm, mh.x_mm, board.height_mm - mh.y_mm);
     }
+    crate::math::compact_sort_by(&mut tools, |a, b| a.0.cmp(&b.0));
 
     let mut out = format!(
         "M48\n; DRILL file {{kirch v{}}} date 2026-12-26\n; FORMAT={{-:-/ absolute / metric / decimal}}\nFMAT,2\nMETRIC,TZ\n",
@@ -566,9 +570,9 @@ pub fn generate_excellon_drill(board: &PcbBoard) -> String {
     );
 
     let mut tool_list = Vec::new();
-    for (idx, (&um, holes)) in tools.iter().enumerate() {
+    for (idx, (um, holes)) in tools.iter().enumerate() {
         let tnum = idx + 1;
-        let _ = writeln!(out, "T{tnum}C{:.4}", (um as f64) * 1e-3);
+        let _ = writeln!(out, "T{tnum}C{:.4}", (*um as f64) * 1e-3);
         tool_list.push((tnum, holes));
     }
     out.push_str("%\n");
@@ -586,19 +590,25 @@ pub fn generate_excellon_drill(board: &PcbBoard) -> String {
 }
 
 /// Generate JLCPCB-compatible aggregated BOM CSV.
+#[inline(never)]
 pub fn generate_bom_csv(circuit: &Circuit) -> String {
-    let mut groups: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    let mut groups: Vec<((String, String, String), Vec<String>)> = Vec::new();
     for p in &circuit.parts {
         let key = (
             p.value_str.clone(),
             p.spec.footprint_name.clone(),
             p.spec.type_name.clone(),
         );
-        groups.entry(key).or_default().push(p.designator.clone());
+        if let Some((_, refs)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            refs.push(p.designator.clone());
+        } else {
+            groups.push((key, vec![p.designator.clone()]));
+        }
     }
+    crate::math::compact_sort_by(&mut groups, |a, b| a.0.cmp(&b.0));
     let mut out = String::from("Comment,Designator,Footprint,Quantity,PartType\n");
     for ((val, fp, ptype), mut refs) in groups {
-        refs.sort();
+        crate::math::compact_sort(&mut refs);
         let _ = writeln!(
             out,
             "\"{}\",\"{}\",\"{}\",{},\"{}\"",
@@ -613,6 +623,7 @@ pub fn generate_bom_csv(circuit: &Circuit) -> String {
 }
 
 /// Generate JLCPCB-compatible Pick-and-Place CPL CSV (bottom-left Cartesian Y-up).
+#[inline(never)]
 pub fn generate_cpl_csv(circuit: &Circuit, board: &PcbBoard) -> String {
     let mut out = String::from("Designator,Val,Package,Mid X,Mid Y,Rotation,Layer\n");
     for pl in &board.placements {
@@ -639,6 +650,7 @@ fn generate_kicad_pro(slug: &str) -> String {
 }
 
 /// Generate native KiCad 7/8/9 `.kicad_pcb` S-Expression file.
+#[inline(never)]
 pub fn generate_kicad_pcb(circuit: &Circuit, board: &PcbBoard) -> String {
     let inner_ly = if board.layers >= 4 {
         "    (1 \"In1.Cu\" power)\n    (2 \"In2.Cu\" power)\n"
@@ -873,6 +885,7 @@ pub fn generate_kicad_pcb(circuit: &Circuit, board: &PcbBoard) -> String {
 }
 
 /// Generate native KiCad 7/8/9 `.kicad_sch` S-Expression schematic file.
+#[inline(never)]
 pub fn generate_kicad_sch(circuit: &Circuit, sch: &SchematicLayout) -> String {
     let mut s = format!(
         "(kicad_sch\n  (version 20231120)\n  (generator \"kirch\")\n  (generator_version \"{}\")\n  (uuid \"{}\")\n  (paper \"A4\")\n  (title_block (title \"{}\"))\n",
@@ -1064,6 +1077,7 @@ fn fmt_spice_num(v: f64) -> String {
 }
 
 /// Export any compiled `Circuit` into an industry-standard SPICE3 / ngspice / LTspice `.cir` netlist.
+#[inline(never)]
 pub fn generate_spice_netlist(circuit: &Circuit) -> String {
     let mut s = String::with_capacity(4096);
     let mut models: BTreeMap<String, String> = BTreeMap::new();
@@ -1562,6 +1576,10 @@ pub fn generate_spice_netlist(circuit: &Circuit) -> String {
             AnalysisSpec::Psrr { supply_net, output_net, min_db, .. } => {
                 let _ = writeln!(s, "* psrr {supply_net}->{output_net} min_db={min_db:.1}");
             }
+            AnalysisSpec::Sensitivity { output_net } => {
+                let out_n = spice_net_lookup(circuit, output_net);
+                let _ = writeln!(s, ".SENS V({out_n})");
+            }
         }
     }
 
@@ -1616,6 +1634,7 @@ fn ipc_pad_field(s: &str, width: usize) -> String {
 
 /// Export an IPC-D-356 bare-board electrical flying-probe test netlist (`317` THT/via & `327` SMD records).
 /// Coordinates use millimeters (`P  UNITS CUST 1`, 0.001 mm integer scaling) in Gerber Y-up board space.
+#[inline(never)]
 pub fn generate_ipc_d356(circuit: &Circuit, board: &PcbBoard) -> String {
     let mut s = String::with_capacity(4096);
     let slug = sanitize_filename(&circuit.board.name);
@@ -1761,6 +1780,7 @@ fn svg_esc(s: &str) -> String {
 /// Generate a factory-ready SMT Assembly Drawing SVG (`assembly_top.svg` / `assembly_bot.svg`)
 /// with board outline, mounting/THT holes, optical fiducials, Pin-1 polarity dots & corner chamfers,
 /// auto-centered/rotated RefDes labels, and an engineering title block.
+#[inline(never)]
 pub fn generate_assembly_svg(circuit: &Circuit, board: &PcbBoard, bottom_side: bool) -> String {
     let bw = board.width_mm;
     let bh = board.height_mm;
@@ -2108,7 +2128,7 @@ pub fn validate_gerber_syntax(content: &str) -> Result<(), String> {
     let mut has_mo = false;
     let mut has_end = false;
     let mut in_region = false;
-    let mut defined_apertures = std::collections::HashSet::new();
+    let mut defined_apertures: Vec<usize> = Vec::new();
 
     for (line_no, raw) in content.lines().enumerate() {
         let line = raw.trim();
@@ -2129,7 +2149,9 @@ pub fn validate_gerber_syntax(content: &str) -> Result<(), String> {
                     if id < 10 {
                         return Err(format!("line {}: aperture D{id} < D10 invalid", line_no + 1));
                     }
-                    defined_apertures.insert(id);
+                    if !defined_apertures.contains(&id) {
+                        defined_apertures.push(id);
+                    }
                 }
             }
             continue;

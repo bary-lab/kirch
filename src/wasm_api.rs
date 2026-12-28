@@ -241,6 +241,7 @@ pub fn inspect_circuit_to_json(circuit: &crate::circuit::Circuit, src: &str) -> 
                 AnalysisSpec::Pdn { .. } => "pdn",
                 AnalysisSpec::Impedance { is_input, .. } => if *is_input { "zin" } else { "zout" },
                 AnalysisSpec::Psrr { .. } => "psrr",
+                AnalysisSpec::Sensitivity { .. } => "sensitivity",
             };
             Json::str_val(tag)
         })

@@ -2,7 +2,7 @@
 //! bus-merged local power/GND symbols, and publication-grade SVG + PNG schematic rendering.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::Path;
@@ -309,8 +309,8 @@ fn compute_pin_positions(part_idx: usize, circuit: &Circuit, cx: f64, cy: f64, b
                     SchSide::Bottom => bot_ids.push(i),
                 }
             }
-            let mut map: HashMap<usize, SchPinPos> = HashMap::new();
-            let place_vert = |ids: &[usize], x_body: f64, x_pin: f64, side: SchSide, m: &mut HashMap<usize, SchPinPos>| {
+            let mut map: Vec<Option<SchPinPos>> = vec![None; spec.pins.len()];
+            let place_vert = |ids: &[usize], x_body: f64, x_pin: f64, side: SchSide, m: &mut [Option<SchPinPos>]| {
                 let n = ids.len();
                 if n == 0 {
                     return;
@@ -318,10 +318,10 @@ fn compute_pin_positions(part_idx: usize, circuit: &Circuit, cx: f64, cy: f64, b
                 let y0 = snap(cy - ((n as f64 - 1.0) * 24.0 * 0.5));
                 for (k, &idx) in ids.iter().enumerate() {
                     let y = y0 + (k as f64) * 24.0;
-                    m.insert(idx, SchPinPos { pin_idx: idx, body_x: x_body, body_y: y, x: snap(x_pin), y, side });
+                    m[idx] = Some(SchPinPos { pin_idx: idx, body_x: x_body, body_y: y, x: snap(x_pin), y, side });
                 }
             };
-            let place_horiz = |ids: &[usize], y_body: f64, y_pin: f64, side: SchSide, m: &mut HashMap<usize, SchPinPos>| {
+            let place_horiz = |ids: &[usize], y_body: f64, y_pin: f64, side: SchSide, m: &mut [Option<SchPinPos>]| {
                 let n = ids.len();
                 if n == 0 {
                     return;
@@ -329,7 +329,7 @@ fn compute_pin_positions(part_idx: usize, circuit: &Circuit, cx: f64, cy: f64, b
                 let x0 = snap(cx - ((n as f64 - 1.0) * 36.0 * 0.5));
                 for (k, &idx) in ids.iter().enumerate() {
                     let x = x0 + (k as f64) * 36.0;
-                    m.insert(idx, SchPinPos { pin_idx: idx, body_x: x, body_y: y_body, x, y: snap(y_pin), side });
+                    m[idx] = Some(SchPinPos { pin_idx: idx, body_x: x, body_y: y_body, x, y: snap(y_pin), side });
                 }
             };
 
@@ -339,7 +339,7 @@ fn compute_pin_positions(part_idx: usize, circuit: &Circuit, cx: f64, cy: f64, b
             place_horiz(&bot_ids, cy + bh * 0.5, cy + bh * 0.5 + lead, SchSide::Bottom, &mut map);
 
             for (i, pin) in spec.pins.iter().enumerate() {
-                if let Some(pos) = map.remove(&i) {
+                if let Some(pos) = map[i].take() {
                     out.push(pos);
                 } else {
                     out.push(SchPinPos {
@@ -397,13 +397,13 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
 
     let start_x = snap((width - content_w) * 0.5);
     let mut part_layouts: Vec<Option<SchPartLayout>> = vec![None; circuit.parts.len()];
-    let mut placed_y: HashMap<usize, f64> = HashMap::new();
+    let mut placed_y: Vec<Option<f64>> = vec![None; circuit.parts.len()];
 
     let mut cur_x = start_x;
     for (ci, col) in active_cols.iter().enumerate() {
         let mut sorted = col.clone();
         if ci > 0 {
-            sorted.sort_by(|&a, &b| {
+            crate::math::compact_sort_by(&mut sorted, |&a, &b| {
                 let score = |p_idx: usize| -> f64 {
                     let mut sum = 0.0;
                     let mut cnt = 0.0;
@@ -413,7 +413,7 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
                         }
                         if net.pins.iter().any(|pr| pr.part_idx == p_idx) {
                             for pr in &net.pins {
-                                if let Some(&ny) = placed_y.get(&pr.part_idx) {
+                                if let Some(ny) = placed_y[pr.part_idx] {
                                     sum += ny;
                                     cnt += 1.0;
                                 }
@@ -434,7 +434,7 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
             let (bw, bh) = symbol_dimensions(p_idx, circuit);
             let cy = snap(cur_y + (bh + 60.0) * 0.5);
             let pins = compute_pin_positions(p_idx, circuit, cx, cy, bw, bh);
-            placed_y.insert(p_idx, cy);
+            placed_y[p_idx] = Some(cy);
             part_layouts[p_idx] = Some(SchPartLayout {
                 part_idx: p_idx,
                 cx,
@@ -502,8 +502,8 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
         }
 
         let is_gnd = net.is_ground;
-        type PinSideGroup = HashMap<(usize, u8), Vec<(f64, f64, SchSide)>>;
-        let mut groups: PinSideGroup = HashMap::new();
+        type PinSideGroup = Vec<((usize, u8), Vec<(f64, f64, SchSide)>)>;
+        let mut groups: PinSideGroup = Vec::new();
         for &(p_idx, px, py, side) in &endpoints {
             let s_id = match side {
                 SchSide::Left => 0,
@@ -511,10 +511,16 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
                 SchSide::Top => 2,
                 SchSide::Bottom => 3,
             };
-            groups.entry((p_idx, s_id)).or_default().push((px, py, side));
+            if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == (p_idx, s_id)) {
+                list.push((px, py, side));
+            } else {
+                groups.push(((p_idx, s_id), vec![(px, py, side)]));
+            }
         }
         for (_, mut pts) in groups {
-            pts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+            crate::math::compact_sort_by(&mut pts, |a, b| {
+                a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal)
+            });
             let side = pts[0].2;
             if pts.len() >= 2 && matches!(side, SchSide::Left | SchSide::Right) {
                 let bus_x = if side == SchSide::Left { pts[0].0 - 12.0 } else { pts[0].0 + 12.0 };
@@ -656,17 +662,28 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
     }
 
     // Detect both degree >= 3 vertices AND T-junctions where a same-net endpoint lands inside another segment
-    let mut pt_counts: HashMap<(usize, i32, i32), usize> = HashMap::new();
+    let mut pt_counts: Vec<((usize, i32, i32), usize)> = Vec::new();
     for w in &wires {
         for &(x, y) in &w.points {
             let key = (w.net_idx, x.round() as i32, y.round() as i32);
-            *pt_counts.entry(key).or_insert(0) += 1;
+            if let Some((_, cnt)) = pt_counts.iter_mut().find(|(k, _)| *k == key) {
+                *cnt += 1;
+            } else {
+                pt_counts.push((key, 1));
+            }
         }
     }
-    let mut junc_set: HashMap<(i32, i32), (f64, f64)> = HashMap::new();
+    let mut junc_set: Vec<((i32, i32), (f64, f64))> = Vec::new();
+    let mut add_junc = |kx: i32, ky: i32, px: f64, py: f64| {
+        if let Some((_, v)) = junc_set.iter_mut().find(|(k, _)| *k == (kx, ky)) {
+            *v = (px, py);
+        } else {
+            junc_set.push(((kx, ky), (px, py)));
+        }
+    };
     for ((_, kx, ky), cnt) in &pt_counts {
         if *cnt >= 3 {
-            junc_set.insert((*kx, *ky), (*kx as f64, *ky as f64));
+            add_junc(*kx, *ky, *kx as f64, *ky as f64);
         }
     }
     // Check T-junctions on orthogonal segments of the same net
@@ -690,13 +707,13 @@ pub fn layout_schematic(circuit: &Circuit) -> SchematicLayout {
                         && py > a.1.min(b.1) + 2.0
                         && py < a.1.max(b.1) - 2.0;
                     if on_h || on_v {
-                        junc_set.insert((px.round() as i32, py.round() as i32), (px, py));
+                        add_junc(px.round() as i32, py.round() as i32, px, py);
                     }
                 }
             }
         }
     }
-    let junctions: Vec<(f64, f64)> = junc_set.into_values().collect();
+    let junctions: Vec<(f64, f64)> = junc_set.into_iter().map(|(_, v)| v).collect();
 
     SchematicLayout {
         width,

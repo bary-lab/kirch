@@ -875,6 +875,31 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         })
         .collect();
 
+    let sens_json: Vec<Json> = sim
+        .sensitivity
+        .iter()
+        .map(|s| {
+            let entries: Vec<Json> = s
+                .entries
+                .iter()
+                .map(|e| {
+                    Json::obj(vec![
+                        ("element", Json::str_val(&e.element)),
+                        ("param", Json::str_val(&e.param)),
+                        ("value", Json::Number(e.value)),
+                        ("abs_sens", Json::Number(e.abs_sens)),
+                        ("rel_sens", j_r4(e.rel_sens)),
+                    ])
+                })
+                .collect();
+            Json::obj(vec![
+                ("output_net", Json::str_val(&s.output_net)),
+                ("output_voltage_v", j_r4(s.output_voltage_v)),
+                ("entries", Json::Array(entries)),
+            ])
+        })
+        .collect();
+
     Json::obj(vec![
         ("op", op_json),
         ("ac", Json::Array(ac_json)),
@@ -889,6 +914,7 @@ pub fn sim_to_json(sim: &SimReport) -> Json {
         ("pdn_audit", Json::Array(pdn_json)),
         ("impedances", Json::Array(imp_json)),
         ("psrr", Json::Array(psrr_json)),
+        ("sensitivity", Json::Array(sens_json)),
         ("assertions", Json::Array(assertions)),
     ])
 }

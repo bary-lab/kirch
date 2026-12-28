@@ -3,7 +3,6 @@
 //! 4 corner 2.0mm NPTH tooling holes, 3 asymmetric optical fiducials (1.0mm ENIG + 2.0mm mask),
 //! V-score cut lines, panelized RS-274X Gerbers, Excellon `.drl`, aggregated BOM/CPL, PNG, and `--fab-zip`.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -293,23 +292,28 @@ fn build_panel_drill(board: &PcbBoard, geom: &PanelGeometry) -> String {
 
 fn build_panel_bom_csv(circuit: &Circuit, geom: &PanelGeometry) -> String {
     let mult = geom.cols * geom.rows;
-    let mut groups: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    let mut groups: Vec<((String, String, String), Vec<String>)> = Vec::new();
     for p in &circuit.parts {
         let key = (
             p.value_str.clone(),
             p.spec.footprint_name.clone(),
             p.spec.type_name.clone(),
         );
+        let refs = if let Some((_, r)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            r
+        } else {
+            groups.push((key, Vec::new()));
+            let last = groups.len() - 1;
+            &mut groups[last].1
+        };
         for &(c, r, _, _) in &geom.tile_origins {
-            groups
-                .entry(key.clone())
-                .or_default()
-                .push(format!("P{}_{}_{}", c + 1, r + 1, p.designator));
+            refs.push(format!("P{}_{}_{}", c + 1, r + 1, p.designator));
         }
     }
+    crate::math::compact_sort_by(&mut groups, |a, b| a.0.cmp(&b.0));
     let mut out = String::from("Comment,Designator,Footprint,Quantity,PartType,PanelUnits\n");
     for ((val, fp, ptype), mut refs) in groups {
-        refs.sort();
+        crate::math::compact_sort(&mut refs);
         let _ = writeln!(
             out,
             "\"{}\",\"{}\",\"{}\",{},\"{}\",{}",

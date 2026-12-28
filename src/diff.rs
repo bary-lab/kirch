@@ -1,7 +1,7 @@
 //! Semantic Hardware Revision Diff engine (`kirch diff <old.kirch> <new.kirch> [--json]`).
 //! Compares board stackup/rules, BOM parts, netlist pin topology, and SPICE DC OP / AC simulation deltas.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 
 use crate::circuit::{Circuit, NetClass};
@@ -207,38 +207,41 @@ pub fn diff_circuits(old: &Circuit, new: &Circuit) -> HardwareDiff {
     }
 
     // 3. Nets topology diff
-    let net_pins_map = |c: &Circuit| -> BTreeMap<String, (String, BTreeSet<String>, String)> {
-        let mut m = BTreeMap::new();
+    let net_pins_list = |c: &Circuit| -> Vec<(String, String, Vec<String>, String)> {
+        let mut out = Vec::with_capacity(c.nets.len());
         for net in &c.nets {
-            let mut pins = BTreeSet::new();
+            let mut pins = Vec::new();
             for pr in &net.pins {
                 let p = &c.parts[pr.part_idx];
                 let pin_name = &p.spec.pins[pr.pin_idx].name;
-                pins.insert(format!("{}.{}", p.designator, pin_name));
+                let s = format!("{}.{}", p.designator, pin_name);
+                if !pins.contains(&s) {
+                    pins.push(s);
+                }
             }
-            m.insert(
+            crate::math::compact_sort(&mut pins);
+            out.push((
                 net.name.to_ascii_uppercase(),
-                (
-                    net.name.clone(),
-                    pins,
-                    net_class_desc(&net.class, net.target_impedance_ohm),
-                ),
-            );
+                net.name.clone(),
+                pins,
+                net_class_desc(&net.class, net.target_impedance_ohm),
+            ));
         }
-        m
+        crate::math::compact_sort_by(&mut out, |a, b| a.0.cmp(&b.0));
+        out
     };
 
-    let old_nets = net_pins_map(old);
-    let new_nets = net_pins_map(new);
+    let old_nets = net_pins_list(old);
+    let new_nets = net_pins_list(new);
 
     let mut nets_added = Vec::new();
     let mut nets_removed = Vec::new();
     let mut nets_changed = Vec::new();
 
-    for (k, (nname, npins, ncls)) in &new_nets {
-        if let Some((_, opins, ocls)) = old_nets.get(k) {
-            let pins_added: Vec<String> = npins.difference(opins).cloned().collect();
-            let pins_removed: Vec<String> = opins.difference(npins).cloned().collect();
+    for (k, nname, npins, ncls) in &new_nets {
+        if let Some((_, _, opins, ocls)) = old_nets.iter().find(|(ok, _, _, _)| ok == k) {
+            let pins_added: Vec<String> = npins.iter().filter(|p| !opins.contains(p)).cloned().collect();
+            let pins_removed: Vec<String> = opins.iter().filter(|p| !npins.contains(p)).cloned().collect();
             let class_changed = if ocls != ncls {
                 Some((ocls.clone(), ncls.clone()))
             } else {
@@ -256,8 +259,8 @@ pub fn diff_circuits(old: &Circuit, new: &Circuit) -> HardwareDiff {
             nets_added.push(nname.clone());
         }
     }
-    for (k, (oname, _, _)) in &old_nets {
-        if !new_nets.contains_key(k) {
+    for (k, oname, _, _) in &old_nets {
+        if !new_nets.iter().any(|(nk, _, _, _)| nk == k) {
             nets_removed.push(oname.clone());
         }
     }
